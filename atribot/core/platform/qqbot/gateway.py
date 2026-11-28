@@ -14,15 +14,16 @@
 Identify；``op 7`` 表示服务端要求重连。
 """
 import asyncio
-import inspect
 import json
+from collections.abc import Awaitable, Callable
 from logging import Logger
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 import aiohttp
 
 from atribot.common_utils.net_utils import create_session, resolve_proxy
 from atribot.core.logger import get_named_logger
+from atribot.core.platform.inbound import InboundPump
 from atribot.core.platform.qqbot.api import QQBotApiClient
 from atribot.core.platform.qqbot.auth import QQBotTokenManager
 
@@ -43,8 +44,11 @@ class QQBotGatewayClient:
     """QQ 官方机器人网关长连接
 
     对外接口与 ``OneBotWSClient`` 对齐：``start`` / ``close`` /
-    ``add_listener`` / ``remove_listener`` / ``wait_for_connection`` /
+    ``set_event_sink`` / ``clear_event_sink`` / ``wait_for_connection`` /
     ``is_connected`` / ``retry_count``。
+
+    读取循环只做协议层解包与 seq 维护，dispatch 事件交给 :class:`InboundPump`
+    在工作协程中处理，避免业务阻塞心跳应答与重连判定。
     """
 
     def __init__(
@@ -72,7 +76,7 @@ class QQBotGatewayClient:
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._retry_count = 0
 
-        self._listeners: list[Callable[[dict], Any]] = []
+        self._pump = InboundPump(log=self.log, name="QQBotGateway.inbound")
 
         self._session_id: str = ""
         self._last_seq: int = 0
@@ -119,20 +123,24 @@ class QQBotGatewayClient:
         except asyncio.TimeoutError:
             return False
 
-    def add_listener(self, callback: Callable[[dict], Any]) -> None:
-        """注册 dispatch 监听器（参数为原始 payload）"""
-        self._listeners.append(callback)
+    def set_event_sink(self, callback: Callable[[dict], Awaitable[None]]) -> None:
+        """注册 dispatch 接收器（在入站泵的工作协程中执行）"""
+        self._pump.set_sink(callback)
 
-    def remove_listener(self, callback: Callable[[dict], Any]) -> None:
-        """移除 dispatch 监听器"""
-        if callback in self._listeners:
-            self._listeners.remove(callback)
+    def clear_event_sink(self) -> None:
+        """移除 dispatch 接收器"""
+        self._pump.clear_sink()
+
+    def pump_stats(self) -> dict[str, Any]:
+        """入站泵的运行状态快照"""
+        return self._pump.stats()
 
     async def start(self) -> None:
         """启动网关连接（阻塞直到 close() 被调用）"""
         if self._running:
             return
         self._running = True
+        self._pump.start()
         try:
             await self._run_forever()
         except asyncio.CancelledError:
@@ -140,6 +148,7 @@ class QQBotGatewayClient:
         finally:
             self._running = False
             self._ready.clear()
+            await self._pump.stop()
 
     async def close(self) -> None:
         """关闭网关连接"""
@@ -159,7 +168,7 @@ class QQBotGatewayClient:
             await self._session.close()
         self._session = None
 
-        self._listeners.clear()
+        await self._pump.stop()
         self.log.info("QQ 官方机器人网关已关闭")
 
     async def _run_forever(self) -> None:
@@ -285,8 +294,8 @@ class QQBotGatewayClient:
             self._retry_count = 0
             self.log.info("QQ 官方机器人网关会话已恢复")
 
-        for listener in list(self._listeners):
-            await self._safe_callback(listener, payload)
+        # 业务处理交给入站泵，读取循环只维护协议状态
+        self._pump.submit(payload)
 
     async def _on_hello(self, data: dict[str, Any]) -> None:
         try:
@@ -366,15 +375,3 @@ class QQBotGatewayClient:
                 self.log.debug("发送心跳失败", exc_info=True)
                 return
             await asyncio.sleep(interval)
-
-    # ------------------------------------------------------------------ 回调
-    async def _safe_callback(self, callback: Callable[[dict], Any], payload: dict) -> None:
-        try:
-            if inspect.iscoroutinefunction(callback):
-                await callback(payload)
-            else:
-                result = callback(payload)
-                if inspect.isawaitable(result):
-                    await result
-        except Exception:
-            self.log.exception("网关事件回调执行失败")

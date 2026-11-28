@@ -1,12 +1,11 @@
 import asyncio
-import asyncio as _asyncio
-import inspect
 import json
 import logging
 import sys
 import uuid
 from asyncio import CancelledError, Event, Task, create_task, gather, sleep
-from typing import Any, Callable, Optional
+from collections.abc import Awaitable, Callable
+from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
 
 import uvicorn
@@ -18,58 +17,127 @@ from websockets.legacy.server import WebSocketServer as WSServer
 from websockets.protocol import State
 
 from atribot.common_utils.net_utils import try_bind_port
+from atribot.core.platform.inbound import InboundPump
 
 
-class _ListenerDispatcher:
-    """把监听器回调从接收循环里解耦
+class _DuplexRPC:
+    """双工 RPC 通道的公共部件:echo 解复用 + 入站投递
 
-    WS 接收循环既负责读取事件，也负责读取 action 的 echo 回包。
-    如果直接在接收循环里 ``await`` 监听器，而监听器又调用 API 等待 echo，
-    两边就会互相等待，直到 echo 超时（表现为“拉取合并转发超时(8.0s)”）。
+    OneBot 的 action 回包（``echo``）与事件共用同一条 socket,回包只能由读取
+    循环读取。因此读取循环必须保持“只读”：不能 ``await`` 业务逻辑，否则 sink
+    调用 API 等待 echo 时会与读取循环互相等待，直到 echo 超时
 
-    这里改成：接收循环只把事件放进内部队列，由独立任务按序执行监听器。
+    本基类只负责两件事,socket 读取循环与连接管理由子类提供：
+
+    1. ``_resolve_echo()``：把带 echo 的帧回填给等待中的 future(只能在 reader 调用）；
+    2. ``_handle_frame()``：把事件帧交给 :class:`InboundPump`，由独立 worker 执行 sink。
     """
 
-    _dispatch_queue: asyncio.Queue | None = None
-    _dispatch_task: Task | None = None
-    _listeners: list[Callable]
+    def __init__(self, *, log: logging.Logger, echo_timeout: float, pump_name: str) -> None:
+        self.log = log
+        self.echo_timeout = echo_timeout
+        self.pending_requests: dict[str, asyncio.Future] = {}
+        self._pump = InboundPump(log=log, name=pump_name)
 
-    async def _dispatch_worker(self) -> None:
-        queue = self._dispatch_queue
-        while queue is not None:
-            data = await queue.get()
-            try:
-                for listener in list(self._listeners):
-                    await self._safe_callback(listener, data)
-            finally:
-                queue.task_done()
+    def set_event_sink(self, sink: Callable[[Any], Awaitable[None]]) -> None:
+        """注册事件接收器"""
+        self._pump.set_sink(sink)
 
-    def _ensure_dispatcher(self) -> None:
-        if self._dispatch_task is None or self._dispatch_task.done():
-            self._dispatch_queue = asyncio.Queue()
-            self._dispatch_task = create_task(
-                self._dispatch_worker(), name="OneBot.event_dispatch"
-            )
+    def clear_event_sink(self) -> None:
+        """移除事件接收器"""
+        self._pump.clear_sink()
 
-    async def _enqueue_event(self, data: dict) -> None:
-        """把事件交给独立的分发任务（不阻塞接收循环）"""
-        self._ensure_dispatcher()
-        queue = self._dispatch_queue
-        if queue is None:
+    def pump_stats(self) -> dict[str, Any]:
+        """入站泵的运行状态快照"""
+        return self._pump.stats()
+
+    def _resolve_echo(self, data: dict) -> bool:
+        """回填等待中的 echo future,返回 True 表示该帧是 RPC 回包"""
+        echo_id = data.get("echo")
+        if not echo_id:
+            return False
+        future = self.pending_requests.pop(echo_id, None)
+        if future is not None and not future.done():
+            future.set_result(data)
+        return True
+
+    def _ignore_payload(self, data: dict) -> bool:
+        """子类可覆写：返回 True 表示该帧不是业务事件，直接忽略"""
+        return False
+
+    def _handle_frame(self, raw: str | bytes) -> None:
+        """处理一条原始帧"""
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as e:
+            self.log.error("JSON 解析错误: %s", e)
             return
-        await queue.put(data)
+        if not isinstance(data, dict):
+            return
+        if self._resolve_echo(data):
+            return
+        if self._ignore_payload(data):
+            return
+        self._pump.submit(data)
 
-    def _stop_dispatcher(self) -> None:
-        task, self._dispatch_task = self._dispatch_task, None
-        self._dispatch_queue = None
-        if task is not None and not task.done():
-            task.cancel()
+    @property
+    def is_running(self) -> bool:
+        return self._running
 
-    async def _safe_callback(self, callback: Callable, data: dict) -> None:  # pragma: no cover
-        raise NotImplementedError
+    async def wait_for_connection(self, timeout: Optional[float] = None) -> bool:
+        """等待连接建立
+
+        Args:
+            timeout: 超时时间(秒)，None 表示无限等待
+
+        Returns:
+            是否在超时前成功连接
+        """
+        try:
+            if timeout is not None:
+                await asyncio.wait_for(self._connected.wait(), timeout=timeout)
+            else:
+                await self._connected.wait()
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    async def send(self, data: dict, with_echo: bool = False) -> Optional[dict]:
+        """发送 action 报文
+
+        Args:
+            data: 要发送的数据字典
+            with_echo: 是否等待并返回 echo 响应
+
+        Returns:
+            echo 响应字典(with_echo=True 时），否则 None
+
+        Raises:
+            ConnectionError: 连接未建立（立即失败，不再等 echo 超时）
+            TimeoutError: 等待 echo 超时
+        """
+        websocket = getattr(self, "websocket", None)
+        if websocket is None:
+            raise ConnectionError("WebSocket 未连接，无法发送")
+
+        if not with_echo:
+            await websocket.send(json.dumps(data))
+            return None
+
+        echo_id = str(uuid.uuid4())
+        data["echo"] = echo_id
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.pending_requests[echo_id] = future
+        try:
+            await websocket.send(json.dumps(data))
+            return await asyncio.wait_for(future, timeout=self.echo_timeout)
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"等待 echo 响应超时 ({self.echo_timeout}秒)") from None
+        finally:
+            self.pending_requests.pop(echo_id, None)
 
 
-class OneBotWSClient(_ListenerDispatcher):
+class OneBotWSClient(_DuplexRPC):
     """OneBot WebSocket 正向连接客户端"""
 
     def __init__(
@@ -82,24 +150,22 @@ class OneBotWSClient(_ListenerDispatcher):
         log: logging.Logger | None = None,
         path: Optional[str] = None,
     ):
+        super().__init__(
+            log=log or logging.getLogger("OneBotWSClient"),
+            echo_timeout=echo_timeout,
+            pump_name="OneBot.inbound",
+        )
         self.url = url
         self.access_token = access_token
         self.path = path
         self.max_retries = max_retries
         self.retry_delay = retry_delay
-        self.echo_timeout = echo_timeout
-
-        self.log = log or logging.getLogger("OneBotWSClient")
 
         # 连接状态
         self.websocket: Optional[WebSocketClientProtocol] = None
         self._running = False
         self._connected = Event()
         self._retry_count = 0
-
-        # 消息处理
-        self.pending_requests: dict[str, asyncio.Future] = {}
-        self._listeners: list[Callable] = []
 
         # 任务管理
         self._tasks: list[Task] = []
@@ -160,10 +226,15 @@ class OneBotWSClient(_ListenerDispatcher):
             return
         self._running = True
 
-        await self._connect()
+        try:
+            await self._connect()
+        except Exception:
+            self._running = False
+            raise
+        self._pump.start()
 
         self._tasks = [
-            create_task(self._receive_messages()),
+            create_task(self._receive_messages(), name="OneBot.ws_client.receive"),
         ]
 
         try:
@@ -173,104 +244,48 @@ class OneBotWSClient(_ListenerDispatcher):
         except Exception as e:
             self.log.exception("事件循环异常: %s", e)
         finally:
-            self._stop_dispatcher()
             self._running = False
 
     async def _receive_messages(self) -> None:
-        """接收消息并分发给所有监听器"""
+        """读取帧：echo 回填 future，事件交给 InboundPump（不在本协程里等业务）"""
         while self._running:
             try:
                 if not self.websocket:
                     await self._connected.wait()
                     continue
-
-                data = json.loads(await self.websocket.recv())
-                
-                # 处理 echo 响应
-                if "echo" in data and data["echo"]:
-                    echo_id = data["echo"]
-                    if echo_id in self.pending_requests:
-                        future = self.pending_requests.pop(echo_id)
-                        if not future.done():
-                            future.set_result(data)
-                    continue
-
-                # echo 只能由本循环读取，因此事件必须交给独立任务分发
-                await self._enqueue_event(data)
-
-            except json.JSONDecodeError as e:
-                self.log.error("JSON 解析错误: %s", e)
+                raw = await self.websocket.recv()
             except websockets.exceptions.ConnectionClosed as e:
                 self._connected.clear()
                 if e.code == 1005:
                     self.log.info("WebSocket 连接正常关闭 (code=1005)")
                 else:
                     self.log.warning("WebSocket 连接异常关闭: code=%s %s", e.code, e)
-                if self._running:
-                    self.log.info("正在重新连接...")
-                    await self._connect()
-                    self.log.info("重新连接成功")
+                await self._on_connection_closed(e)
+                continue
+            except CancelledError:
+                raise
             except Exception as e:
                 self.log.error("接收消息时发生错误: %s", e)
-                if self._running:
-                    self._connected.clear()
-                    self.log.info("将在 %.1f 秒后重试...", self.retry_delay)
-                    await sleep(self.retry_delay)
-                    await self._connect()
+                await self._on_receive_error(e)
+                continue
+            self._handle_frame(raw)
 
-    @staticmethod
-    async def _safe_callback(callback: Callable, data: dict) -> None:
-        """安全执行回调函数"""
-        try:
-            if inspect.iscoroutinefunction(callback):
-                await callback(data)
-            else:
-                await _asyncio.to_thread(callback, data)
-        except Exception:
-            logging.getLogger("OneBotWSClient").exception(
-                "回调执行错误: %s", callback
-            )
+    async def _on_connection_closed(self, exc: Exception) -> None:
+        """连接断开后的默认处理：立即重连（子类可覆写为退避重连）"""
+        if not self._running:
+            return
+        self.log.info("正在重新连接...")
+        await self._connect()
+        self.log.info("重新连接成功")
 
-    async def send(self, data: dict, with_echo: bool = False) -> Optional[dict]:
-        """发送消息
-
-        Args:
-            data: 要发送的数据字典
-            with_echo: 是否等待并返回 echo 响应
-
-        Returns:
-            echo 响应字典(with_echo=True 时），否则 None
-        """
-        if with_echo:
-            echo_id = str(uuid.uuid4())
-            data["echo"] = echo_id
-
-            future: asyncio.Future = asyncio.get_event_loop().create_future()
-            self.pending_requests[echo_id] = future
-
-            try:
-                if self.websocket:
-                    await self.websocket.send(json.dumps(data))
-                return await asyncio.wait_for(future, timeout=self.echo_timeout)
-            except asyncio.TimeoutError:
-                self.pending_requests.pop(echo_id, None)
-                raise TimeoutError(f"等待 echo 响应超时 ({self.echo_timeout}秒)")
-            except Exception:
-                self.pending_requests.pop(echo_id, None)
-                raise
-        else:
-            if self.websocket:
-                await self.websocket.send(json.dumps(data))
-            return None
-
-    def add_listener(self, callback: Callable[[dict], Any]) -> None:
-        """添加消息监听器"""
-        self._listeners.append(callback)
-
-    def remove_listener(self, callback: Callable[[dict], Any]) -> None:
-        """移除消息监听器"""
-        if callback in self._listeners:
-            self._listeners.remove(callback)
+    async def _on_receive_error(self, exc: Exception) -> None:
+        """接收异常后的默认处理：等待 retry_delay 后重连"""
+        if not self._running:
+            return
+        self._connected.clear()
+        self.log.info("将在 %.1f 秒后重试...", self.retry_delay)
+        await sleep(self.retry_delay)
+        await self._connect()
 
     async def close(self) -> None:
         """优雅关闭连接"""
@@ -283,8 +298,9 @@ class OneBotWSClient(_ListenerDispatcher):
                 task.cancel()
         if self._tasks:
             await gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
 
-        self._stop_dispatcher()
+        await self._pump.stop()
 
         # 关闭 WebSocket 连接
         if self.websocket:
@@ -292,7 +308,6 @@ class OneBotWSClient(_ListenerDispatcher):
             self.websocket = None
 
         # 清理资源
-        self._listeners.clear()
         for future in self.pending_requests.values():
             if not future.done():
                 future.cancel()
@@ -315,31 +330,8 @@ class OneBotWSClient(_ListenerDispatcher):
             return state is State.OPEN
         return not self.websocket.closed
 
-    @property
-    def is_running(self) -> bool:
-        """检查是否正在运行"""
-        return self._running
 
-    async def wait_for_connection(self, timeout: Optional[float] = None) -> bool:
-        """等待 WebSocket 连接建立
-
-        Args:
-            timeout: 超时时间(秒)，None 表示无限等待
-
-        Returns:
-            是否在超时前成功连接
-        """
-        try:
-            if timeout:
-                await asyncio.wait_for(self._connected.wait(), timeout=timeout)
-            else:
-                await self._connected.wait()
-            return True
-        except asyncio.TimeoutError:
-            return False
-
-
-class OneBotWSServer(_ListenerDispatcher):
+class OneBotWSServer(_DuplexRPC):
     """OneBot WebSocket 反向连接服务端"""
 
     def __init__(
@@ -350,25 +342,21 @@ class OneBotWSServer(_ListenerDispatcher):
         echo_timeout: float = 15.0,
         log: logging.Logger | None = None,
     ):
+        super().__init__(
+            log=log or logging.getLogger("OneBotWSServer"),
+            echo_timeout=echo_timeout,
+            pump_name="OneBot.inbound.server",
+        )
         self.host = host
         self.port = port
         self.access_token = access_token
-        self.echo_timeout = echo_timeout
-
-        self.log = log or logging.getLogger("OneBotWSServer")
 
         # 连接状态
         self.websocket: Optional[WebSocketServerProtocol] = None
         self._running = False
         self._connected = Event()
         self._server: Optional[WSServer] = None
-
-        # 消息处理
-        self.pending_requests: dict[str, asyncio.Future] = {}
-        self._listeners: list[Callable] = []
-
-        # 任务管理
-        self._tasks: list[Task] = []
+        self._closed = Event()
 
     def _verify_token(self, path: str, headers: Headers) -> bool:
         """验证访问令牌（Header 或 URL 参数）"""
@@ -413,40 +401,22 @@ class OneBotWSServer(_ListenerDispatcher):
 
         try:
             async for message in websocket:
-                try:
-                    data = json.loads(message)
-
-                    # 处理 echo 响应
-                    if "echo" in data and data["echo"]:
-                        echo_id = data["echo"]
-                        if echo_id in self.pending_requests:
-                            future = self.pending_requests.pop(echo_id)
-                            if not future.done():
-                                future.set_result(data)
-                        continue
-
-                    # echo 只能由本循环读取，事件交给独立任务分发
-                    await self._enqueue_event(data)
-
-                except json.JSONDecodeError as e:
-                    self.log.error("JSON 解析错误: %s", e)
-                except Exception as e:
-                    self.log.error("处理消息时发生错误: %s", e)
-
+                self._handle_frame(message)
         except Exception as e:
             self.log.error("连接处理异常: %s", e)
         finally:
-            self._stop_dispatcher()
+            # 分发队列属于服务端生命周期，不能因单个客户端断开而停止
             if self.websocket == websocket:
                 self.websocket = None
                 self._connected.clear()
                 self.log.info("客户端已断开连接")
 
     async def start(self) -> None:
-        """启动服务端"""
+        """启动服务端（阻塞直到 close() 被调用）"""
         if self._running:
             return
         self._running = True
+        self._closed.clear()
 
         self._server = await Serve(
             self._handle_client,
@@ -457,92 +427,21 @@ class OneBotWSServer(_ListenerDispatcher):
             close_timeout=10,
         )
         self.log.info("WebSocket 服务器已启动: ws://%s:%d", self.host, self.port)
-
-        self._tasks = []
+        self._pump.start()
 
         try:
-            await gather(*self._tasks, return_exceptions=False)
+            await self._closed.wait()
         except CancelledError:
             pass
-        except Exception as e:
-            self.log.exception("事件循环异常: %s", e)
         finally:
             self._running = False
-
-    @staticmethod
-    async def _safe_callback(callback: Callable, data: dict) -> None:
-        """安全执行异步回调函数"""
-        try:
-            await callback(data)
-        except Exception:
-            logging.getLogger("OneBotWSServer").exception(
-                "回调执行错误: %s", callback
-            )
-
-    async def send(self, data: dict, with_echo: bool = False) -> Optional[dict]:
-        """发送消息"""
-        if with_echo:
-            echo_id = str(uuid.uuid4())
-            data["echo"] = echo_id
-
-            future: asyncio.Future = asyncio.get_event_loop().create_future()
-            self.pending_requests[echo_id] = future
-
-            try:
-                if self.websocket:
-                    await self.websocket.send(json.dumps(data))
-                return await asyncio.wait_for(future, timeout=self.echo_timeout)
-            except asyncio.TimeoutError:
-                self.pending_requests.pop(echo_id, None)
-                raise TimeoutError(f"等待 echo 响应超时 ({self.echo_timeout}秒)")
-            except Exception:
-                self.pending_requests.pop(echo_id, None)
-                raise
-        else:
-            if self.websocket:
-                await self.websocket.send(json.dumps(data))
-            return None
-
-    def add_listener(self, callback: Callable[[dict], Any]) -> None:
-        """添加消息监听器"""
-        self._listeners.append(callback)
-
-    def remove_listener(self, callback: Callable[[dict], Any]) -> None:
-        """移除消息监听器"""
-        if callback in self._listeners:
-            self._listeners.remove(callback)
-
-    async def wait_for_connection(self, timeout: Optional[float] = None) -> bool:
-        """等待客户端连接
-
-        Args:
-            timeout: 超时时间(秒),None 表示无限等待
-
-        Returns:
-            是否在超时前成功连接
-        """
-        try:
-            if timeout:
-                await asyncio.wait_for(self._connected.wait(), timeout=timeout)
-            else:
-                await self._connected.wait()
-            return True
-        except asyncio.TimeoutError:
-            return False
 
     async def close(self) -> None:
         """优雅关闭服务器"""
         self._running = False
         self._connected.clear()
-
-        # 取消所有任务
-        for task in self._tasks:
-            if not task.done():
-                task.cancel()
-        if self._tasks:
-            await gather(*self._tasks, return_exceptions=True)
-
-        self._stop_dispatcher()
+        self._closed.set()
+        await self._pump.stop()
 
         # 关闭客户端连接
         if self.websocket and self.websocket.open:
@@ -555,8 +454,7 @@ class OneBotWSServer(_ListenerDispatcher):
             await self._server.wait_closed()
             self._server = None
 
-        # 清理资源
-        self._listeners.clear()
+        # 清理未完成的 echo
         for future in self.pending_requests.values():
             if not future.done():
                 future.cancel()
@@ -568,11 +466,6 @@ class OneBotWSServer(_ListenerDispatcher):
     def is_connected(self) -> bool:
         """检查客户端是否已连接"""
         return self.websocket is not None and self.websocket.open
-
-    @property
-    def is_running(self) -> bool:
-        """检查是否正在运行"""
-        return self._running
 
 
 class OneBotHttpServer:
@@ -590,18 +483,25 @@ class OneBotHttpServer:
         self.access_token = access_token
         self.log = log or logging.getLogger("OneBotHttpServer")
 
-        self._listeners: list[Callable[[dict], Any]] = []
+        self._sink: Callable[[dict], Awaitable[None]] | None = None
         self._running = False
         self._uvicorn_server = None
 
-    def add_listener(self, callback: Callable[[dict], Any]) -> None:
-        """添加事件监听器"""
-        self._listeners.append(callback)
+    def set_event_sink(self, sink: Callable[[dict], Awaitable[None]]) -> None:
+        """注册事件接收器
 
-    def remove_listener(self, callback: Callable[[dict], Any]) -> None:
-        """移除事件监听器"""
-        if callback in self._listeners:
-            self._listeners.remove(callback)
+        HTTP 上报没有共享读循环，不存在 echo 死锁，因此直接在本请求内执行 sink，
+        保留“处理完再回 200”的语义。
+        """
+        self._sink = sink
+
+    def clear_event_sink(self) -> None:
+        """移除事件接收器"""
+        self._sink = None
+
+    def pump_stats(self) -> dict[str, Any]:
+        """HTTP 模式不使用入站泵，返回空统计以保持接口一致"""
+        return {}
 
     async def start(self) -> None:
         """启动 HTTP 服务器，监听 POST / 接收事件"""
@@ -628,12 +528,12 @@ class OneBotHttpServer:
                 self.log.warning("JSON 解析失败: %s", e)
                 return JSONResponse(status_code=400, content={"error": "Invalid JSON"})
 
-            tasks = [
-                asyncio.create_task(self._safe_callback(listener, data))
-                for listener in self._listeners
-            ]
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            sink = self._sink
+            if sink is not None:
+                try:
+                    await sink(data)
+                except Exception:
+                    self.log.exception("HTTP 事件处理失败")
 
             return {"status": "ok"}
 
@@ -654,16 +554,6 @@ class OneBotHttpServer:
             await self._uvicorn_server.serve(sockets=[sock])
         finally:
             self._running = False
-
-    @staticmethod
-    async def _safe_callback(callback: Callable[[dict], Any], data: dict) -> None:
-        """安全执行异步回调"""
-        try:
-            await callback(data)
-        except Exception:
-            logging.getLogger("OneBotHttpServer").exception(
-                "回调执行错误: %s", callback
-            )
 
     async def send(self, data: dict, with_echo: bool = False) -> dict | None:
         """HTTP 模式下 send 应由 OneBotSendClient 的 HTTP POST 完成
@@ -686,7 +576,7 @@ class OneBotHttpServer:
         if self._uvicorn_server:
             self._uvicorn_server.should_exit = True
             self._uvicorn_server = None
-        self._listeners.clear()
+        self._sink = None
         self.log.info("HTTP 服务器已关闭")
 
     @property

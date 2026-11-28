@@ -110,6 +110,7 @@ class QQBotAdapter(PlatformAdapter):
             "sandbox": self._config.sandbox,
             "intents": self._gateway.intents,
             "bot_id": self._self_id,
+            "inbound": self._gateway.pump_stats(),
         }
 
     async def start(self) -> None:
@@ -117,7 +118,7 @@ class QQBotAdapter(PlatformAdapter):
         if self._started:
             return
 
-        self._gateway.add_listener(self._on_dispatch)
+        self._gateway.set_event_sink(self._on_dispatch)
         self._log.info(
             "正在连接 QQ 官方机器人 (app_id=%s, sandbox=%s, intents=%s)",
             self._config.app_id,
@@ -143,9 +144,9 @@ class QQBotAdapter(PlatformAdapter):
 
         self._log.info("正在停止 QQ 官方机器人适配器...")
         try:
-            self._gateway.remove_listener(self._on_dispatch)
+            self._gateway.clear_event_sink()
         except Exception:
-            self._log.warning("移除网关监听器时出现异常", exc_info=True)
+            self._log.warning("移除网关事件接收器时出现异常", exc_info=True)
 
         await self._gateway.close()
 

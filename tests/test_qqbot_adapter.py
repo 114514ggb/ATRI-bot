@@ -570,7 +570,7 @@ class TestGateway:
                 if payload.get("t") == "GROUP_AT_MESSAGE_CREATE":
                     ready.set()
 
-            gateway.add_listener(on_dispatch)
+            gateway.set_event_sink(on_dispatch)
             task = asyncio.create_task(gateway.start())
             try:
                 await asyncio.wait_for(ready.wait(), timeout=10.0)
@@ -600,6 +600,48 @@ class TestGateway:
                     pass
         finally:
             await runner.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_does_not_block_read_loop(self) -> None:
+        """dispatch 事件应交给入站泵处理，读取循环立刻返回"""
+        import asyncio
+        import json
+
+        from atribot.core.platform.qqbot.gateway import QQBotGatewayClient
+
+        class StubApi:
+            async def get_gateway_url(self) -> str:
+                return "ws://127.0.0.1:1/ws"
+
+        class StubTokens:
+            async def get_token(self) -> str:
+                return "fake-token"
+
+        gateway = QQBotGatewayClient(
+            StubApi(),  # type: ignore[arg-type]
+            StubTokens(),  # type: ignore[arg-type]
+            intents=1 << 25,
+        )
+        started = asyncio.Event()
+
+        async def slow_sink(payload: dict) -> None:
+            started.set()
+            await asyncio.sleep(5)
+
+        gateway.set_event_sink(slow_sink)
+        try:
+            payload = json.dumps(
+                {"op": 0, "t": "GROUP_AT_MESSAGE_CREATE", "s": 1, "d": {}}
+            )
+            loop = asyncio.get_running_loop()
+            begin = loop.time()
+            await gateway._on_payload(payload)
+            elapsed = loop.time() - begin
+
+            assert elapsed < 0.5
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+        finally:
+            await gateway.close()
 
 
 class TestCqParsing:

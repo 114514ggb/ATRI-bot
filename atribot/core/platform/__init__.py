@@ -1,3 +1,5 @@
+from typing import Callable
+
 from atribot.core.platform.base import PlatformAdapter
 from atribot.core.platform.message_queue import MessageQueue
 
@@ -5,7 +7,7 @@ _ADAPTER_REGISTRY: dict[str, type[PlatformAdapter]] = {}
 """适配器类型注册表: {适配器名称: 适配器类}"""
 
 
-def register_adapter(name: str):
+def register_adapter[T: PlatformAdapter](name: str) -> Callable[[type[T]], type[T]]:
     """装饰器：将适配器类注册到全局注册表
 
     用法:
@@ -19,7 +21,7 @@ def register_adapter(name: str):
     if not name or not isinstance(name, str):
         raise ValueError(f"适配器名称必须是非空字符串，收到: {name!r}")
 
-    def decorator(cls: type[PlatformAdapter]) -> type[PlatformAdapter]:
+    def decorator(cls: type[T]) -> type[T]:
         if name in _ADAPTER_REGISTRY:
             import logging
             logging.getLogger("Platform").warning(

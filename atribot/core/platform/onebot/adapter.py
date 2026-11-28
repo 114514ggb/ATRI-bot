@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import logging
 from typing import Any
@@ -48,6 +49,7 @@ class OneBotAdapter(PlatformAdapter):
         self._source_name = config.source_name
         self._log = container.get_by_type(logging.Logger).getChild(f"{self._log_name}.{config.source_name}")
         self._started = False
+        self._conn_task: asyncio.Task[None] | None = None
 
         self._connection, http_base_url = self._build_connection()
         self._send_client = self._build_send_client(http_base_url)
@@ -129,18 +131,18 @@ class OneBotAdapter(PlatformAdapter):
         return {
             "adapter": type(self).__name__,
             "is_started": self._started,
-            "is_running": bool(getattr(self._connection, "is_running", False)),
+            "is_running": bool(self._connection.is_running),
             "is_connected": self.is_connected,
             "retry_count": getattr(self._connection, "retry_count", None),
+            "inbound": self._connection.pump_stats(),
         }
 
-
     async def start(self) -> None:
-        """启动适配器：注册消息回调 → 启动连接(WS / HTTP)"""
+        """启动适配器：注册事件接收器 → 启动连接(WS / HTTP)"""
         if self._started:
             return
 
-        self._connection.add_listener(self._on_raw_message)
+        self._connection.set_event_sink(self._on_raw_message)
         self._log.info(
             "正在连接 (type=%s, source=%s, target=%s)",
             self._config.connection_type,
@@ -148,7 +150,9 @@ class OneBotAdapter(PlatformAdapter):
             getattr(self._config, "url", f"{getattr(self._config, 'host', '?')}:{getattr(self._config, 'port', '?')}"),
         )
 
-        self._conn_task = asyncio.create_task(self._connection.start())
+        self._conn_task = asyncio.create_task(
+            self._connection.start(), name=f"OneBotConnection.{self._source_name}"
+        )
         self._started = True
 
         if hasattr(self._connection, "wait_for_connection"):
@@ -165,12 +169,16 @@ class OneBotAdapter(PlatformAdapter):
             return
 
         self._log.info("正在停止...")
-        try:
-            self._connection.remove_listener(self._on_raw_message)
-        except (ValueError, Exception) as e:
-            self._log.warning("移除监听器时出错: %s", e)
+        self._connection.clear_event_sink()
 
         await self._connection.close()
+
+        conn_task, self._conn_task = self._conn_task, None
+        if conn_task is not None and not conn_task.done():
+            conn_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await conn_task
+
         await self._send_client.close()
         self._started = False
         self._log.info("已停止")
