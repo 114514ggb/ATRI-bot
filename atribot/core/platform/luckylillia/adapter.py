@@ -8,7 +8,6 @@ from atribot.core.atri_config import (
 from atribot.core.platform import register_adapter
 from atribot.core.platform.luckylillia.connection import LuckyLilliaWSClient
 from atribot.core.platform.luckylillia.send import LuckyLilliaSendClient
-from atribot.core.platform.message_queue import MessageQueue
 from atribot.core.platform.onebot.adapter import OneBotAdapter
 from atribot.core.platform.onebot.connection import OneBotHttpServer, OneBotWSServer
 from atribot.core.platform.onebot.cqcode import cq_to_segments

@@ -3,16 +3,7 @@
 import asyncio
 
 from atribot.core.platform.inbound import InboundPump
-
-
-async def _wait_until(predicate, timeout: float = 2.0) -> None:  # type: ignore[no-untyped-def]
-    """轮询等待条件成立（避免固定 sleep 造成不稳定）"""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while not predicate():
-        if loop.time() > deadline:
-            raise AssertionError("等待条件超时")
-        await asyncio.sleep(0.01)
+from tests.support.helpers import wait_until
 
 
 async def test_submit_preserves_order() -> None:
@@ -29,7 +20,7 @@ async def test_submit_preserves_order() -> None:
         for i in range(5):
             assert pump.submit(i) is True
         gate.set()
-        await _wait_until(lambda: len(seen) == 5)
+        await wait_until(lambda: len(seen) == 5)
         assert seen == [0, 1, 2, 3, 4]
         assert pump.stats()["processed"] == 5
     finally:
@@ -49,7 +40,7 @@ async def test_sink_exception_is_isolated() -> None:
     try:
         for i in range(3):
             pump.submit(i)
-        await _wait_until(lambda: len(seen) == 2)
+        await wait_until(lambda: len(seen) == 2)
         assert seen == [0, 2]
         assert pump.stats()["errors"] == 1
     finally:
@@ -94,7 +85,7 @@ async def test_bounded_queue_drops_when_full() -> None:
         assert pump.submit(1) is True  # 占满队列
         assert pump.submit(2) is False  # 队满被丢弃
         gate.set()
-        await _wait_until(lambda: len(seen) == 2)
+        await wait_until(lambda: len(seen) == 2)
         assert seen == [0, 1]
         assert pump.stats()["dropped_full"] == 1
     finally:
@@ -107,7 +98,7 @@ async def test_events_without_sink_are_counted() -> None:
     pump.start()
     try:
         pump.submit({"post_type": "message"})
-        await _wait_until(lambda: pump.stats()["dropped_no_sink"] == 1)
+        await wait_until(lambda: pump.stats()["dropped_no_sink"] == 1)
     finally:
         await pump.stop()
 

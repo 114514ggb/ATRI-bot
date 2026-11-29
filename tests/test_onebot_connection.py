@@ -6,23 +6,13 @@
 import asyncio
 import json
 import logging
-from collections.abc import Callable
 
 import pytest
 
 from atribot.core.platform.onebot.connection import OneBotWSClient
+from tests.support.helpers import wait_until
 
 LOG = logging.getLogger("tests.onebot_connection")
-
-
-async def _wait_until(predicate: Callable[[], bool], timeout: float = 2.0) -> None:
-    """轮询等待条件成立（避免固定 sleep 造成不稳定）"""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while not predicate():
-        if loop.time() > deadline:
-            raise AssertionError("等待条件超时")
-        await asyncio.sleep(0.01)
 
 
 class FakeWebSocket:
@@ -98,7 +88,7 @@ async def test_echo_frame_is_not_delivered_to_sink() -> None:
     try:
         client._handle_frame(json.dumps({"echo": "unknown", "status": "ok"}))
         client._handle_frame(json.dumps({"post_type": "message", "message_id": 7}))
-        await _wait_until(lambda: bool(received))
+        await wait_until(lambda: bool(received))
         assert received == [{"post_type": "message", "message_id": 7}]
     finally:
         await client._pump.stop()
@@ -118,7 +108,7 @@ async def test_events_preserve_submit_order() -> None:
         for i in range(5):
             client._handle_frame(json.dumps({"post_type": "message", "message_id": i}))
 
-        await _wait_until(lambda: len(received) == 5)
+        await wait_until(lambda: len(received) == 5)
         assert received == [0, 1, 2, 3, 4]
     finally:
         await client._pump.stop()

@@ -1,7 +1,7 @@
 [project]
 name = "atri-bot"
 version = "1.2.4"
-description = "一个叫ATRI的qq机器人"
+description = "一个叫ATRI的qq机器人,提供聊天陪伴等服务"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
@@ -30,7 +30,6 @@ line-length = 120
 target-version = "py314"
 extend-exclude = [
     "document",
-    "test.py"
 ]
 
 [tool.ruff.lint]
