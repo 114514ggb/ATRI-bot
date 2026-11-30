@@ -113,7 +113,7 @@ multidict==7.2.1
     #   yarl
 numpy==2.5.5
     # via atri-bot (pyproject.toml)
-openai==3.58.0
+openai==3.60.0
     # via atri-bot (pyproject.toml)
 opentelemetry-api==1.45.2
     # via
@@ -164,7 +164,7 @@ referencing==0.37.0
     # via
     #   jsonschema
     #   jsonschema-specifications
-regex==2026.11.23
+regex==2026.11.25
     # via dateparser
 requests==2.34.2
     # via docker
