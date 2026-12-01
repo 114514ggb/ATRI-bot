@@ -80,7 +80,16 @@ async def api_db_status(_: None = Depends(_auth)) -> Dict[str, Any]:
     pool_info = None
     if pool is not None:
         try:
-            pool_info = {"size": pool.get_size(), "idle": pool.get_idle_size()}
+            size = pool.get_size()
+            idle = pool.get_idle_size()
+            pool_info = {
+                "size": size,
+                "idle": idle,
+                "in_use": max(0, size - idle),
+                "min": pool.get_min_size(),
+                "max": pool.get_max_size(),
+                "init": pool.get_init_size(),
+            }
         except Exception:
             pool_info = None
 

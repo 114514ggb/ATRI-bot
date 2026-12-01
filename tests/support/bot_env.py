@@ -95,7 +95,7 @@ class BotEnv:
         return self.platform_manager.event_bus
 
     async def settle(self, timeout: float = 5.0) -> None:
-        """等待队列排空且全部消息处理完毕"""
+        """等待队列排空、全部消息处理完毕，并把消息落库缓冲区写干净"""
         bus = self.platform_manager.event_bus
 
         async def _idle() -> bool:
@@ -103,6 +103,15 @@ class BotEnv:
             return self.queue.depth == 0 and not bus._pending_tasks
 
         await wait_for_coro(_idle, timeout=timeout, message="消息总线未在超时内处理完积压消息")
+        await self.flush_storage()
+
+    async def flush_storage(self) -> None:
+        """把 MessageStore 的批量缓冲区立即写出（否则断言数据库时会漏掉未 flush 的消息）"""
+        from atribot.core.cache.message_store import MessageStore
+        from atribot.core.service_container import container
+
+        if container.exists("MessageStore"):
+            await container.get_by_type(MessageStore).flush_now()
 
     async def wait_sql(self, keyword: str, count: int = 1, timeout: float = 5.0) -> None:
         """等待数据库记录中出现至少 count 条匹配 keyword 的调用"""
@@ -162,9 +171,11 @@ class BotEnv:
             await self.supervisor.stop()
 
         try:
-            from atribot.core.cache import message_store
+            from atribot.core.cache.message_store import MessageStore
+            from atribot.core.service_container import container as _container
 
-            message_store._seen_groups.clear()
+            if _container.exists("MessageStore"):
+                await _container.get_by_type(MessageStore).cleanup()
         except Exception:
             pass
 
@@ -325,13 +336,9 @@ async def boot_bot(
     os.environ[CONFIG_ENV] = str(config_path)
     os.environ[FILE_LOG_ENV] = "0"
 
-    # 1) 数据库必须先注册：message_store 在导入时就会绑定数据库实例
+    # 1) 数据库必须先注册：MessageStore 通过容器类型注入拿到它
     db = FakeDB()
     container.register("database", db)
-    from atribot.core.cache import message_store
-
-    message_store.Asyncdb = db
-    message_store._seen_groups.clear()
 
     # 2) 配置
     config = atriConfig()

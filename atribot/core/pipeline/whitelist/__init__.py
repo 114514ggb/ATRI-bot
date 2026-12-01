@@ -2,7 +2,7 @@ from logging import Logger
 from typing import TYPE_CHECKING, ClassVar
 
 from atribot.core.atri_config import atriConfig
-from atribot.core.cache.message_store import store_message_to_db
+from atribot.core.cache.message_store import MessageStore
 from atribot.core.pipeline.middleware import PipelineMiddleware
 from atribot.core.service_container import container
 
@@ -19,7 +19,9 @@ class WhitelistMiddleware(PipelineMiddleware):
 
     name: ClassVar[str] = "whitelist"
 
-    def __init__(self) -> None:
+    def __init__(self, message_store: MessageStore) -> None:
+        self._store = message_store
+        """消息落库缓冲器（非白名单群的消息也要入库）"""
         self._log: Logger = container.get_by_type(Logger).getChild("Whitelist")
         self._group_white_list: list = []
         self._root_user_id: int | str = 0
@@ -63,6 +65,6 @@ class WhitelistMiddleware(PipelineMiddleware):
             self._log.debug("群相关事件:%s",msg.event.primeval)
             return msg
 
-        await store_message_to_db(msg)#不在也存吧
+        await self._store.store(msg)#不在也存吧
 
         return None

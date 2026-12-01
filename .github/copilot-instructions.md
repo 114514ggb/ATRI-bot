@@ -10,7 +10,7 @@
   4. `_start_sandbox()` — **在服务解析之前**启动沙盒（可选，失败不阻断）：由 `sand_box.type` 选择后端 `docker`（默认）/ `none|no_sandbox|local`（本机直执行）/ `e2b`，统一经 `sandbox/factory.py` 构建，成功后注册容器服务 `"SandBox"`（cleanup=`stop`）
   5. `_resolve_services()` — 按以下 `_RESOLVE_TARGETS` 顺序解析（实例化 + 依赖注入 + `initialize()`），共 21 项：
      `HTTPClient` → `TimeTriggerSupervisor` → `MCP`(ToolManager) → `database`(AsyncPostgreSQL) → `TokenManager` → `LLMSupplier`(LLMConnectionManager) → `SkillsManager` → `MemorySystem` → `UserSystem` → `ChatManager` → `EmojiCore` → `MessageSender` → `PermissionsManagement` → `ToolCalls` → `MediaProcessor` → `CommandSystem` → `CommandLoader` → `LLMCoordinator`（服务名即类名）→ `GroupChat` → `PrivateChat` → `PluginManager`（最后解析，其 `initialize()` 会扫描并加载 `config.file_path.plugins` 下全部插件）
-  6. `_register_message_storage()` — 挂载 `WhitelistMiddleware`（群白名单过滤）到 Pipeline，并接入消息存储（`queue.set_overflow_handler(store_message_to_db)` + `event_bus.on_message(priority=101)(store_message_to_db)`）；`ChatManager` 自身注册为 Pipeline 中间件，负责向 `event._extra` 注入 `group_context` / `private_context`
+  6. `_register_message_storage()` — 挂载 `WhitelistMiddleware`（群白名单过滤）到 Pipeline，并接入消息存储 `MessageStore`（`container.register_class` + `resolve` 得到单例；`queue.set_overflow_handler(store.store)` + `event_bus.on_message(priority=101)(store.store)`）。`MessageStore` 分两条路：`users` / `user_group` 首次见到就**立即 await 写入**（`_seen_*` LRU 去重），`message` 正文进**有界队列**（上限 `MAX_PENDING`，满即丢弃并计数）由单 worker 按 `BATCH_SIZE`/`FLUSH_INTERVAL` 批量 `executemany`；worker 由容器 `cleanup()` 回收并冲尾（**不能**挂在 `create_background_task` 上）；`ChatManager` 自身注册为 Pipeline 中间件，负责向 `event._extra` 注入 `group_context` / `private_context`
   7. `_register_at_routes()` — 在 EventBus 上注册两条消息路由（两个聊天入口实例在此方法内直接构造）：
      - `@bus.on_message(rule=AtCommandRule(), priority=10)` → `CommandSystem.dispatch_command(event)`（`@` + `/` 开头的命令；处理完成后置 `event.stop_propagation = True`）
      - `@bus.on_message(priority=100)` → 群聊消息（`_extra` 含 `group_context`）走 `initiativeChat().decision(event, group_context)`（普通聊天 / 主动对话决策）；私聊消息（`_extra` 含 `private_context`）走 `privateChatTrigger().decision(event)`（LLM 私聊，受 `private_chat_white_list` 白名单限制）
@@ -18,7 +18,7 @@
   8. `_platform_manager.start_all()` — 启动所有平台适配器 + EventBus 主循环
   9. `_start_runtime_services()` — 启动 `TimeTriggerSupervisor` 循环，并以受控后台任务（名称 `BotFramework.admin_panel`）启动内置 Web 管理面板（见「Web 管理面板」一节）
   > 注：旧的 `_register_network()` / `_start_network()` 已删除；`EventTrigger`、`message_router`（`core/message_manage.py`）已成遗留代码（不再解析/调用）
-- **后台任务管理**: `BotFramework.create_background_task(coro, name=...)` 创建受控后台任务（自动跟踪、异常记录日志、`shutdown` 时统一取消）；`graceful_shutdown()` 使用 `asyncio.shield` 保护关闭流程不被取消；`shutdown()` 幂等，顺序为：停面板（≤8s）→ 取消后台任务 → 停 `TimeTriggerSupervisor` → `container.shutdown()`
+- **后台任务管理**: `BotFramework.create_background_task(coro, name=...)` 创建受控后台任务（自动跟踪、异常记录日志、`shutdown` 时统一取消）；`graceful_shutdown()` 使用 `asyncio.shield` 保护关闭流程不被取消；`shutdown()` 幂等，顺序为：停面板（≤8s）→ 取消后台任务 → 停 `TimeTriggerSupervisor` → 停适配器/EventBus（`PlatformManager.stop_all()`，幂等，容器清理时会重复调用）→ `container.shutdown()`（逆序清理：`MessageStore` 冲尾 → … → 数据库关池）
 - **依赖注入**: 使用模块级单例 `container`（`from atribot.core.service_container import container` = `DIContainer()` 单例）核心 API：
 
   | 方法 | 说明 | 推荐 |

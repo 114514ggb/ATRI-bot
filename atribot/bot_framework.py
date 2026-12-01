@@ -157,15 +157,19 @@ class BotFramework:
 
     async def _register_message_storage(self) -> None:
         """注册内部处理中间件什么的"""
-        from atribot.core.cache.message_store import store_message_to_db
+        from atribot.core.cache.message_store import MessageStore
         from atribot.core.pipeline.whitelist import WhitelistMiddleware
-        
+
+        #消息落库缓冲
+        container.register_class(MessageStore)
+        message_store = await container.resolve(MessageStore)
+
         #白名单
-        await self._platform_manager.pipeline.add_middleware(WhitelistMiddleware())
-        
+        await self._platform_manager.pipeline.add_middleware(WhitelistMiddleware(message_store))
+
         #存储
-        self._platform_manager.queue.set_overflow_handler(store_message_to_db)
-        self._platform_manager.event_bus.on_message(priority=101)(store_message_to_db)
+        self._platform_manager.queue.set_overflow_handler(message_store.store)
+        self._platform_manager.event_bus.on_message(priority=101)(message_store.store)
 
     def _register_at_routes(self) -> None:
         """注册消息路由监听器到 EventBus
@@ -345,17 +349,27 @@ class BotFramework:
         await self._stop_admin_panel()
         await self._cancel_background_tasks()
 
-        # 调度器没有注册容器 cleanup，这里显式停止，
-        # 避免其主循环拖到事件循环收尾才被取消（关机日志会停在莫名的一行）
         if container.exists("TimeTriggerSupervisor"):
             try:
                 await container.get("TimeTriggerSupervisor").stop()
             except Exception:
                 self.log.exception("停止调度器失败，忽略并继续关闭")
 
+        await self._stop_platform_layer()
+
         await container.shutdown()
 
         self._is_shutdown = True
+
+    async def _stop_platform_layer(self) -> None:
+        """停止所有平台适配器与 EventBus"""
+        manager = self._platform_manager
+        if manager is None:
+            return
+        try:
+            await manager.stop_all()
+        except Exception:
+            self.log.exception("停止平台适配器失败，忽略并继续关闭")
 
     async def _stop_admin_panel(self) -> None:
         """通知管理面板平滑退出"""

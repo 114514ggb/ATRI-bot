@@ -1,5 +1,6 @@
 import asyncio
-from contextvars import ContextVar, Token
+from contextvars import ContextVar
+from logging import Logger
 from typing import List, Literal, Optional, Tuple, overload
 
 import asyncpg
@@ -13,7 +14,27 @@ from asyncpg.exceptions import (
 from atribot.common_utils.text_sanitize import sanitize_db_params
 from atribot.core.atri_config import atriConfig
 from atribot.core.db.async_db_basics import AsyncDatabaseBase
-from atribot.core.service_container import ServiceBase
+from atribot.core.service_container import ServiceBase, container
+
+POOL_MIN_SIZE = 2
+"""连接池最小连接数"""
+
+POOL_MAX_SIZE = 8
+"""连接池最大连接数"""
+
+POOL_WATCHDOG_INTERVAL = 60.0
+"""连接池看门狗巡检间隔(秒)"""
+
+CLOSE_TIMEOUT = 10.0
+"""关闭连接池时等待连接归还的上限(秒)，超时强制终止"""
+
+ACQUIRE_TIMEOUT = 5.0
+"""预热/补连时单次 acquire 的等待上限(秒)"""
+
+
+def _db_logger() -> Logger:
+    """数据库模块日志器(与 AsyncDatabaseBase.__init__ 指向同一个 atri-bot.DB)"""
+    return container.get_by_type(Logger).getChild("DB")
 
 
 class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
@@ -22,14 +43,18 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
     _pool: Optional[asyncpg.Pool] = None
     _init_lock = asyncio.Lock()
     _context_conn: ContextVar[Optional[asyncpg.Connection]] = ContextVar('conn', default=None)
-    _context_token: ContextVar[Optional[Token]] = ContextVar('token', default=None)
+    _conn_owner: ContextVar[Optional[asyncio.Task]] = ContextVar('conn_owner', default=None)
+    """当前持有连接的任务"""
+    _conn_depth: ContextVar[int] = ContextVar('conn_depth', default=0)
+    """同一任务内 `async with` 的嵌套深度"""
 
     def __init__(self):
         super().__init__()
+        self._watchdog_task: Optional[asyncio.Task] = None
 
     @classmethod
     async def factory(cls, config: atriConfig) -> "AsyncPostgreSQL":
-        """从配置提取连接参数（库名取自 config.database.database）"""
+        """从配置提取连接参数(库名取自 config.database.database)"""
         return await cls.create(
             host=config.database.host,
             user=config.database.user,
@@ -39,16 +64,21 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
         )
         
     async def cleanup(self) -> None:
+        await self._stop_watchdog()
         await self.close_pool()
 
     async def initialize(self) -> None:
-        """连接池创建后自动执行数据库表结构迁移"""
+        """连接池就绪后：执行表结构迁移 → 预热到下限 → 启动连接池看门狗"""
         from atribot.core.db.schema_migration import run_migrations
 
         try:
             await run_migrations(self, log=self.log)
         except Exception as e:
-            self.log.warning(f"数据库表结构迁移执行失败（不阻断启动）: {e}")
+            self.log.warning(f"数据库表结构迁移执行失败(不阻断启动): {e}")
+
+        await self._ensure_pool_floor()
+        self.log.info(f"数据库连接池状态：{self._describe_pool()}")
+        self._start_watchdog()
 
     @classmethod
     async def create(
@@ -58,12 +88,13 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
         user: str = "atri",
         password: str = "180710",
         database: str = "atri",
-        min_size: int = 2,
-        max_size: int = 8,
+        min_size: int = POOL_MIN_SIZE,
+        max_size: int = POOL_MAX_SIZE,
+        init_size: Optional[int] = None,
         **kwargs
     ) -> "AsyncPostgreSQL":
         """
-        创建并初始化一个 PostgreSQL 连接池（单例模式）
+        创建并初始化一个 PostgreSQL 连接池(单例模式)
 
         Args:
             host (str): 数据库主机地址,默认为 "localhost"
@@ -71,8 +102,9 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
             user (str): 数据库用户名,默认为 "postgres"
             password (str): 数据库密码,默认为空字符串。
             database (str): 数据库名称,默认为 "postgres"
-            min_size (int): 连接池最小连接数,默认为 2
+            min_size (int): 连接池最小连接数(下限),默认为 2
             max_size (int): 连接池最大连接数,默认为 8
+            init_size (int | None): 创建时预连接的条数,缺省等于 min_size(asyncpg 0.32 起 min_size 只表示下限)
             **kwargs: 其他传递给 `asyncpg.create_pool` 的关键字参数,如 `command_timeout`、`server_settings` 等
 
         Returns:
@@ -84,6 +116,8 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
         
         async with cls._init_lock:
             if cls._pool is None:
+                if init_size is None:
+                    init_size = min_size
                 try:
                     cls._pool = await asyncpg.create_pool(
                         host=host,
@@ -93,49 +127,147 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
                         database=database,
                         min_size=min_size,
                         max_size=max_size,
+                        init_size=init_size,
                         **kwargs
                     )
                 except Exception as e:
-                    raise Exception(f"创建数据库连接池失败: {e}")
-                cls().log.info(f"PostgreSQL连接池已创建（大小：{min_size}-{max_size}）")
+                    raise Exception(f"创建数据库连接池失败: {e}") from e
+                pool = cls._pool
+                _db_logger().info(
+                    f"PostgreSQL连接池已创建(参数 {min_size}-{max_size}，预热 {init_size}；"
+                    f"实测连接 {pool.get_size()}/{pool.get_min_size()} 条)"
+                )
             return cls()
     
     @classmethod
-    async def close_pool(cls):
+    async def close_pool(cls) -> None:
         """关闭连接池"""
-        if cls._pool:
-            await cls._pool.close()
-            cls._pool = None
+        pool = cls._pool
+        if pool is None:
+            return
+        cls._pool = None
+        try:
+            await asyncio.wait_for(pool.close(), timeout=CLOSE_TIMEOUT)
+        except Exception as e:
+            _db_logger().warning(f"关闭连接池失败({CLOSE_TIMEOUT:.0f}s 内未全部归还)，强制终止: {e}")
+            pool.terminate()
     
     async def __aenter__(self):
         """获取连接"""
         if self._pool is None:
             raise RuntimeError("数据库连接池未初始化")
         
-        if self._context_conn.get() is not None:
+        if self._context_conn.get() is not None and self._conn_owner.get() is asyncio.current_task():
+            self._conn_depth.set(self._conn_depth.get() + 1)
             return self
         
         conn = await self._pool.acquire()
-        token = self._context_conn.set(conn)
-        self._context_token.set(token)
+        self._context_conn.set(conn)
+        self._conn_owner.set(asyncio.current_task())
+        self._conn_depth.set(1)
         return self
     
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         """释放连接回池"""
-        token = self._context_token.get()
-        if token is not None:
-            conn = self._context_conn.get()
-            if conn:
-                await self._pool.release(conn)
-            self._context_conn.reset(token)
-            self._context_token.set(None)
+        if self._conn_owner.get() is not asyncio.current_task():
+            return  # ContextVar 副本来自别的任务，不能替它释放
+
+        depth = self._conn_depth.get() - 1
+        if depth > 0:
+            self._conn_depth.set(depth)
+            return
+
+        conn = self._context_conn.get()
+        self._conn_depth.set(0)
+        self._context_conn.set(None)
+        self._conn_owner.set(None)
+        if conn is not None and self._pool is not None:
+            await self._pool.release(conn)
     
+    def _current_conn(self) -> Optional[asyncpg.Connection]:
+        """当前任务在上下文里持有的连接"""
+        conn = self._context_conn.get()
+        if conn is None:
+            return None
+        if self._conn_owner.get() is not asyncio.current_task():
+            return None
+        return conn
+
     def get_connection(self) -> asyncpg.Connection:
         """获取当前上下文连接"""
-        conn = self._context_conn.get()
+        conn = self._current_conn()
         if conn is None:
             raise RuntimeError("未在异步上下文管理器中使用数据库连接")
         return conn
+
+
+    def _describe_pool(self) -> str:
+        """连接池状态摘要(日志与监控共用)"""
+        pool = self._pool
+        if pool is None:
+            return "未创建"
+        return ",".join([
+            f"连接 {pool.get_size()}",
+            f"空闲 {pool.get_idle_size()}",
+            f"下限 {pool.get_min_size()}",
+            f"上限 {pool.get_max_size()}",
+            f"预热 {pool.get_init_size()}",
+        ])
+
+    async def _ensure_pool_floor(self) -> bool:
+        """确保池内连接数不低于 min_size"""
+        pool = self._pool
+        if pool is None:
+            return False
+
+        min_size = pool.get_min_size()
+        if pool.get_size() >= min_size:
+            return True
+
+        acquired: List[asyncpg.Connection] = []
+        try:
+            for _ in range(pool.get_max_size()):
+                if pool.get_size() >= min_size:
+                    break
+                acquired.append(
+                    await asyncio.wait_for(pool.acquire(), timeout=ACQUIRE_TIMEOUT)
+                )
+        except Exception as e:
+            self.log.warning(f"连接池补连失败({self._describe_pool()}): {e}")
+        finally:
+            await asyncio.gather(*(pool.release(conn) for conn in acquired), return_exceptions=True)
+
+        if pool.get_size() >= min_size:
+            return True
+        self.log.warning(f"连接池仍低于下限：{self._describe_pool()}")
+        return False
+
+    def _start_watchdog(self) -> None:
+        """启动连接池看门狗(幂等)"""
+        if self._watchdog_task is not None and not self._watchdog_task.done():
+            return
+        self._watchdog_task = asyncio.create_task(
+            self._pool_watchdog(), name="AsyncPostgreSQL.pool_watchdog"
+        )
+
+    async def _stop_watchdog(self) -> None:
+        """取消连接池看门狗"""
+        task, self._watchdog_task = self._watchdog_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _pool_watchdog(self) -> None:
+        """定期巡检：连接数低于下限时补连"""
+        while True:
+            await asyncio.sleep(POOL_WATCHDOG_INTERVAL)
+            pool = self._pool
+            if pool is None or pool.is_closing():
+                return
+            if pool.get_size() >= pool.get_min_size():
+                continue
+            self.log.warning(f"连接池低于下限：{self._describe_pool()}，开始补连")
+            await self._ensure_pool_floor()
 
     @overload
     async def _execute_with_pool(
@@ -167,26 +299,12 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
         params: Tuple = None,
         fetch_type: Literal["one","all"] | None = None
     ) -> tuple[Record] | Record | None:
-
-        conn = self._context_conn.get()
-        temp_conn = None
-
-        try:
-            if conn is None:
-                temp_conn = await self._pool.acquire()
-                conn = temp_conn
-
-            return await self._execute_with_retry(conn, query, params or (), fetch_type)
-
-        except (UniqueViolationError, ForeignKeyViolationError) as e:
-            self.log.error(f"数据库约束冲突: {e}")
-            raise
-        except Exception as e:
-            self.log.error(f"SQL执行错误: {e}, 查询: {query}, 参数: {params}")
-            raise
-        finally:
-            if temp_conn:
-                await self._pool.release(temp_conn)
+        """优先复用上下文连接，没有则临时从池里借一条"""
+        conn = self._current_conn()
+        if conn is not None:
+            return await self._guarded(conn, query, params or (), fetch_type)
+        async with self._pool.acquire() as conn:
+            return await self._guarded(conn, query, params or (), fetch_type)
 
     async def _dispatch_execute(
         self,
@@ -200,7 +318,8 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
             return await conn.fetchrow(query, *args)
         if fetch_type == "all":
             return await conn.fetch(query, *args)
-        return await conn.execute(query, *args)
+        await conn.execute(query, *args)
+        return None
 
     async def _execute_with_retry(
         self,
@@ -241,6 +360,39 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
             self.log.debug(f"清洗后参数: {cleaned_list} (原始错误: {e})")
             await conn.executemany(query, cleaned_list)
 
+    async def _guarded(
+        self,
+        conn: Optional[asyncpg.Connection],
+        query: str,
+        params: Tuple,
+        fetch_type: Literal["one", "all"] | None,
+    ) -> tuple[Record] | Record | None:
+        """执行单条语句并统一记录错误"""
+        try:
+            return await self._execute_with_retry(conn, query, params, fetch_type)
+        except (UniqueViolationError, ForeignKeyViolationError) as e:
+            self.log.error(f"数据库约束冲突: {e}")
+            raise
+        except Exception as e:
+            self.log.error(f"SQL执行错误: {e}, 查询: {query}, 参数: {params}")
+            raise
+
+    async def _guarded_many(
+        self,
+        conn: Optional[asyncpg.Connection],
+        query: str,
+        args_list: List[Tuple],
+    ) -> None:
+        """批量执行并统一记录错误"""
+        try:
+            await self._executemany_with_retry(conn, query, args_list)
+        except (UniqueViolationError, ForeignKeyViolationError) as e:
+            self.log.error(f"数据库约束冲突: {e}")
+            raise
+        except Exception as e:
+            self.log.error(f"SQL executemany 错误: {e}, 查询: {query}")
+            raise
+
     @overload
     async def execute_with_pool(
         self,
@@ -271,21 +423,7 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
         params: Optional[Tuple] = None,
         fetch_type: Literal["one","all"] | None = None
     ) -> tuple[Record] | Record | None:
-
-        conn = self._context_conn.get()
-
-        try:
-            result = await self._execute_with_retry(conn, query, params or (), fetch_type)
-            if fetch_type is None:
-                return
-            return result
-
-        except (UniqueViolationError, ForeignKeyViolationError) as e:
-            self.log.error(f"数据库约束冲突: {e}")
-            raise
-        except Exception as e:
-            self.log.error(f"SQL执行错误: {e}, 查询: {query}, 参数: {params}")
-            raise
+        return await self._guarded(self._current_conn(), query, params or (), fetch_type)
 
     async def executemany_with_pool(
         self,
@@ -300,15 +438,7 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
                 VALUES ($1,$2,$3,$4,$5)
             args_list: 每条记录对应的参数元组
         """
-        conn = self._context_conn.get()
-        try:
-            await self._executemany_with_retry(conn, query, args_list)
-        except (UniqueViolationError, ForeignKeyViolationError) as e:
-            self.log.error(f"数据库约束冲突: {e}")
-            raise
-        except Exception as e:
-            self.log.error(f"SQL executemany 错误: {e}, 查询: {query}")
-            raise
+        await self._guarded_many(self._current_conn(), query, args_list)
     
     
     async def execute_SQL(self, sql: str, argument: Tuple = None) -> list[Record]:

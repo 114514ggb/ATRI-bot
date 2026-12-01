@@ -21,9 +21,6 @@
 - 队列上限保持生产默认 ``MAX_QUEUE_SIZE``，不改生产代码。
 - 延迟指标取 ``atriMessageEvent.latency_seconds``（入队 → dispatch 入口）。
 """
-
-from __future__ import annotations
-
 import argparse
 import asyncio
 import atexit

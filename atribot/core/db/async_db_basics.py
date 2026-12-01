@@ -4,17 +4,14 @@ from contextvars import ContextVar
 from logging import Logger
 from typing import Any, Literal, Optional, Tuple
 
-from aiomysql import Pool
-
 from atribot.core.service_container import container
 
 
 class AsyncDatabaseBase(ABC):
     """异步数据库连接池抽象基类"""
-    _pool: Optional[Pool] = None
+    _pool: Optional[Any] = None
     _init_lock = asyncio.Lock()
     _context_conn: ContextVar[Optional[Any]] = ContextVar('conn', default=None)
-    _context_cursor: ContextVar[Optional[Any]] = ContextVar('cursor', default=None)
     
     def __init__(self):
         self.log: Logger = container.get_by_type(Logger).getChild("DB")

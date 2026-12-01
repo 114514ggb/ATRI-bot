@@ -182,6 +182,9 @@ class PlatformManager:
 
     async def stop_all(self) -> None:
         """停止所有适配器及 EventBus"""
+        if not self._running and self._bus_task is None:
+            return
+
         self._running = False
 
         #停止消费新消息

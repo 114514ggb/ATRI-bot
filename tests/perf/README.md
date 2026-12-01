@@ -3,6 +3,8 @@
 离线性能脚本，用于观察"大量消息同时涌入"时链路的实际表现。复用
 `tests/support/bot_env.py` 的完整离线链路：
 
+> 数据库性能基准（临时库 + 现有库 A/B）见 [`db_bench.md`](db_bench.md)。
+
 ```
 假适配器注入原始事件 → OneBotAdapter 解析 → MessageQueue
   → Pipeline（白名单 + ChatManager 上下文中间件）
@@ -58,7 +60,7 @@ uv run python -m tests.perf.message_backlog_bench --scenario all
 |---|---|
 | 成功入队 | `total_pushed - overflow - dropped`，真正进入 `MessageQueue` 的消息数 |
 | 完成分发 | 探针监听器统计的、真正进入 `EventBus.dispatch` 的消息数 |
-| 溢出落库 | 队列满时被 overflow handler（`store_message_to_db`）直接落库的条数 |
+| 溢出落库 | 队列满时被 overflow handler（`MessageStore.store`，进落库缓冲区）的条数 |
 | 非消息事件丢弃 | 队列满时非 `message` 类事件被直接丢弃的条数（本脚本注入的都是消息，通常为 0） |
 | 过期丢弃 | 出队时 `is_discardable()`（默认接收超过 60s）判定过期的条数 |
 | 峰值队列深度 | 后台采样得到的 `queue.depth` 峰值，与 `maxsize` 对照 |

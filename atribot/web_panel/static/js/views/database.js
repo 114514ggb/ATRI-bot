@@ -85,7 +85,8 @@ async function loadOverview(section, ctx) {
 function renderPage(section, ctx, status, tables) {
   const pool = status.pool;
   const verShort = (status.version || '').split(' on ')[0];
-  const poolText = pool ? `${pool.size - pool.idle}/${pool.size}` : '—';
+  const poolRange = pool && pool.min != null && pool.max != null ? `（${pool.min}-${pool.max}）` : '';
+  const poolText = pool ? `${pool.size - pool.idle}/${pool.size}${poolRange}` : '—';
 
   section.innerHTML = `
     <div class="db-conn-line">

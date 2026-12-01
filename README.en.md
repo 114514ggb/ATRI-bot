@@ -437,13 +437,13 @@ Pipeline (WhitelistMiddleware group whitelist filtering + ChatManager context in
       ▼
 EventBus (dispatch by PostType)
       │
-      ├──► Message storage listener (priority=101, persists to message table)
+      ├──► Message storage listener (priority=101, MessageStore → message table)
       ├──► AtCommandRule route  (@bot /cmd commands → CommandSystem)
       ├──► Plugin event handlers (Plugin.on_message / on_notice, etc.)
       └──► Chat route (priority=100: group initiativeChat / private privateChatTrigger → LLM decision)
 ```
 
-Group chats are handled by `GroupChat`, private chats by `PrivateChat`. The command and chat routes are registered in `bot_framework._register_at_routes()`; the whitelist middleware and message storage are wired by `_register_message_storage()` (storage listener priority 101 runs before the chat route at 100); plugin handlers are auto-scanned and mounted by `PluginManager` at startup.
+Group chats are handled by `GroupChat`, private chats by `PrivateChat`. The command and chat routes are registered in `bot_framework._register_at_routes()`; the whitelist middleware and message storage are wired by `_register_message_storage()` (storage listener priority 101 runs before the chat route at 100); plugin handlers are auto-scanned and mounted by `PluginManager` at startup. `MessageStore` uses two paths: `users` / `user_group` are written immediately on first sight (foreign keys and later features need them), while `message` rows go through a bounded queue and are written in batches; overflow is dropped and counted, and the queue is flushed on shutdown.
 
 Besides the message backbone, the `web_panel/` module runs a visual admin & chat panel as an in-process background task (uvicorn bound to `127.0.0.1`, route prefix `/admin/`) — panel failures never affect the bot's main service.
 

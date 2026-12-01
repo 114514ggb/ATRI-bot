@@ -522,13 +522,13 @@ Pipeline (WhitelistMiddleware 群白名单过滤 + ChatManager 上下文注入)
       ▼
 EventBus (按 PostType 分发)
       │
-      ├──► 消息存储监听          (priority=101，入库 message 表)
+      ├──► 消息存储监听          (priority=101，MessageStore 写入 message 表)
       ├──► AtCommandRule 路由    (@bot /cmd 命令 → CommandSystem)
       ├──► 插件事件处理器        (Plugin.on_message / on_notice 等)
       └──► 聊天路由              (priority=100：群聊 initiativeChat / 私聊 privateChatTrigger → LLM 决策)
 ```
 
-群聊由 `GroupChat` 处理，私聊由 `PrivateChat` 处理；命令与聊天两条路由在 `bot_framework._register_at_routes()` 注册，白名单中间件与消息存储由 `_register_message_storage()` 接线（存储监听优先级 101，先于聊天路由 100 执行），插件处理器由 `PluginManager` 在启动时自动扫描并挂载。
+群聊由 `GroupChat` 处理，私聊由 `PrivateChat` 处理；命令与聊天两条路由在 `bot_framework._register_at_routes()` 注册，白名单中间件与消息存储由 `_register_message_storage()` 接线（存储监听优先级 101，先于聊天路由 100 执行），插件处理器由 `PluginManager` 在启动时自动扫描并挂载。消息存储 `MessageStore` 分两条路：`users` / `user_group`（后续功能与外键依赖）首次见到就立即写库，`message` 正文进有界队列批量写入，队列满直接丢弃并计数，关机时冲完剩余。
 
 **支撑系统**：除了消息主干，项目还包含以下后台支撑模块——
 

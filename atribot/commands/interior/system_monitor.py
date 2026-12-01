@@ -211,18 +211,26 @@ class SystemMonitor:
         output.append(f"连接池实例:      {'已创建' if pool else '未创建'}")
 
         if pool:
+            values: dict[str, int] = {}
             for label, method_name in [
                 ("最小连接数", "get_min_size"),
                 ("最大连接数", "get_max_size"),
-                ("当前连接数", "get_size"),
+                ("预热连接数", "get_init_size"),
+                ("池内连接数", "get_size"),
                 ("空闲连接数", "get_idle_size"),
             ]:
                 getter = self._safe_attr(pool, method_name)
-                if callable(getter):
-                    try:
-                        output.append(f"{label}:      {getter()}")
-                    except Exception:
-                        output.append(f"{label}:      获取失败")
+                if not callable(getter):
+                    continue
+                try:
+                    values[label] = getter()
+                    output.append(f"{label}:      {values[label]}")
+                except Exception:
+                    output.append(f"{label}:      获取失败")
+
+            if "池内连接数" in values and "空闲连接数" in values:
+                in_use = max(0, values["池内连接数"] - values["空闲连接数"])
+                output.append(f"使用中连接数:    {in_use}")
 
         try:
             async with db as conn_db:
@@ -232,7 +240,9 @@ class SystemMonitor:
                         (SELECT COUNT(*) FROM atri_memory) AS atri_memory_count,
                         (SELECT COUNT(*) FROM message) AS message_count,
                         (SELECT COUNT(*) FROM users) AS users_count,
-                        (SELECT COUNT(*) FROM user_group) AS user_group_count
+                        (SELECT COUNT(*) FROM user_group) AS user_group_count,
+                        (SELECT COUNT(*) FROM pg_stat_activity
+                         WHERE datname = current_database()) AS activity_count
                     """,
                     params = None,
                     fetch_type = "one"
@@ -243,6 +253,7 @@ class SystemMonitor:
                     output.append(f"message:          {table_count_row.get('message_count', 0)}")
                     output.append(f"users:            {table_count_row.get('users_count', 0)}")
                     output.append(f"user_group:       {table_count_row.get('user_group_count', 0)}")
+                    output.append(f"服务端会话数:    {table_count_row.get('activity_count', 0)}")
         except Exception as e:
             output.append(f"连通性检查:      异常 ({type(e).__name__})")
 
