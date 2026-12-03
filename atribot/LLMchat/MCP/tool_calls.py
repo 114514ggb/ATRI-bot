@@ -1120,3 +1120,14 @@ class ToolCalls(ServiceBase):
     def executor(self) -> ToolExecutionEngine:
         """获取工具执行引擎实例"""
         return self._executor
+
+    def get_func(self, name: str) -> FunctionTool | None:
+        """按名称获取已注册的工具
+
+        Args:
+            name: 工具名称
+
+        Returns:
+            工具对象，未找到时为 None
+        """
+        return self._registry.get_func(name)

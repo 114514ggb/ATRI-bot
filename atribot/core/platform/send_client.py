@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Optional, TypedDict
+from typing import ClassVar, Optional, TypedDict
 
 from atribot.core.type.bot_types import MessageEventEnvelope
 from atribot.core.type.chat_message_types import GroupMessage, PrivateMessage, SendMessage
@@ -60,6 +60,35 @@ class SendClientBase(ABC):
                     set_input_status, set_friend_add_request
         - QQ空间: send_qzone_msg, delete_qzone_msg
     """
+
+    supports_streaming: ClassVar[bool] = False
+    """平台是否支持增量流式发送(边生成边推送)，默认不支持"""
+
+    async def send_stream_delta(
+        self,
+        delta: str,
+        *,
+        group_id: Optional[int] = None,
+        user_id: Optional[int] = None,
+        message_id: Optional[int] = None,
+    ) -> Optional[dict]:
+        """增量流式发送一个文本片段
+
+        默认不支持，平台实现后覆写此方法并把 ``supports_streaming`` 置为 True。
+
+        Args:
+            delta: 本次增量文本
+            group_id: 目标群号(群聊)
+            user_id: 目标用户(私聊)
+            message_id: 需要续接的目标消息 ID(平台支持原地更新时使用)
+
+        Raises:
+            NotImplementedError: 当前平台未实现增量发送
+        """
+        # TODO(stream): 各平台实现增量发送后覆写此方法
+        raise NotImplementedError(
+            f"{type(self).__name__} 不支持增量流式发送"
+        )
 
     @abstractmethod
     async def send(self, message: SendMessage) -> Optional[dict]:

@@ -28,6 +28,9 @@ class AgentEventType(Enum):
     RUN_SUMMARY = auto()
     """多步最终汇总"""
 
+    GENERATION_COMPLETED = auto()
+    """LLM 生成完成(携带完整 GenerationResponse)"""
+
     ERROR = auto()
 
 
@@ -294,6 +297,35 @@ class RunSummary(AgentSummary):
 
 
 @dataclass(slots=True)
+class GenerationCompleted(AgentSummary):
+    """LLM 生成完成事件 — LLMCoordinator.run() 的终止产出
+
+    ``stream=True`` 时前面会依次产出流式中间事件；``stream=False`` 时是唯一产出。
+
+    Attributes:
+        response: 完整的 GenerationResponse(新增上下文 / 回复文本 / 用量等)
+        metadata: 额外元数据
+    """
+
+    response: Any = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    event_type: Literal[AgentEventType.GENERATION_COMPLETED] = field(
+        default=AgentEventType.GENERATION_COMPLETED, init=False
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        response = self.response
+        return {
+            "event_type": self.event_type.name,
+            "model": getattr(response, "model", None),
+            "reply_text": list(getattr(response, "reply_text", []) or []),
+            "reasoning_content": list(getattr(response, "reasoning_content", []) or []),
+            "message_count": len(getattr(response, "messages", []) or []),
+            "metadata": self.metadata,
+        }
+
+
+@dataclass(slots=True)
 class AgentError(AgentSummary):
     """Agent 运行时错误汇总
 
@@ -410,6 +442,14 @@ def run_summary(
         finish_reason=finish_reason,
         metadata=metadata or {},
     )
+
+
+def generation_completed(
+    response: Any,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> GenerationCompleted:
+    """创建 LLM 生成完成事件"""
+    return GenerationCompleted(response=response, metadata=metadata or {})
 
 
 def agent_error(

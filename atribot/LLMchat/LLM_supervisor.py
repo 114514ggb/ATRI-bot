@@ -1,7 +1,8 @@
+import json
 import re
 from dataclasses import dataclass, field
 from logging import Logger
-from typing import Any
+from typing import Any, AsyncGenerator
 
 from mcp.types import BlobResourceContents, CallToolResult, TextResourceContents
 
@@ -18,6 +19,14 @@ from atribot.core.type.llm_message_types import (
     ChatMessages,
     ToolCallDict,
 )
+from atribot.LLMchat.agent.runners.response import (
+    AgentEvent,
+    GenerationCompleted,
+    generation_completed,
+    tool_call_result,
+)
+from atribot.LLMchat.agent.runners.stream_events import StreamAccumulator
+from atribot.LLMchat.hooks import BaseLLMHooks, fire_hooks
 from atribot.LLMchat.MCP.tool_calls import ToolCalls
 from atribot.LLMchat.MCP.tool_model import ToolSet
 from atribot.LLMchat.MCP.tool_repeat_guard import ToolRepeatGuard, append_hint_to_output
@@ -25,6 +34,21 @@ from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.model_api.ai_connection_manager import LLMConnectionManager
 from atribot.LLMchat.model_api.llm_types import ChatCompletion
 from atribot.LLMchat.model_api.model_api_basics import model_api_basics
+
+_MAX_TOOL_ROUNDS = 10
+"""工具调用最大轮数，防止无限循环"""
+
+_MAX_EMPTY_RETRIES = 5
+"""空响应重试上限"""
+
+_MAX_STREAM_RESUMES = 5
+"""流式中断后的续写上限"""
+
+_TOOL_OUTPUT_LIMIT = 20000
+"""工具返回结果的截断长度"""
+
+_CONTINUE_PROMPT = "上一条回复在传输中断处被截断，请紧接着继续输出剩余部分，不要重复已输出的内容"
+"""流式中断续写时追加的指令"""
 
 
 @dataclass(slots=True)
@@ -91,7 +115,9 @@ class GenerationRequest():
     video_sense: bool = False
     """当前模型是否支持视频输入，回退到备用模型时据此重建请求负载"""
     user_id: str | None = None
-    """请求体中的 user_id，用于供应商侧的内容安全 / KVCache / 调度隔离"""
+    """请求体中的 user_id,用于供应商侧的内容安全 / KVCache / 调度隔离"""
+    hooks: list[BaseLLMHooks] = field(default_factory=list)
+    """生命周期钩子(见 atribot.LLMchat.hooks.BaseLLMHooks)"""
 
 @dataclass(slots=True)
 class GenerationRequestSimplify():
@@ -126,7 +152,9 @@ class GenerationRequestSimplify():
     video_sense: bool = False
     """当前模型是否支持视频输入，回退到备用模型时据此重建请求负载"""
     user_id: str | None = None
-    """请求体中的 user_id，用于供应商侧的内容安全 / KVCache / 调度隔离"""
+    """请求体中的 user_id,用于供应商侧的内容安全 / KVCache / 调度隔离"""
+    hooks: list[BaseLLMHooks] = field(default_factory=list)
+    """生命周期钩子(见 atribot.LLMchat.hooks.BaseLLMHooks)"""
 
 class LLMSRequestFailed(Exception):
     """LLM请求失败异常
@@ -172,6 +200,91 @@ class LLMSRequestFailed(Exception):
         return self.response
 
 
+class _RunState:
+    """单次 run() 的局部状态
+
+    ``LLMCoordinator`` 是容器单例且会被多会话并发调用，
+    因此所有运行时状态必须放在每次调用新建的局部对象里。
+    """
+
+    def __init__(self, request: GenerationRequest | GenerationRequestSimplify) -> None:
+        self.request = request
+        self.history: Context = Context(messages=list(request.increment_messages or []))
+        """本轮新增的上下文(increment + assistant/tool)"""
+        self.reply_text: list[str] = []
+        """每轮一段的回复文本"""
+        self.reasoning_content: list[str] = []
+        """每轮一段的思考过程"""
+        self.metadata: dict[str, Any] = {}
+        """最近一次用量信息"""
+        self.model_api: model_api_basics | None = None
+        self.step_index: int = 0
+        self.repeat_guard: ToolRepeatGuard = ToolRepeatGuard()
+        self.round_assistant_message: AssistantMessage | None = None
+        """当前轮的助手消息"""
+        self.round_usage: dict[str, Any] = {}
+        """当前轮的用量信息"""
+
+    def payload_messages(self) -> ChatMessages:
+        """本轮实际要发送的增量消息"""
+        return self.history.get_messages()
+
+    def record_round(self, assistant_message: AssistantMessage) -> None:
+        """记录一轮的文本/思考/用量"""
+        if reasoning := assistant_message.get("reasoning_content"):
+            self.reasoning_content.append(reasoning)
+        if content := assistant_message.get("content"):
+            self.reply_text.append(content)
+        if self.round_usage:
+            self.metadata = self.round_usage
+
+    def absorb(self, accumulator: StreamAccumulator) -> None:
+        """把流式中断前已产出的内容并入结果，作为上层续写的起点"""
+        if not accumulator.content:
+            return
+        self.reply_text.append(accumulator.content)
+        if accumulator.reasoning_content:
+            self.reasoning_content.append(accumulator.reasoning_content)
+        self.history.add_assistant_message(
+            accumulator.content,
+            reasoning_content=accumulator.reasoning_content or None,
+        )
+
+    def build_response(self) -> GenerationResponse:
+        """构建最终响应"""
+        return GenerationResponse(
+            model=self.request.model,
+            messages=self.history.messages,
+            reply_text=self.reply_text,
+            reasoning_content=self.reasoning_content,
+            metadata=self.metadata,
+        )
+
+    def snapshot(self, accumulator: StreamAccumulator | None = None) -> GenerationResponse:
+        """构建当前进度的响应副本(不改动自身状态)"""
+        reply_text = list(self.reply_text)
+        reasoning_content = list(self.reasoning_content)
+        messages = list(self.history.messages)
+
+        if accumulator is not None and accumulator.content:
+            reply_text.append(accumulator.content)
+            if accumulator.reasoning_content:
+                reasoning_content.append(accumulator.reasoning_content)
+            messages.append({"role": "assistant", "content": accumulator.content})
+
+        return GenerationResponse(
+            model=self.request.model,
+            messages=messages,
+            reply_text=reply_text,
+            reasoning_content=reasoning_content,
+            metadata=self.metadata,
+        )
+
+    def partial_response(self) -> GenerationResponse:
+        """不可恢复时交给上层的部分结果"""
+        return self.build_response()
+
+
 class LLMCoordinator():
     """获取LLM响应的主类,面向openAI的格式"""
     
@@ -181,261 +294,421 @@ class LLMCoordinator():
         self.log: Logger = container.get_by_type(Logger).getChild("LLMCoord")
         self._media_processor: MediaProcessor = container.get_by_type(MediaProcessor)
         
+    # ------------------------------------------------------------------
+    # 公共入口
+    # ------------------------------------------------------------------
+
     async def step(self, request: GenerationRequest) -> GenerationResponse:
-        """对于GenerationRequest的主处理函数
+        """``GenerationRequest`` 的兼容入口(非流式，返回完整响应)
 
         Args:
             request (GenerationRequest): 输入
 
         Returns:
             GenerationResponse: 输出
-        """ 
+        """
         increase_context = self.get_init_context(request)
-            
-        model_api = request.model_api or (self.supplier.get_filtration_connection(
-            supplier_name=request.supplier_name,
-            model_name=request.model,
-        )[0]).connection_object
-
-        #中断继续
-        if request.generation_response is not None:
-            return await self.resume_step(request,model_api,increase_context)
-                
-        api_reply, assistant_message, content = await self._get_assistant_message_with_retry(
-            request = request,
-            increase_context  = increase_context,
-            model_api  = model_api
+        return await self.collect(
+            GenerationRequestSimplify(
+                model=request.model,
+                messages=request.messages,
+                supplier_name=request.supplier_name,
+                increment_messages=increase_context.messages,
+                model_api=request.model_api,
+                tool_json=request.tool_json,
+                parameter=request.parameter,
+                generation_response=request.generation_response,
+                message_data=request.message_data,
+                visual_sense=request.visual_sense,
+                audio_sense=request.audio_sense,
+                video_sense=request.video_sense,
+                user_id=request.user_id,
+                hooks=request.hooks,
+            )
         )
-        return await self._handle_assistant_message(
-            request = request,
-            api_reply = api_reply,
-            assistant_message = assistant_message,
-            content = content,
-            increase_context = increase_context,
-            model_api = model_api
-        )
-        
 
-    async def run(self, request: GenerationRequestSimplify) -> GenerationResponse:
-        """对于GenerationRequest的主处理函数,运行后产生结果,中间会处理工具掉用
+    async def collect(
+        self, request: GenerationRequest | GenerationRequestSimplify
+    ) -> GenerationResponse:
+        """消费 :meth:`run` 生成器并返回最终响应
 
         Args:
-            request (GenerationRequest): 输入
+            request: 输入
 
         Returns:
             GenerationResponse: 输出
-        """ 
-        increase_context = Context(messages = request.increment_messages[:])#浅拷贝一个应该够用了
-        
-        model_api = request.model_api or (self.supplier.get_filtration_connection(
-            supplier_name=request.supplier_name,
-            model_name=request.model,
-        )[0]).connection_object
-
-        #中断继续
-        if request.generation_response is not None:
-            return await self.resume_step(request,model_api,increase_context)
-        
-        api_reply, assistant_message, content = await self._get_assistant_message_with_retry(
-            request = request,
-            increase_context  = increase_context,
-            model_api  = model_api
-        )
-        return await self._handle_assistant_message(
-            request = request,
-            api_reply = api_reply,
-            assistant_message = assistant_message,
-            content = content,
-            increase_context = increase_context,
-            model_api = model_api
-        )
-
-    
-    async def resume_step(
-        self, 
-        request: GenerationRequest | GenerationRequestSimplify, 
-        model_api: model_api_basics, 
-        increase_context: Context
-    ) -> GenerationResponse:
-        """从中断继续请求
-
-        Args:
-            request (GenerationRequest): 输入
-            model_api (model_api_basics): 模型api实例
-            increase_context (Context): 新增上下文
-
-        Returns:
-            GenerationResponse: 返回
         """
-        self.log.debug("从中断继续请求!")
-        
-        for msg in request.generation_response.messages: 
-            if msg['role'] in ['assistant','tool']:
-                increase_context.messages.append(msg)
-        
-        api_reply,assistant_message, content = await self._get_assistant_message_with_retry(
-            request = request,
-            increase_context  = increase_context,
-            model_api  = model_api
-        )
-        return await self._handle_assistant_message(
-            request = request,
-            api_reply = api_reply,
-            assistant_message = assistant_message,
-            content = content,
-            increase_context = increase_context,
-            model_api = model_api
-        )
+        response: GenerationResponse | None = None
+        async for event in self.run(request):
+            if isinstance(event, GenerationCompleted):
+                response = event.response
 
+        if response is None:
+            raise LLMSRequestFailed(
+                RuntimeError("生成器未产出 GenerationCompleted"),
+                None,
+                custom_message="LLM 生成未产出最终响应",
+            )
+        return response
 
-    async def _handle_assistant_message(
-        self,
-        request: GenerationRequest | GenerationRequestSimplify,
-        api_reply: ChatCompletion,
-        assistant_message: AssistantMessage,
-        content: str | None,
-        increase_context: Context,
-        model_api: model_api_basics
-    ) -> GenerationResponse:
-        """统一处理助手消息中的工具调用与普通回复分支"""
-        if tool_calls := assistant_message.get('tool_calls'):
-            increase_context.add_assistant_tool_message(
-                content,
-                tool_calls = tool_calls,
-                reasoning_content = assistant_message.get("reasoning_content")
+    async def run(
+        self, request: GenerationRequest | GenerationRequestSimplify
+    ) -> AsyncGenerator[AgentEvent, None]:
+        """执行一次完整生成，按需实时产出中间事件
+
+        - ``request.parameter['stream']`` 为真：逐 chunk 产出
+          ``ReasoningDeltaChunk`` / ``TextDeltaChunk`` / ``ToolCallStartChunk`` /
+          ``ToolCallResultChunk`` 等中间事件
+        - 为假：不产出中间事件，只产出一次 ``GenerationCompleted``
+
+        两种情况都以一个 ``GenerationCompleted`` 结束。实例是容器单例，
+        全部运行状态放在局部 ``_RunState`` 中，可被多会话并发调用。
+
+        Raises:
+            LLMSRequestFailed: 重试耗尽，异常内携带已产出的部分结果
+
+        Yields:
+            AgentEvent: 中间事件与最终的 GenerationCompleted
+        """
+        state = _RunState(request)
+
+        await fire_hooks(request.hooks, self.log, "before_run", request)
+
+        try:
+            async for event in self._run_rounds(state):
+                yield event
+        except LLMSRequestFailed:
+            raise
+        except Exception as e:
+            await fire_hooks(request.hooks, self.log, "on_error", request, e)
+            raise LLMSRequestFailed(e, state.partial_response()) from e
+
+        response = state.build_response()
+        await fire_hooks(request.hooks, self.log, "after_run", request, response)
+        yield generation_completed(response)
+
+    async def _run_rounds(
+        self, state: "_RunState"
+    ) -> AsyncGenerator[AgentEvent, None]:
+        """按轮次推进：请求 -> 工具调用 -> 下一轮，直到模型不再调用工具"""
+        request = state.request
+        state.model_api = self._resolve_model_api(request)
+        self._restore_resume(state)
+
+        for round_index in range(_MAX_TOOL_ROUNDS):
+            await fire_hooks(
+                request.hooks,
+                self.log,
+                "on_round_start",
+                request,
+                round_index,
+                state.payload_messages(),
             )
 
-            return await self.tool_calls_while(
-                request = request,
-                tool_calls = tool_calls,
-                assistant_message = assistant_message,
-                increase_context = increase_context,
-                model_api = model_api
-            )
-            
-        # increase_context.messages.append(assistant_message)
-        increase_context.add_assistant_message(
-            content = assistant_message.get("content",""),
-            reasoning_content = assistant_message.get("reasoning_content"),
-            extra_content = assistant_message.get("extra_content")
-         )
-        
-        return self._update_response(
-            GenerationResponse(
-                model = request.model,
-                messages = increase_context.messages,
-                metadata = api_reply.get("usage", {})
-            ),
-            assistant_message
-        )
-        
-       
-    async def tool_calls_while(
-        self, 
-        request: GenerationRequest | GenerationRequestSimplify, 
-        tool_calls: list[ToolCallDict],
-        assistant_message: AssistantMessage, 
-        increase_context: Context, 
-        model_api: model_api_basics
-    ) -> GenerationResponse:
-        """处理模型有工具调用的情况
+            async for event in self._request_round(state, round_index):
+                yield event
 
-        Args:
-            request (GenerationRequest): 输入
-            tool_calls (list): 调用的工具list
-            assistant_message (dict): 模型上一次返回
-            increase_context (Context): 新增的上下文部分
-            model_api (model_api_basics): api响应实例
-
-        Returns:
-            GenerationResponse: 返回
-        """
-        self.log.debug("模型进入工具调用!")
-        
-        response = request.generation_response or GenerationResponse(model = request.model)
-        repeat_guard = ToolRepeatGuard()
-        
-        for _ in range(10):#防止无限循环调用
-            
-            self._update_response(response, assistant_message)
-
-            for tool_call in tool_calls:#可能一次里面调用多少工具 
-                tool_name = ""
-                tool_input = "{}"
-
-                try:
-                    function = tool_call['function']
-                    tool_name = function['name']
-                    tool_input = function['arguments']
-
-                    tool_output: CallToolResult | Any = await self.tool_management.calls(tool_name, tool_input, request.message_data)
-                    if isinstance(tool_output, CallToolResult):
-                        tool_output = await self._format_mcp_result_rich(tool_output, request.visual_sense, request.audio_sense)
-                    else:
-                        tool_output = str(tool_output)
-
-                except ToolSearchRequested as e:
-                    tool_output = self._handle_tool_search_request(request, e)
-
-                except Exception as e:
-                    text = f"调用工具发生错误。\nErrors:{e}"
-                    self.log.error(text,exc_info=True)
-                    tool_output = text
-
-                self.log.debug(f"工具调用输出:{tool_output}")
-                
-                # 截断防止有的工具返回过长的结果
-                if isinstance(tool_output, str):
-                    tool_output = tool_output[:20000]
-                elif isinstance(tool_output, list):
-                    for part in tool_output:
-                        if part.get("type") == "text":
-                            part["text"] = part["text"][:20000]
-
-                # 命中重复调用提示时直接追加到工具结果尾部,不额外插入消息
-                if tool_name and (hint := repeat_guard.observe(tool_name)):
-                    tool_output = append_hint_to_output(tool_output, hint)
-                    self.log.info(f"检测到连续重复工具调用: {tool_name}")
-
-                increase_context.add_tool_message(
-                    tool_name,
-                    tool_call['id'],
-                    tool_output,
+            assistant_message = state.round_assistant_message
+            if assistant_message is None:
+                raise LLMSRequestFailed(
+                    RuntimeError("模型未返回有效的 assistant 消息"),
+                    state.partial_response(),
                 )
-              
+
+            state.record_round(assistant_message)
+
+            tool_calls = assistant_message.get("tool_calls")
+            if not tool_calls:
+                state.history.add_assistant_message(
+                    content=assistant_message.get("content") or "",
+                    reasoning_content=assistant_message.get("reasoning_content"),
+                    extra_content=assistant_message.get("extra_content"),
+                )
+                return
+
+            state.history.add_assistant_tool_message(
+                assistant_message.get("content"),
+                tool_calls,
+                reasoning_content=assistant_message.get("reasoning_content"),
+            )
+
+            async for event in self._execute_tools(state, tool_calls):
+                yield event
+
+        self.log.warning(f"工具调用达到上限 {_MAX_TOOL_ROUNDS} 轮,强制结束")
+
+    async def _request_round(
+        self, state: _RunState, round_index: int
+    ) -> AsyncGenerator[AgentEvent, None]:
+        """发起一轮请求，流式/非流式自动分发"""
+        if state.request.parameter.get("stream"):
+            async for event in self._stream_round(state, round_index):
+                yield event
+            return
+
+        api_reply = await self._nonstream_round(state, round_index)
+        state.round_assistant_message = api_reply["choices"][0]["message"]
+        state.round_usage = api_reply.get("usage") or {}
+
+    async def _stream_round(
+        self, state: "_RunState", round_index: int
+    ) -> AsyncGenerator[AgentEvent, None]:
+        """流式请求一轮，中断时按已输出内容续写"""
+        request = state.request
+        accumulator = StreamAccumulator(step_index=state.step_index)
+        extra_messages: list[dict[str, Any]] = []
+        resume_count = 0
+
+        while True:
+            payload = self._build_payload(
+                request, state.payload_messages(), extra_messages
+            )
+            payload["stream"] = True
+            payload["model"] = request.model
+
             try:
-                api_reply,assistant_message, content = await self._get_assistant_message_with_retry(
-                    request = request,
-                    increase_context  = increase_context,
-                    model_api  = model_api
-                )
+                async for chunk in state.model_api.client_post_stream(payload):
+                    for event in accumulator.feed(chunk):
+                        yield event
+                break
+
             except Exception as e:
-                response.messages = increase_context.messages
-                raise LLMSRequestFailed(e, response)
-            
-            if usage := api_reply.get("usage"):
-                response.metadata = usage
-                
-            if tool_calls := assistant_message.get('tool_calls'):
-                increase_context.add_assistant_tool_message(
-                    content,
-                    tool_calls,
-                    reasoning_content = assistant_message.get("reasoning_content")
+                dropped = accumulator.drop_incomplete_tool_calls()
+                if dropped:
+                    self.log.warning(
+                        f"流式中断,丢弃 {len(dropped)} 个未完成的工具调用(不执行也不重试)"
+                    )
+
+                partial = state.snapshot(accumulator)
+                await fire_hooks(
+                    request.hooks, self.log, "on_stream_interrupt", request, e, partial
+                )
+
+                if resume_count >= _MAX_STREAM_RESUMES:
+                    state.absorb(accumulator)
+                    raise
+
+                resume_count += 1
+                await fire_hooks(
+                    request.hooks, self.log, "on_retry", request, resume_count, e, partial
+                )
+
+                if not accumulator.has_output and not accumulator.tool_calls:
+                    #还没有任何可见输出，整轮重来
+                    self.log.warning(f"流式请求失败,重新请求(第 {resume_count} 次): {e}")
+                    accumulator = StreamAccumulator(step_index=state.step_index)
+                    extra_messages = []
+                    continue
+
+                #已有输出：把已输出内容作为助手前缀，让模型接着写
+                self.log.warning(
+                    f"流式中断,按已输出内容续写(第 {resume_count} 次): {e}"
+                )
+                prefix_content = accumulator.content
+                prefix_reasoning = accumulator.reasoning_content
+                extra_messages = []
+                if prefix := accumulator.prefix_message():
+                    extra_messages.append(prefix)
+                extra_messages.append({"role": "user", "content": _CONTINUE_PROMPT})
+
+                accumulator = StreamAccumulator(step_index=state.step_index)
+                accumulator.seed(prefix_content, prefix_reasoning)
+
+        if not accumulator.content and not accumulator.tool_calls:
+            raise LLMSRequestFailed(
+                ValueError(f"在{_MAX_EMPTY_RETRIES}次尝试后仍未能获取有效回复"),
+                state.partial_response(),
+            )
+
+        state.round_assistant_message = accumulator.to_assistant_message()
+        state.round_usage = accumulator.usage or {}
+
+    async def _nonstream_round(
+        self, state: "_RunState", round_index: int
+    ) -> ChatCompletion:
+        """非流式请求一轮(含空响应重试)"""
+        request = state.request
+        messages = state.payload_messages()
+
+        for _ in range(_MAX_EMPTY_RETRIES):
+            payload = self._build_payload(request, messages)
+
+            if request.parameter:
+                api_reply: ChatCompletion = await state.model_api.generate_json_ample(
+                    model=request.model, remainder=payload
                 )
             else:
-                increase_context.add_assistant_message(
-                    content = content,
-                    reasoning_content = assistant_message.get("reasoning_content"),
-                    extra_content = assistant_message.get("extra_content")
+                api_reply = await state.model_api.generate_text_tools(
+                    model=request.model,
+                    messages=payload["messages"],
+                    tools=payload.get("tools") or [],
+                    user_id=request.user_id,
                 )
-                break
-        
-        self.log.debug("工具调用结束!")
-        
-        response.messages = increase_context.messages
-        
-        return self._update_response(response, assistant_message)
-    
+
+            self.log.debug(f"模型返回:{api_reply}")
+
+            choices = (api_reply or {}).get("choices")
+            if not choices:
+                continue
+
+            assistant_message: AssistantMessage = choices[0]["message"]
+            if assistant_message.get("content") or assistant_message.get("tool_calls"):
+                return api_reply
+
+        raise LLMSRequestFailed(
+            ValueError(f"在{_MAX_EMPTY_RETRIES}次尝试后仍未能获取有效回复"),
+            state.partial_response(),
+        )
+
+    async def _execute_tools(
+        self, state: "_RunState", tool_calls: list[ToolCallDict]
+    ) -> AsyncGenerator[AgentEvent, None]:
+        """执行一批工具调用，产出结果事件并把工具消息写入上下文"""
+        request = state.request
+
+        for tool_call in tool_calls:
+            function = tool_call.get("function") or {}
+            try:
+                arguments = json.loads(function.get("arguments") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                arguments = {}
+            await fire_hooks(
+                request.hooks,
+                self.log,
+                "on_tool_call",
+                request,
+                function.get("name", ""),
+                arguments,
+            )
+
+        results = await self.tool_management.executor.execute_batch(
+            tool_calls=tool_calls,
+            get_func=self.tool_management.get_func,
+            message_data=request.message_data,
+        )
+
+        # 恢复工具调用在原始请求中的顺序
+        order = {
+            (tool_call.get("id") or (tool_call.get("function") or {}).get("name", "")): index
+            for index, tool_call in enumerate(tool_calls)
+        }
+        results.sort(key=lambda item: order.get(item.tool_call_id, len(order)))
+
+        for result in results:
+            tool_name = result.tool_name
+            tool_call_id = result.tool_call_id
+
+            if isinstance(result.exception, ToolSearchRequested):
+                tool_output: CallToolResult | Any = self._handle_tool_search_request(
+                    request, result.exception
+                )
+            elif isinstance(result.result, CallToolResult):
+                tool_output = await self._format_mcp_result_rich(
+                    result.result, request.visual_sense, request.audio_sense
+                )
+            else:
+                tool_output = str(result.result)
+
+            tool_output = self._truncate_tool_output(tool_output)
+
+            # 命中重复调用提示时直接追加到工具结果尾部,不额外插入消息
+            if tool_name and (hint := state.repeat_guard.observe(tool_name)):
+                tool_output = append_hint_to_output(tool_output, hint)
+                self.log.info(f"检测到连续重复工具调用: {tool_name}")
+
+            self.log.debug(f"工具调用输出:{tool_output}")
+            await fire_hooks(
+                request.hooks, self.log, "on_tool_return", request, tool_name, tool_output
+            )
+
+            yield tool_call_result(
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                result=tool_output,
+                is_error=result.is_error,
+                step_index=state.step_index,
+            )
+
+            state.history.add_tool_message(tool_name, tool_call_id, tool_output)
+
+    @staticmethod
+    def _truncate_tool_output(tool_output: CallToolResult | Any) -> CallToolResult | Any:
+        """截断过长的工具返回结果"""
+        if isinstance(tool_output, str):
+            return tool_output[:_TOOL_OUTPUT_LIMIT]
+        if isinstance(tool_output, list):
+            for part in tool_output:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    part["text"] = part["text"][:_TOOL_OUTPUT_LIMIT]
+        return tool_output
+
+    def _restore_resume(self, state: "_RunState") -> None:
+        """把上次中断留下的上下文恢复到本轮"""
+        generation_response = state.request.generation_response
+        if generation_response is None:
+            return
+
+        self.log.debug("从中断继续请求!")
+        for msg in generation_response.messages:
+            if msg.get("role") in ("assistant", "tool"):
+                state.history.messages.append(msg)
+
+        # 中断点是纯文本时追加续写指令(工具调用中断则最后一条是 tool，无需指令)
+        if state.history.messages and state.history.messages[-1].get("role") == "assistant":
+            state.history.messages.append({"role": "user", "content": _CONTINUE_PROMPT})
+
+    def _resolve_model_api(
+        self, request: GenerationRequest | GenerationRequestSimplify
+    ) -> model_api_basics:
+        """获取本次请求使用的模型 api 实例"""
+        if request.model_api is not None:
+            return request.model_api
+
+        candidates = self.supplier.get_filtration_connection(
+            supplier_name=request.supplier_name,
+            model_name=request.model,
+        )
+        if not candidates:
+            raise ValueError(
+                f"未找到可用的模型连接(supplier={request.supplier_name!r}, "
+                f"model={request.model!r})"
+            )
+
+        # get_filtration_connection 返回的是连接对象列表，兼容两种形态
+        candidate = candidates[0]
+        return getattr(candidate, "connection_object", None) or candidate
+
+    @staticmethod
+    def _is_stream(request: GenerationRequest | GenerationRequestSimplify) -> bool:
+        """是否启用流式输出"""
+        return bool((request.parameter or {}).get("stream"))
+
+    def _build_payload(
+        self,
+        request: GenerationRequest | GenerationRequestSimplify,
+        messages: ChatMessages,
+        extra_messages: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """拼装请求体(不含 model 与 stream 标记)"""
+        tools = (
+            self.tool_management.get_openai(toolset=request.tool_json)
+            if request.tool_json is not None
+            else None
+        )
+
+        merged: list[Any] = [*(request.messages or []), *messages]
+        if extra_messages:
+            merged.extend(extra_messages)
+
+        payload: dict[str, Any] = {"messages": merged}
+        if tools is not None:
+            payload["tools"] = tools
+        if request.parameter:
+            payload.update(request.parameter)
+        if request.user_id:
+            payload["user_id"] = request.user_id
+        return payload
+
     def _handle_tool_search_request(
         self,
         request: GenerationRequest | GenerationRequestSimplify,
@@ -497,17 +770,6 @@ class LLMCoordinator():
             increase_context.add_user_message(base_message)
         
         return increase_context
-
-    def _update_response(self, response: GenerationResponse, assistant_message: AssistantMessage) -> GenerationResponse:
-        """更新response"""
-        
-        if explicit_reasoning := assistant_message.get("reasoning_content"):
-            response.reasoning_content.append(explicit_reasoning)
-            
-        if cleaned_content := assistant_message.get("content") or "":
-            response.reply_text.append(cleaned_content)
-            
-        return response
 
     
     async def _format_mcp_result_rich(
@@ -650,47 +912,6 @@ class LLMCoordinator():
         return "\n".join(parts)
     
 
-    async def _get_assistant_message_with_retry(
-        self,
-        request: GenerationRequest|GenerationRequestSimplify,
-        increase_context: Context,
-        model_api: model_api_basics,
-        max_retries: int = 5
-    ) -> tuple[ChatCompletion, AssistantMessage, str | None]:
-        """获取模型回复，包含重试机制
-        
-        Args:
-            request (GenerationRequest): 生成请求
-            increase_context (Context): 上下文
-            model_api (model_api_basics): 模型API实例
-            max_retries (int): 最大重试次数
-        
-        Returns:
-            tuple[ChatCompletion, AssistantMessage, str | None]: 响应原始消息体、整个助手消息体和助手文本(如果有的话)组成的Tuple
-        
-        Raises:
-            ValueError: 当空回复次数超过阈值时抛出
-        """
-        for _ in range(max_retries):       
-            api_reply: ChatCompletion = await self.get_chat_json(
-                request = request,
-                messages = increase_context.get_messages(),
-                model_api = model_api
-            )
-            
-            self.log.debug(f"模型返回:{api_reply}")
-            
-            assistant_message: AssistantMessage = api_reply['choices'][0]['message']
-            content = assistant_message.get('content')
-            
-            if content:
-                return api_reply,assistant_message, content
-            elif assistant_message.get("tool_calls"):
-                return api_reply,assistant_message, None
-        
-        raise ValueError(f"在{max_retries}次尝试后仍未能获取有效回复")
-    
-    
     @staticmethod
     def extract_thought(text: str) -> tuple[str, str]:
         """
@@ -717,43 +938,29 @@ class LLMCoordinator():
         messages: ChatMessages, 
         model_api: model_api_basics
     ) -> ChatCompletion:
-        """发起向api的请求
+        """发起一次非流式 api 请求(兼容入口)
+
+        流式请求请直接使用 :meth:`run` 生成器。
 
         Args:
-            request (GenerationRequest | GenerationRequestSimplify): _description_
+            request (GenerationRequest | GenerationRequestSimplify): 请求体
             messages (ChatMessages): 消息的新增部分
-            model_api (model_api_basics): _description_
+            model_api (model_api_basics): 模型 api 实例
 
         Returns:
             ChatCompletion: 请求回的json
         """
-        tools = (
-            self.tool_management.get_openai(toolset=request.tool_json)
-            if request.tool_json is not None
-            else None
-        )
+        payload = self._build_payload(request, messages)
+
         if request.parameter:
-            parameter = {
-                "messages": request.messages + messages, 
-                "tools":  tools,
-                **request.parameter
-            }
-            if request.user_id:
-                parameter["user_id"] = request.user_id
-            if request.parameter.get('stream'):
-                return await model_api.generate_json_ample_stream(
-                    model = request.model,
-                    remainder = parameter
-                )
-            
             return await model_api.generate_json_ample(
                 model = request.model,
-                remainder = parameter
+                remainder = payload
             )
-        else:
-            return await model_api.generate_text_tools(
-                model = request.model,
-                messages = request.messages + messages, 
-                tools = tools,
-                user_id = request.user_id
-            )
+
+        return await model_api.generate_text_tools(
+            model = request.model,
+            messages = payload["messages"],
+            tools = payload.get("tools") or [],
+            user_id = request.user_id
+        )

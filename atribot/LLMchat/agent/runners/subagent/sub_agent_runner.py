@@ -22,19 +22,17 @@ from atribot.LLMchat.agent.runners.response import (
     AgentEvent,
     StepSummary,
     agent_error,
-    reasoning_delta,
     run_summary,
     step_summary,
-    text_delta,
     tool_call_result,
-    tool_call_start,
 )
+from atribot.LLMchat.agent.runners.stream_events import StreamAccumulator
 from atribot.LLMchat.MCP.tool_calls import ToolCalls
 from atribot.LLMchat.MCP.tool_model import ToolSet
 from atribot.LLMchat.MCP.tool_repeat_guard import ToolRepeatGuard
 from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.model_api.ai_connection_manager import LLMConnectionManager
-from atribot.LLMchat.model_api.llm_types import ChatCompletion, ChatCompletionChunk, ChatCompletionMessage
+from atribot.LLMchat.model_api.llm_types import ChatCompletion, ChatCompletionMessage
 from atribot.LLMchat.model_api.model_api_basics import model_api_basics
 
 _MAX_EMPTY_RETRIES = 5  # 空响应重试次数
@@ -265,7 +263,6 @@ class SubAgentRunner(BaseAgentRunner):
             - ``ReasoningDeltaChunk`` — 思考过程增量
             - ``TextDeltaChunk`` — 文本增量
             - ``ToolCallStartChunk`` — 工具调用开始(首次检测到完整工具名时)
-            - ``AgentStatusChunk`` — 状态变更
         """
         model_api = self._supplier_api
         model = self.agent_data.model_name
@@ -284,98 +281,16 @@ class SubAgentRunner(BaseAgentRunner):
         if self.agent_data.user_id:
             payload["user_id"] = self.agent_data.user_id
 
-        #流式状态
-        reasoning_content = ""
-        content = ""
-        tool_calls: List[Dict[str, Any]] = []
-        usage: Optional[Dict[str, Any]] = None
-        # 用于跟踪已产出 ToolCallStartChunk 的工具(按 index 记录工具名)
-        _started_tool_names: Dict[int, str] = {}
+        accumulator = StreamAccumulator(step_index=self._step_index)
 
         async for chunk in model_api.client_post_stream(payload):
-            chunk:ChatCompletionChunk
-            
-            choices = chunk.get("choices")
-            if not choices:
-                continue
-
-            delta = choices[0].get("delta", {})
-
-            # OpenRouter / Ollama 等使用 reasoning 字段
-            if dr := (delta.get("reasoning_content") or delta.get("reasoning")):
-                reasoning_content += dr
-                yield reasoning_delta(delta=dr, step_index=self._step_index)
-
-            if dc := delta.get("content"):
-                content += dc
-                yield text_delta(delta=dc, step_index=self._step_index)
-
-            if dtc := delta.get("tool_calls"):
-                for tool_call_delta in dtc:
-                    index: int = tool_call_delta.get("index", len(tool_calls))
-
-                    while len(tool_calls) <= index:
-                        tool_calls.append({
-                            "id": "",
-                            "type": "function",
-                            "function": {"name": "", "arguments": ""},
-                            "index": len(tool_calls),
-                        })
-
-                    current = tool_calls[index]
-
-                    if tool_call_delta.get("id"):
-                        current["id"] += tool_call_delta["id"]
-
-                    if tool_call_delta.get("type"):
-                        current["type"] = tool_call_delta["type"]
-
-                    if "function" in tool_call_delta:
-                        df = tool_call_delta["function"]
-                        cf = current["function"]
-
-                        if "name" in df:
-                            cf["name"] += df["name"]
-
-                        if "arguments" in df:
-                            cf["arguments"] += df["arguments"]
-
-                    tool_name = current["function"]["name"]
-                    if tool_name and index not in _started_tool_names:
-                        _started_tool_names[index] = tool_name
-                        yield tool_call_start(
-                            tool_name=tool_name,
-                            tool_call_id=current["id"] or tool_name,
-                            arguments={},
-                            step_index=self._step_index,
-                        )
-
-            # 捕获 usage(通常出现在最后一个 chunk)
-            if "usage" in chunk:
-                usage = chunk["usage"]
-
-        #组装最终消息
-        assistant_message: Dict[str, Any] = {"role": "assistant"}
-        if reasoning_content:
-            assistant_message["reasoning_content"] = reasoning_content
-        if content:
-            assistant_message["content"] = content
-        if tool_calls:
-            # 清理内部标记字段
-            for tc in tool_calls:
-                tc.pop("index", None)
-            assistant_message["tool_calls"] = tool_calls
-
-        api_reply: Dict[str, Any] = {
-            "choices": [{"index": 0, "message": assistant_message}],
-        }
-        if usage:
-            api_reply["usage"] = usage
+            for event in accumulator.feed(chunk):
+                yield event
 
         # 写入实例状态
-        self._last_api_reply = api_reply
-        self._last_assistant_message = assistant_message
-        self._last_content = content or None
+        self._last_api_reply = accumulator.to_chat_completion()
+        self._last_assistant_message = accumulator.to_assistant_message()
+        self._last_content = accumulator.content or None
 
     async def _do_llm_request(self) -> AsyncGenerator[AgentEvent, None]:
         """统一的 LLM 请求入口，流式/非流式自动分发"""

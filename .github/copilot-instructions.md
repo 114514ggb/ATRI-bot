@@ -80,7 +80,7 @@
 | `database` | `AsyncPostgreSQL` | `get_by_type(AsyncPostgreSQL)` 或 `get("database")` | ✅ `close_pool()` | 需 `async with` 使用 |
 | `TokenManager` | `TokenManager` | `get_by_type(TokenManager)` | — | Token 用量统计 |
 | `LLMSupplier` | `LLMConnectionManager` | `get_by_type(LLMConnectionManager)` 或 `get("LLMSupplier")` | ✅ `close()` | LLM 供应商连接管理 |
-| `LLMCoordinator` | `LLMCoordinator` | `get_by_type(LLMCoordinator)` | — | LLM 调度协调（**服务名即类名**，不存在 `LLMSupervisor` 服务名） |
+| `LLMCoordinator` | `LLMCoordinator` | `get_by_type(LLMCoordinator)` | — | LLM 调度协调（**服务名即类名**，不存在 `LLMSupervisor` 服务名）；`run()` 为异步生成器（流式事件 + `GenerationCompleted`），`collect()` 取最终响应 |
 | `CommandSystem` | `CommandSystem` | `get_by_type(CommandSystem)` | — | 命令注册与解析 |
 | `MemorySystem` | `MemorySystem` | `get_by_type(MemorySystem)` | — | 记忆系统门面（聚合 Retriever/Extractor/Consolidator） |
 | `SandBox` | `SandBoxBase`（`DockerSandbox` / `NoSandbox` / `E2BSandbox`） | `get_by_type(SandBoxBase)` 或 `get("SandBox")`（先 `exists` 检查） | ✅ `stop()` | 后端由 `sand_box.type` 选定：docker（默认）/ local / e2b；初始化失败不阻断；工具层须惰性获取（见沙盒工具约束） |
@@ -337,7 +337,7 @@ async def main(**kwargs) -> Any:
 
 ### 3. 工具预设与 deferred 工具发现
 - 预设配置位于 `config.tool_presets`，支持两种形态：list（全部默认启用）或 dict `{"default": [...], "deferred": [...]}`；`deferred` 名单中的工具不直接提供给 LLM，而是通过 `tool_search` 动态发现（`tool_search` 自身必须放在 `default`）
-- 每轮对话由 `ChatBasics._prepare_round_toolset()` 复制模板 `ToolSet`（`replace()` 为浅拷贝，必须每轮 `copy()`，否则会污染长生命周期模板预设）；`LLMCoordinator.get_chat_json()` 每次 API 请求重读 `request.tool_json`，本轮内动态追加的工具即时生效
+- 每轮对话由 `ChatBasics._prepare_round_toolset()` 复制模板 `ToolSet`（`replace()` 为浅拷贝，必须每轮 `copy()`，否则会污染长生命周期模板预设）；`LLMCoordinator._build_payload()` 每次 API 请求重读 `request.tool_json`，本轮内动态追加的工具即时生效
 - `tool_search` 触发流程：抛 `ToolSearchRequested`（`atribot/core/type/context_types.py`）→ `LLMCoordinator._handle_tool_search_request` → `ToolCalls.enable_deferred_tools(query, limit, target_toolset, preset_name)` 评分并临时加入本轮可用工具，下一轮自动还原
 - 相关 API：`ToolCalls.resolve_toolset(preset=...)` / `get_openai(toolset=...)` / `enable_deferred_tools()` / `get_deferred_tools_prompt(preset)`；`ToolSet` 定义于 `atribot/LLMchat/MCP/tool_model.py`；评分函数 `score_tool` 位于 `tool_calls.py` 模块级
 
@@ -423,6 +423,19 @@ async def main(**kwargs) -> Any:
 - **PluginManager API**（`container.get_by_type(PluginManager)`）：`load_plugin(module_path)` / `unload_plugin(module_path)` / `reload_plugin(module_path)`（热重载：清 `sys.modules` 后重新导入，无文件监听）/ `get_plugin(module_path)` / `list_plugins()` / `loaded_plugins`；未初始化时调用抛 `RuntimeError`
 - **内置插件**：`emoji_like`（消息贴表情镜像）、`group_manager`（关键词回复 + 群成员变动通知 + 加群审批）、`poke_reaction`（戳一戳反馈）
 - 插件可通过 `container.get_by_type(...)` 访问全部核心服务
+
+### 8. LLM 流式生成事件与钩子
+- `LLMCoordinator.run(request: GenerationRequestSimplify)` 是**异步生成器**（与 `agent/runners/base_runner.py` 同构），状态全部放在每次调用新建的局部 `_RunState`（服务是容器单例、会被多会话并发调用，**禁止挂实例状态**）
+  - `request.parameter["stream"] = True`：逐 chunk 产出 `ReasoningDeltaChunk` / `TextDeltaChunk` / `ToolCallStartChunk` / `ToolCallResultChunk`
+  - 为假：不产出中间事件，只产出一个 `GenerationCompleted`（`agent/runners/response.py`）
+  - 两种形态都以 `GenerationCompleted`（携带完整 `GenerationResponse`）结束；`collect(request)` 直接取最终响应，`step()` 保留兼容签名
+- **断点续写**：流式中断且已有输出时丢弃半截 `tool_calls`（不执行、不重试），把已输出内容作为 assistant 前缀 + 续写指令再请求（上限 `_MAX_STREAM_RESUMES=5`），已推送增量不重复推送；`reply_text` 每轮只保留一条合并文本（JSON action 不会被拆碎）
+- **失败传递**：重试耗尽抛 `LLMSRequestFailed(error, partial)`；`chat.py` 的备用模型列表逻辑不变，但会以 `e.get_response()` 作为续写起点，**跨备用模型也能接着已输出内容继续**
+- **工具调用统一**：`LLMCoordinator` 与 `SubAgentRunner` 共用 `ToolCalls.executor.execute_batch()`（并发/background、per-tool 信号量、统一错误文本、`ToolSearchRequested`）；`ToolCalls.get_func(name)` 为公共访问入口
+- **钩子**：
+  - LLM 层：`atribot/LLMchat/hooks.py::BaseLLMHooks`（`before_run` / `after_run` / `on_round_start` / `on_retry` / `on_stream_interrupt` / `on_tool_call` / `on_tool_return` / `on_error`），挂到 `GenerationRequest(Simplify).hooks`，异常只记日志
+  - chat 层：`ChatBasics._consume_generation()` 统一消费事件，可覆写 `_on_generation_event` / `_on_text_delta` / `_on_tool_call_start` / `_on_tool_call_result` / `_should_stream_response` / `_supports_incremental_send` / `_send_incremental_delta` / `_on_fallback_model`
+  - 平台层：`SendClientBase.supports_streaming`（默认 `False`）+ `send_stream_delta()`（默认 `NotImplementedError`）——**增量发送目前无平台声明，留作计划**
 
 ## SendMessage API（SendClientBase / event.send_client）
 > ~~`SendMessage` 服务~~（旧 `QQAPIClient` / `container.get("SendMessage")` 已废弃删除）。发送能力统一走 `atriMessageEvent` 信封体系：事件处理函数中用 `event.send_client`（`SendClientBase`）；广播发送用 `container.get_by_type(PlatformManager).send(GroupMessage(...))`（遍历全部适配器逐个发送）
@@ -537,7 +550,7 @@ async with db as db:
 - **运行 Bot**: 从**项目根目录**执行 `uv run main.py` 或 `python main.py`，路径解析依赖工作目录
 - **数据库 Schema**: 修改持久化逻辑前先查看 `docker/db/info.sql`，所有新建表应在此文件定义
 - **LLM 供应商配置**: 在 `assets/supplier_config.json` 的 `api` 数组添加条目：`name` + `base_url` + `api_key` + `models` + `model_parameter`（JSON 键为 `models`，dataclass 字段名才是 `model_dict`）；`api_key` 为 list 时走号池轮询；智谱 bigModel 为普通配置条目（**无硬编码注册**；`model_api/bigModel_api.py` 为未引用的死代码）
-- **备用模型**: `config.model.standby_model` 列表维护备选模型；切换逻辑在 `chat.py`（`GroupChat`/`PrivateChat` 的请求封装按列表逐个回退，含视觉能力差异处理），`LLMCoordinator` 本身不做降级
+- **备用模型**: `config.model.standby_model` 列表维护备选模型；切换逻辑在 `chat.py`（`GroupChat`/`PrivateChat` 的 `_request_model_with_fallback_` 按列表逐个回退，含视觉能力差异处理），`LLMCoordinator` 本身不做降级；失败时 `LLMSRequestFailed` 携带已产出的部分结果，备用模型可**接着已输出内容续写**（见「流式生成事件与钩子」）
 - **RAG/Memory**: 记忆系统基于 pgvector 向量检索（Qwen3-Embedding 1024维 + Qwen3-Reranker 重排序），入口为 `container.get_by_type(MemorySystem)`，向量分类参见 MemoryCategory 8 种枚举
 - **MCP 服务**: 配置文件路径由 `config.file_path.mcp_config` 指定（`atribot/LLMchat/MCP/mcp_server.json`）；支持 stdio（`command`/`args`/`env`）与 url 型远程服务（默认 SSE；`"transport": "streamable_http"` 切换为 Streamable HTTP）；`active: false` 的服务不会启动；`ToolManager` 通过后台 `mcp_service_queue` 队列管理启停（`{"type": "init"}` / `{"type": "terminate"}`），并支持断线重连；部分包需固定 `"mcp<2"`（如 ms_image_gen_mcp）。配置格式：
   ```json

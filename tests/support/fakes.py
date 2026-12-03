@@ -20,6 +20,7 @@ from atribot.core.platform.send_client import SendClientBase
 from atribot.core.type.chat_message_types import SendMessage
 from atribot.core.type.onebot_event_types import OneBotEvent
 from atribot.LLMchat.MCP.tool_calls import ToolCalls
+from atribot.LLMchat.MCP.tool_executor import ToolExecutionEngine
 from atribot.LLMchat.MCP.tool_model import ToolSet
 from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.memory.memory_system import MemorySystem
@@ -334,6 +335,10 @@ class FakeModelApi:
         """剩余需要抛异常的调用次数（用于验证备用模型降级）"""
         self.parameters: dict[str, Any] = {}
         """ai_api_connection 初始化时会调用 update_parameters 注入模型参数"""
+        self.stream_chunks: list[dict[str, Any]] | None = None
+        """脚本化流式 chunk；设置后 ``client_post_stream`` 逐个产出"""
+        self.stream_scripts: list[list[dict[str, Any]]] | None = None
+        """多轮流式脚本(每次调用消费一个)；元素为 ``{"__error__": "..."}`` 时抛出异常"""
 
     def update_parameters(self, new_parameters: dict[str, Any] | None) -> None:
         self.parameters = dict(new_parameters or {})
@@ -353,8 +358,28 @@ class FakeModelApi:
             {"messages": messages, "tools": tools, "user_id": user_id},
         )
 
-    async def client_post_stream(self, *args: Any, **kwargs: Any) -> None:
-        raise AssertionError("集成测试不应走真实网络流式接口")
+    async def client_post_stream(self, data: dict[str, Any] | None = None, *args: Any, **kwargs: Any):
+        """脚本化流式接口：按 ``stream_scripts`` / ``stream_chunks`` 逐个产出 chunk"""
+        payload = data or {}
+        self.calls.append({
+            "entry": "client_post_stream",
+            "model": payload.get("model"),
+            "payload": payload,
+        })
+
+        if self.stream_scripts is not None:
+            if not self.stream_scripts:
+                raise AssertionError("stream_scripts 已耗尽")
+            script = self.stream_scripts.pop(0)
+        elif self.stream_chunks is not None:
+            script = self.stream_chunks
+        else:
+            raise AssertionError("集成测试不应走真实网络流式接口")
+
+        for chunk in script:
+            if "__error__" in chunk:
+                raise RuntimeError(chunk["__error__"])
+            yield chunk
 
     async def _respond(self, entry: str, model: str, payload: dict[str, Any]) -> dict[str, Any]:
         self.calls.append({"entry": entry, "model": model, "payload": payload})
@@ -465,6 +490,16 @@ class FakeToolCalls(ToolCalls):
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self._fake_executor = ToolExecutionEngine(
+            logging.getLogger("atri-bot.TestToolExec")
+        )
+
+    @property
+    def executor(self) -> ToolExecutionEngine:
+        return self._fake_executor
+
+    def get_func(self, name: str) -> Any:
+        return None
 
     def resolve_toolset(self, preset: str | None = None, chat_type: str | None = None) -> ToolSet:
         self.calls.append(f"resolve_toolset:{preset}")

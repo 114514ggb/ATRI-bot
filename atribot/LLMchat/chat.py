@@ -31,6 +31,12 @@ from atribot.core.type.chat_message_types import (
 from atribot.core.type.context_types import Context, MessageBuilder
 from atribot.core.type.llm_message_types import ChatContentPart, ChatMessages
 from atribot.core.type.onebot_event_types import TEXT_LENGTH_LIMIT
+from atribot.LLMchat.agent.runners.response import (
+    GenerationCompleted,
+    TextDeltaChunk,
+    ToolCallResultChunk,
+    ToolCallStartChunk,
+)
 from atribot.LLMchat.emoji_system import EmojiCore
 from atribot.LLMchat.LLM_supervisor import (
     GenerationRequestSimplify,
@@ -492,14 +498,18 @@ class ChatBasics(ABC):
         )
         request.messages = strip_unsupported_media(request.messages, primary)
 
+        last_error: BaseException | None = None
+
         try:
-            return await self.model_api_supervisor.run(request)
+            return await self._consume_generation(request, uid, scene)
 
         except LLMSRequestFailed as e:
+            last_error = e
             self.log.exception(f"[{uid}]{scene}调用工具中途出现了错误:{e}\n尝试备用api!")
             request.generation_response = e.get_response()
 
         except Exception as e:
+            last_error = e
             self.log.exception(f"[{uid}]{scene}出现了错误:{e}\n尝试备用api!")
 
         increment_cache: dict[MediaCapability, ChatMessages] = {}
@@ -573,13 +583,129 @@ class ChatBasics(ABC):
                 video_sense=capability.video_sense,
             )
 
+            await self._on_fallback_model(uid, scene, parameter, last_error)
+
             try:
-                return await self.model_api_supervisor.run(new_request)
+                return await self._consume_generation(new_request, uid, scene)
             except Exception as e:
+                last_error = e
                 self.log.error(f"[{uid}]备用api{parameter}出现了错误!:{e}")
 
         self.log.error(f"[{uid}]{scene}所有备用api出现错误!")
         raise ValueError(f"[{uid}]{scene}所有备用api出现错误!出现这个错误请联系管理员！不要再尝试使用了")
+
+    async def _consume_generation(
+        self,
+        request: GenerationRequestSimplify,
+        uid: str,
+        scene: str = "群聊天",
+    ) -> GenerationResponse:
+        """消费 LLM 生成器：实时处理中间事件并返回最终响应
+
+        Raises:
+            LLMSRequestFailed: 生成失败(异常内可能携带已产出的部分结果)
+        """
+        response: GenerationResponse | None = None
+
+        async for event in self.model_api_supervisor.run(request):
+            if isinstance(event, GenerationCompleted):
+                response = event.response
+                continue
+            await self._on_generation_event(event, uid, scene, request.parameter.get("stream"))
+
+        if response is None:
+            raise LLMSRequestFailed(
+                RuntimeError("生成器未产出 GenerationCompleted"),
+                None,
+                custom_message=f"[{uid}]{scene}模型未返回有效响应",
+            )
+        return response
+
+    async def _on_generation_event(
+        self,
+        event: Any,
+        uid: str,
+        scene: str,
+        stream_enabled: bool,
+    ) -> None:
+        """中间事件分发入口(子类可覆写做进度展示 / 流式发送)"""
+        if isinstance(event, TextDeltaChunk):
+            await self._on_text_delta(event.delta, uid, scene, stream_enabled)
+        elif isinstance(event, ToolCallStartChunk):
+            await self._on_tool_call_start(event.tool_name, event.tool_call_id, uid, scene)
+        elif isinstance(event, ToolCallResultChunk):
+            await self._on_tool_call_result(
+                event.tool_name, event.tool_call_id, event.is_error, uid, scene
+            )
+        else:
+            self.log.debug(f"[{uid}]{scene}生成事件:{event.to_dict()}")
+
+    async def _on_text_delta(
+        self,
+        delta: str,
+        uid: str,
+        scene: str,
+        stream_enabled: bool,
+    ) -> None:
+        """文本增量钩子 —— 平台增量发送的接入点"""
+        if not stream_enabled:
+            return
+        # TODO(stream): 平台声明支持增量发送后，在此调用 _send_incremental_delta
+
+    async def _on_tool_call_start(
+        self,
+        tool_name: str,
+        tool_call_id: str,
+        uid: str,
+        scene: str,
+    ) -> None:
+        """工具调用开始钩子"""
+        self.log.debug(f"[{uid}]{scene}工具调用开始:{tool_name}({tool_call_id})")
+
+    async def _on_tool_call_result(
+        self,
+        tool_name: str,
+        tool_call_id: str,
+        is_error: bool,
+        uid: str,
+        scene: str,
+    ) -> None:
+        """工具调用结果钩子"""
+        self.log.debug(
+            f"[{uid}]{scene}工具调用结束:{tool_name}({tool_call_id}) error={is_error}"
+        )
+
+    def _supports_incremental_send(self, send_client: SendClientBase | None) -> bool:
+        """平台是否支持增量流式发送(由 SendClientBase.supports_streaming 声明)"""
+        return bool(getattr(send_client, "supports_streaming", False))
+
+    async def _send_incremental_delta(
+        self,
+        send_client: SendClientBase,
+        delta: str,
+        *,
+        group_id: int | None = None,
+        user_id: int | None = None,
+    ) -> None:
+        """增量发送钩子
+
+        目前没有平台声明 ``supports_streaming``，这里留作扩展点。
+        """
+        # TODO(stream): 实现平台增量发送(见 SendClientBase.send_stream_delta)
+        raise NotImplementedError("当前平台不支持增量流式发送")
+
+    async def _on_fallback_model(
+        self,
+        uid: str,
+        scene: str,
+        parameter: dict[str, str],
+        error: BaseException | None,
+    ) -> None:
+        """切换到备用模型时的钩子(可用于指标 / 告警 / UI 提示)"""
+        self.log.info(
+            f"[{uid}]{scene}切换到备用模型 {parameter.get('supplier')}/"
+            f"{parameter.get('model_name')}(前一次错误: {error})"
+        )
 
     def _make_segment_appender(
         self,
