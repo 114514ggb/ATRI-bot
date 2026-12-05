@@ -21,6 +21,7 @@ from typing import Any
 from tests.support import events as ev_builder
 from tests.support.fakes import (
     FAKE_BOT_ID,
+    FAKE_BOT_NICKNAME,
     FakeAdapter,
     FakeDB,
     FakeLLMConnectionManager,
@@ -199,6 +200,8 @@ def _write_config(
     root_user_id: int,
     supplier: str,
     model: str,
+    user_global_context: bool = False,
+    chat_parameter: dict[str, Any] | None = None,
 ) -> Path:
     config_dir = tmp_path / "config"
     persona_dir = tmp_path / "personas"
@@ -236,11 +239,11 @@ def _write_config(
             "connect": {
                 "supplier": supplier,
                 "model_name": model,
-                "user_global_context": False,
+                "user_global_context": user_global_context,
             },
             "group_chat": {"supplier": "", "model_name": ""},
             "private_chat": {"supplier": "", "model_name": ""},
-            "chat_parameter": {
+            "chat_parameter": chat_parameter or {
                 "temperature": 0.5,
                 "top_p": 0.9,
                 "max_tokens": 512,
@@ -298,6 +301,10 @@ async def boot_bot(
     root_user_id: int = 1,
     supplier: str = "fake-supplier",
     model: str = "fake-model",
+    user_global_context: bool = False,
+    bot_id: int = FAKE_BOT_ID,
+    bot_nickname: str = FAKE_BOT_NICKNAME,
+    chat_parameter: dict[str, Any] | None = None,
 ) -> BotEnv:
     """启动一个完全离线的机器人环境
 
@@ -308,6 +315,10 @@ async def boot_bot(
         root_user_id: root 用户（可绕过白名单）
         supplier: 假供应商名（需与 config.model.connect 一致）
         model: 假模型名
+        user_global_context: 群聊是否按用户隔离上下文
+        bot_id: 假适配器登录的 QQ 号
+        bot_nickname: 假适配器登录的昵称
+        chat_parameter: 可选的聊天请求参数覆盖
 
     Returns:
         BotEnv: 已启动的运行环境，用完必须 ``await env.shutdown()``
@@ -332,6 +343,8 @@ async def boot_bot(
         root_user_id=root_user_id,
         supplier=supplier,
         model=model,
+        user_global_context=user_global_context,
+        chat_parameter=chat_parameter,
     )
     os.environ[CONFIG_ENV] = str(config_path)
     os.environ[FILE_LOG_ENV] = "0"
@@ -382,11 +395,12 @@ async def boot_bot(
     framework._register_at_routes()
 
     # 7) 启动适配器与事件总线主循环
-    await platform_manager.start_all()
-
     adapter = platform_manager.get_adapter("fake")
     if not isinstance(adapter, FakeAdapter):
         raise AssertionError(f"假适配器未生效: {adapter!r}")
+    adapter.send_client.login = {"user_id": bot_id, "nickname": bot_nickname}
+    await platform_manager.start_all()
+    config.set_account(bot_id, bot_nickname)
 
     return BotEnv(
         tmp_path=tmp_path,
