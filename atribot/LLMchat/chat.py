@@ -33,6 +33,7 @@ from atribot.core.type.llm_message_types import ChatContentPart, ChatMessages
 from atribot.core.type.onebot_event_types import TEXT_LENGTH_LIMIT
 from atribot.LLMchat.agent.runners.response import (
     GenerationCompleted,
+    StepSummary,
     TextDeltaChunk,
     ToolCallResultChunk,
     ToolCallStartChunk,
@@ -154,6 +155,16 @@ def has_media_parts(messages: ChatMessages | None) -> bool:
             if isinstance(part, dict) and part.get("type") in _MEDIA_PARTS:
                 return True
     return False
+
+
+@dataclass(slots=True)
+class _ActionDispatchState:
+    """按步分发 action 的进度（单次聊天调用内使用）"""
+
+    dispatched: int = 0
+    """已即时分发、对应 response.reply_text 前 N 项"""
+    executed: bool = False
+    """整次请求是否至少执行过一个有效 action"""
 
 
 class ChatBasics(ABC):
@@ -394,13 +405,13 @@ class ChatBasics(ABC):
         """保持沉默（通用）"""
         self.log.info(f"LLM决定静默理由:{response_json.get('reason')}")
 
-    async def _dispatch_response_actions(
+    async def _dispatch_response_texts(
         self,
-        response: GenerationResponse,
+        texts: List[str],
         event: MessageEventEnvelope,
         uid: str,
     ) -> bool:
-        """解析并分发模型返回的 action 决策
+        """解析并分发若干段模型输出中的 action 决策
 
         支持两种响应结构:
         - {"actions": [{...}, ...]}: 逐个分发列表中的 action
@@ -426,7 +437,7 @@ class ChatBasics(ABC):
             else:
                 self.log.error(f"[{uid}]返回json错误:{action}")
 
-        for response_json in (extract_json_from_text(s) for s in response.reply_text if s != ""):
+        for response_json in (extract_json_from_text(s) for s in texts if s != ""):
 
             if isinstance(response_json, dict):
 
@@ -443,6 +454,59 @@ class ChatBasics(ABC):
                 self.log.error(f"[{uid}]返回json解析不正确:{type(response_json)}")
 
         return executed
+
+    async def _on_step_summary(
+        self,
+        summary: StepSummary,
+        uid: str,
+        event: MessageEventEnvelope | None,
+        dispatch_state: _ActionDispatchState | None,
+    ) -> None:
+        """单步完成即解析分发该步的 actions（失败不影响后续生成）"""
+        if (
+            not isinstance(summary.content, str)
+            or not summary.content
+            or event is None
+        ):
+            return
+
+        executed = False
+        try:
+            executed = await self._dispatch_response_texts(
+                [summary.content], event, uid
+            )
+        except Exception as e:
+            self.log.exception(
+                f"[{uid}]第{summary.step_index}步 action 分发失败: {e}"
+            )
+
+        if dispatch_state is not None:
+            dispatch_state.executed = dispatch_state.executed or executed
+            dispatch_state.dispatched += 1
+
+    async def _finalize_response_actions(
+        self,
+        response: GenerationResponse,
+        event: MessageEventEnvelope,
+        uid: str,
+        dispatch_state: _ActionDispatchState | None = None,
+    ) -> None:
+        """分发尚未按步分发的剩余文本，整次请求无有效 action 时兜底"""
+        executed = dispatch_state.executed if dispatch_state else False
+        remaining = (
+            response.reply_text[dispatch_state.dispatched:]
+            if dispatch_state
+            else response.reply_text
+        )
+
+        if remaining:
+            executed = (
+                await self._dispatch_response_texts(remaining, event, uid)
+                or executed
+            )
+
+        if not executed:
+            await self._send_unparseable_fallback(event, "".join(response.reply_text))
 
     async def _send_unparseable_fallback(
         self,
@@ -476,6 +540,7 @@ class ChatBasics(ABC):
         rebuild: Callable[[MediaCapability], Awaitable[MessageBuilder]] | None,
         uid: str,
         scene: str = "群聊天",
+        dispatch_state: _ActionDispatchState | None = None,
     ) -> GenerationResponse:
         """尝试模型请求,失败时按备用模型的多模态能力重建负载后降级重试
 
@@ -487,6 +552,7 @@ class ChatBasics(ABC):
             rebuild: 按目标模型能力重建增量提示负载; 增量不含媒体时可为 None
             uid (str): 唯一响应的标识
             scene (str): 日志中的场景名
+            dispatch_state: 按步分发进度,跨备用模型尝试共享以避免重复发送
 
         Returns:
             GenerationResponse: 回复
@@ -501,7 +567,7 @@ class ChatBasics(ABC):
         last_error: BaseException | None = None
 
         try:
-            return await self._consume_generation(request, uid, scene)
+            return await self._consume_generation(request, uid, scene, dispatch_state)
 
         except LLMSRequestFailed as e:
             last_error = e
@@ -586,7 +652,7 @@ class ChatBasics(ABC):
             await self._on_fallback_model(uid, scene, parameter, last_error)
 
             try:
-                return await self._consume_generation(new_request, uid, scene)
+                return await self._consume_generation(new_request, uid, scene, dispatch_state)
             except Exception as e:
                 last_error = e
                 self.log.error(f"[{uid}]备用api{parameter}出现了错误!:{e}")
@@ -599,6 +665,7 @@ class ChatBasics(ABC):
         request: GenerationRequestSimplify,
         uid: str,
         scene: str = "群聊天",
+        dispatch_state: _ActionDispatchState | None = None,
     ) -> GenerationResponse:
         """消费 LLM 生成器：实时处理中间事件并返回最终响应
 
@@ -611,7 +678,14 @@ class ChatBasics(ABC):
             if isinstance(event, GenerationCompleted):
                 response = event.response
                 continue
-            await self._on_generation_event(event, uid, scene, request.parameter.get("stream"))
+            await self._on_generation_event(
+                event,
+                uid,
+                scene,
+                (request.parameter or {}).get("stream"),
+                request.message_data,
+                dispatch_state,
+            )
 
         if response is None:
             raise LLMSRequestFailed(
@@ -627,9 +701,13 @@ class ChatBasics(ABC):
         uid: str,
         scene: str,
         stream_enabled: bool,
+        message_event: MessageEventEnvelope | None = None,
+        dispatch_state: _ActionDispatchState | None = None,
     ) -> None:
         """中间事件分发入口(子类可覆写做进度展示 / 流式发送)"""
-        if isinstance(event, TextDeltaChunk):
+        if isinstance(event, StepSummary):
+            await self._on_step_summary(event, uid, message_event, dispatch_state)
+        elif isinstance(event, TextDeltaChunk):
             await self._on_text_delta(event.delta, uid, scene, stream_enabled)
         elif isinstance(event, ToolCallStartChunk):
             await self._on_tool_call_start(event.tool_name, event.tool_call_id, uid, scene)
@@ -1003,6 +1081,8 @@ class GroupChat(ChatBasics):
             user_id=derive_chat_api_user_id(group_id, user_id, self._user_global_context),
         )
         
+        dispatch_state = _ActionDispatchState()
+
         response = await self._request_model_with_fallback_(
             request = request, 
             rebuild = lambda capability: self.prompt_structure(
@@ -1013,14 +1093,14 @@ class GroupChat(ChatBasics):
                 including_audios=capability.audio_sense,
                 including_videos=capability.video_sense,
             ),
-            uid = uid
+            uid = uid,
+            dispatch_state = dispatch_state,
         )
 
         self.log.info(f"[{uid}]模型返回json_list:\n{"".join(response.reply_text)}")
         self._log_cache_usage(uid, response)
 
-        if not await self._dispatch_response_actions(response, event, uid):
-            await self._send_unparseable_fallback(event, "".join(response.reply_text))
+        await self._finalize_response_actions(response, event, uid, dispatch_state)
         
         #存储更新等,因为直接返回的是那个对象所以可以直接改变,虽然中途会有其他协程拿到这个对象改变数值但是不应堵塞其他携程的聊天
         original_context.add_user_message(
@@ -1138,17 +1218,19 @@ class GroupChat(ChatBasics):
             user_id=derive_chat_api_user_id(group_id, user_id, self._user_global_context),
         )
         
+        dispatch_state = _ActionDispatchState()
+
         response = await self._request_model_with_fallback_(
             request = request, 
             rebuild = build_message,
-            uid = uid
+            uid = uid,
+            dispatch_state = dispatch_state,
         )
 
         self.log.info(f"[{uid}]模型返回json_list:\n{"".join(response.reply_text)}")
         self._log_cache_usage(uid, response)
 
-        if not await self._dispatch_response_actions(response, event, uid):
-            await self._send_unparseable_fallback(event, "".join(response.reply_text))
+        await self._finalize_response_actions(response, event, uid, dispatch_state)
 
         original_context.add_user_message(
             self._format_stored_message(group_id=group_id, user_id=user_id, prompt=prompt)
@@ -1401,6 +1483,8 @@ class PrivateChat(ChatBasics):
             tool_json=round_toolset,
         )
 
+        dispatch_state = _ActionDispatchState()
+
         response = await self._request_model_with_fallback_(
             request=request,
             rebuild=lambda capability: self.prompt_structure(
@@ -1413,12 +1497,13 @@ class PrivateChat(ChatBasics):
             ),
             uid=uid,
             scene="私聊",
+            dispatch_state=dispatch_state,
         )
 
         self.log.info(f"[{uid}]私聊模型返回json_list:\n{''.join(response.reply_text)}")
         self._log_cache_usage(uid, response)
 
-        await self._dispatch_private_actions(response, latest, uid)
+        await self._finalize_response_actions(response, latest, uid, dispatch_state)
 
         original_context.add_user_message(
             self._format_stored_message(
@@ -1482,16 +1567,6 @@ class PrivateChat(ChatBasics):
         parts.append("</MESSAGE>")
         return "".join(parts)
 
-    async def _dispatch_private_actions(
-        self,
-        response: GenerationResponse,
-        event: MessageEventEnvelope,
-        uid: str,
-    ) -> None:
-        """分发私聊模型返回的 action 决策"""
-        if not await self._dispatch_response_actions(response, event, uid):
-            await self._send_unparseable_fallback(event, "".join(response.reply_text))
-
     async def trigger_internal_thought(
         self,
         custom_prompt: str,
@@ -1533,17 +1608,20 @@ class PrivateChat(ChatBasics):
             tool_json=round_toolset,
         )
 
+        dispatch_state = _ActionDispatchState()
+
         response = await self._request_model_with_fallback_(
             request=request,
             rebuild=None,
             uid=uid,
             scene="私聊",
+            dispatch_state=dispatch_state,
         )
 
         self.log.info(f"[{uid}]私聊内部触发模型返回json_list:\n{''.join(response.reply_text)}")
         self._log_cache_usage(uid, response)
 
-        await self._dispatch_private_actions(response, event, uid)
+        await self._finalize_response_actions(response, event, uid, dispatch_state)
 
         original_context.add_user_message(
             self._format_stored_message(prompt=prompt)

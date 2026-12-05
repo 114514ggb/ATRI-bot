@@ -23,6 +23,7 @@ from atribot.LLMchat.agent.runners.response import (
     AgentEvent,
     GenerationCompleted,
     generation_completed,
+    step_summary,
     tool_call_result,
 )
 from atribot.LLMchat.agent.runners.stream_events import StreamAccumulator
@@ -224,6 +225,8 @@ class _RunState:
         """当前轮的助手消息"""
         self.round_usage: dict[str, Any] = {}
         """当前轮的用量信息"""
+        self.round_finish_reason: str | None = None
+        """当前轮的结束原因"""
 
     def payload_messages(self) -> ChatMessages:
         """本轮实际要发送的增量消息"""
@@ -279,10 +282,6 @@ class _RunState:
             reasoning_content=reasoning_content,
             metadata=self.metadata,
         )
-
-    def partial_response(self) -> GenerationResponse:
-        """不可恢复时交给上层的部分结果"""
-        return self.build_response()
 
 
 class LLMCoordinator():
@@ -359,10 +358,11 @@ class LLMCoordinator():
         - ``request.parameter['stream']`` 为真：逐 chunk 产出
           ``ReasoningDeltaChunk`` / ``TextDeltaChunk`` / ``ToolCallStartChunk`` /
           ``ToolCallResultChunk`` 等中间事件
-        - 为假：不产出中间事件，只产出一次 ``GenerationCompleted``
+        - 为假：不产出增量事件
 
-        两种情况都以一个 ``GenerationCompleted`` 结束。实例是容器单例，
-        全部运行状态放在局部 ``_RunState`` 中，可被多会话并发调用。
+        两种模式都会在每一轮结束后产出一条 ``StepSummary``（携带该轮完整正文），
+        最终以 ``GenerationCompleted`` 结束。实例是容器单例，全部运行状态放在
+        局部 ``_RunState`` 中，可被多会话并发调用。
 
         Raises:
             LLMSRequestFailed: 重试耗尽，异常内携带已产出的部分结果
@@ -381,7 +381,7 @@ class LLMCoordinator():
             raise
         except Exception as e:
             await fire_hooks(request.hooks, self.log, "on_error", request, e)
-            raise LLMSRequestFailed(e, state.partial_response()) from e
+            raise LLMSRequestFailed(e, state.build_response()) from e
 
         response = state.build_response()
         await fire_hooks(request.hooks, self.log, "after_run", request, response)
@@ -412,12 +412,22 @@ class LLMCoordinator():
             if assistant_message is None:
                 raise LLMSRequestFailed(
                     RuntimeError("模型未返回有效的 assistant 消息"),
-                    state.partial_response(),
+                    state.build_response(),
                 )
 
             state.record_round(assistant_message)
 
             tool_calls = assistant_message.get("tool_calls")
+            yield step_summary(
+                content=assistant_message.get("content") or "",
+                reasoning_content=assistant_message.get("reasoning_content"),
+                tool_calls=tool_calls,
+                usage=state.round_usage or None,
+                finish_reason=state.round_finish_reason,
+                step_index=round_index,
+                is_final=not tool_calls,
+            )
+
             if not tool_calls:
                 state.history.add_assistant_message(
                     content=assistant_message.get("content") or "",
@@ -441,14 +451,16 @@ class LLMCoordinator():
         self, state: _RunState, round_index: int
     ) -> AsyncGenerator[AgentEvent, None]:
         """发起一轮请求，流式/非流式自动分发"""
-        if state.request.parameter.get("stream"):
+        if (state.request.parameter or {}).get("stream"):
             async for event in self._stream_round(state, round_index):
                 yield event
             return
 
         api_reply = await self._nonstream_round(state, round_index)
-        state.round_assistant_message = api_reply["choices"][0]["message"]
+        choice = api_reply["choices"][0]
+        state.round_assistant_message = choice["message"]
         state.round_usage = api_reply.get("usage") or {}
+        state.round_finish_reason = choice.get("finish_reason")
 
     async def _stream_round(
         self, state: "_RunState", round_index: int
@@ -517,33 +529,51 @@ class LLMCoordinator():
         if not accumulator.content and not accumulator.tool_calls:
             raise LLMSRequestFailed(
                 ValueError(f"在{_MAX_EMPTY_RETRIES}次尝试后仍未能获取有效回复"),
-                state.partial_response(),
+                state.build_response(),
             )
 
         state.round_assistant_message = accumulator.to_assistant_message()
         state.round_usage = accumulator.usage or {}
+        state.round_finish_reason = accumulator.finish_reason
 
     async def _nonstream_round(
         self, state: "_RunState", round_index: int
     ) -> ChatCompletion:
-        """非流式请求一轮(含空响应重试)"""
+        """非流式请求一轮(含空响应 / 请求异常重试)"""
         request = state.request
         messages = state.payload_messages()
 
-        for _ in range(_MAX_EMPTY_RETRIES):
+        for attempt in range(_MAX_EMPTY_RETRIES):
             payload = self._build_payload(request, messages)
 
-            if request.parameter:
-                api_reply: ChatCompletion = await state.model_api.generate_json_ample(
-                    model=request.model, remainder=payload
+            try:
+                if request.parameter:
+                    api_reply: ChatCompletion = await state.model_api.generate_json_ample(
+                        model=request.model, remainder=payload
+                    )
+                else:
+                    api_reply = await state.model_api.generate_text_tools(
+                        model=request.model,
+                        messages=payload["messages"],
+                        tools=payload.get("tools") or [],
+                        user_id=request.user_id,
+                    )
+            except Exception as e:
+                if attempt >= _MAX_EMPTY_RETRIES - 1:
+                    raise
+                self.log.warning(
+                    f"非流式请求失败,重建请求重试该步(第 {attempt + 1} 次): {e}"
                 )
-            else:
-                api_reply = await state.model_api.generate_text_tools(
-                    model=request.model,
-                    messages=payload["messages"],
-                    tools=payload.get("tools") or [],
-                    user_id=request.user_id,
+                await fire_hooks(
+                    request.hooks,
+                    self.log,
+                    "on_retry",
+                    request,
+                    attempt + 1,
+                    e,
+                    state.build_response(),
                 )
+                continue
 
             self.log.debug(f"模型返回:{api_reply}")
 
@@ -557,7 +587,7 @@ class LLMCoordinator():
 
         raise LLMSRequestFailed(
             ValueError(f"在{_MAX_EMPTY_RETRIES}次尝试后仍未能获取有效回复"),
-            state.partial_response(),
+            state.build_response(),
         )
 
     async def _execute_tools(
@@ -677,11 +707,6 @@ class LLMCoordinator():
         # get_filtration_connection 返回的是连接对象列表，兼容两种形态
         candidate = candidates[0]
         return getattr(candidate, "connection_object", None) or candidate
-
-    @staticmethod
-    def _is_stream(request: GenerationRequest | GenerationRequestSimplify) -> bool:
-        """是否启用流式输出"""
-        return bool((request.parameter or {}).get("stream"))
 
     def _build_payload(
         self,

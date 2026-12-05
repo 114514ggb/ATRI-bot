@@ -9,17 +9,18 @@ from typing import Any
 
 import pytest
 
+from atribot.core.service_container import container
 from atribot.LLMchat.agent.runners.response import (
     GenerationCompleted,
     ReasoningDeltaChunk,
+    StepSummary,
+    TextDeltaChunk,
     ToolCallResultChunk,
     ToolCallStartChunk,
-    TextDeltaChunk,
 )
 from atribot.LLMchat.agent.runners.stream_events import StreamAccumulator
 from atribot.LLMchat.hooks import BaseLLMHooks
 from atribot.LLMchat.LLM_supervisor import GenerationRequestSimplify, LLMCoordinator
-from atribot.core.service_container import container
 from tests.support.bot_env import BotEnv
 
 pytestmark = pytest.mark.integration
@@ -49,6 +50,17 @@ def _chunk(
     return chunk
 
 
+def _completion(content: str, finish_reason: str = "stop") -> dict[str, Any]:
+    """构造一个 OpenAI 兼容的非流式响应"""
+    return {
+        "choices": [{
+            "index": 0,
+            "finish_reason": finish_reason,
+            "message": {"role": "assistant", "content": content},
+        }],
+    }
+
+
 def _make_request(stream: bool, hooks: list[BaseLLMHooks] | None = None) -> GenerationRequestSimplify:
     """构造一个最小可用请求(模型/供应商由假连接管理器提供)"""
     return GenerationRequestSimplify(
@@ -69,11 +81,16 @@ def _coordinator() -> LLMCoordinator:
 
 
 async def test_nonstream_yields_single_completion(bot: BotEnv) -> None:
-    """stream=False: 只产出一次 GenerationCompleted，不产出中间事件"""
+    """stream=False: 每步产出一条 StepSummary，最后产出 GenerationCompleted"""
     events = await _collect_events(_coordinator(), _make_request(stream=False))
 
-    assert len(events) == 1
-    completed = events[0]
+    steps = [event for event in events if isinstance(event, StepSummary)]
+    assert len(steps) == 1
+    assert steps[0].content == bot.model_api.reply
+    assert steps[0].step_index == 0
+    assert steps[0].is_final is True
+
+    completed = events[-1]
     assert isinstance(completed, GenerationCompleted)
 
     response = completed.response
@@ -81,6 +98,52 @@ async def test_nonstream_yields_single_completion(bot: BotEnv) -> None:
     assert [msg["role"] for msg in response.messages] == ["user", "assistant"]
     assert response.metadata["total_tokens"] == 18
     assert bot.model_api.calls[0]["entry"] == "generate_json_ample"
+
+
+async def test_nonstream_emits_step_summary_per_tool_round(bot: BotEnv) -> None:
+    """stream=False: 每个工具轮次也各产出一条 StepSummary"""
+    bot.model_api.response_scripts = [
+        {
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "第一轮",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "fake_tool", "arguments": "{}"},
+                    }],
+                },
+            }],
+        },
+        _completion("第二轮"),
+    ]
+
+    events = await _collect_events(_coordinator(), _make_request(stream=False))
+
+    steps = [event for event in events if isinstance(event, StepSummary)]
+    assert [step.content for step in steps] == ["第一轮", "第二轮"]
+    assert steps[0].is_final is False
+    assert steps[1].is_final is True
+    assert steps[1].finish_reason == "stop"
+
+
+async def test_nonstream_retries_failed_round(bot: BotEnv) -> None:
+    """stream=False: 请求异常时重建请求重试该步，成功后照常产出 StepSummary"""
+    bot.model_api.response_scripts = [
+        {"__error__": "临时网络错误"},
+        _completion('{"decision": "speak"}'),
+    ]
+
+    events = await _collect_events(_coordinator(), _make_request(stream=False))
+
+    assert len(bot.model_api.calls) == 2
+    steps = [event for event in events if isinstance(event, StepSummary)]
+    assert len(steps) == 1
+    assert steps[0].content == '{"decision": "speak"}'
+    assert isinstance(events[-1], GenerationCompleted)
 
 
 async def test_stream_yields_deltas_then_completion(bot: BotEnv) -> None:
@@ -101,6 +164,12 @@ async def test_stream_yields_deltas_then_completion(bot: BotEnv) -> None:
     texts = [e.delta for e in events if isinstance(e, TextDeltaChunk)]
     assert reasoning == ["想一想"]
     assert texts == ["你", "好呀"]
+
+    steps = [e for e in events if isinstance(e, StepSummary)]
+    assert len(steps) == 1
+    assert steps[0].content == "你好呀"
+    assert steps[0].step_index == 0
+    assert steps[0].is_final is True
 
     completed = events[-1]
     assert isinstance(completed, GenerationCompleted)
@@ -125,6 +194,10 @@ async def test_stream_interrupt_resumes_without_duplicating(bot: BotEnv) -> None
 
     texts = [e.delta for e in events if isinstance(e, TextDeltaChunk)]
     assert texts == ["你", "好呀"], "续写不应重复已推送的增量"
+
+    steps = [e for e in events if isinstance(e, StepSummary)]
+    assert len(steps) == 1
+    assert steps[0].content == "你好呀", "截断续写后该步只产出一条完整 StepSummary"
 
     completed = events[-1]
     assert isinstance(completed, GenerationCompleted)
@@ -174,6 +247,43 @@ async def test_incomplete_tool_call_is_dropped(bot: BotEnv) -> None:
     completed = events[-1]
     assert isinstance(completed, GenerationCompleted)
     assert not [m for m in completed.response.messages if m["role"] == "tool"]
+
+
+async def test_stream_emits_step_summary_per_tool_round(bot: BotEnv) -> None:
+    """每一轮结束都产出 StepSummary，且发生在该轮工具执行之前"""
+    bot.model_api.stream_scripts = [
+        [
+            _chunk(content='{"decision": "speak", "content": ["第一轮"]}'),
+            _chunk(tool_calls=[{
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "fake_tool", "arguments": "{}"},
+            }]),
+            _chunk(finish_reason="tool_calls"),
+        ],
+        [_chunk(content='{"decision": "speak", "content": ["第二轮"]}'), _chunk(finish_reason="stop")],
+    ]
+
+    events = await _collect_events(_coordinator(), _make_request(stream=True))
+
+    steps = [event for event in events if isinstance(event, StepSummary)]
+    assert [step.step_index for step in steps] == [0, 1]
+    assert [step.content for step in steps] == [
+        '{"decision": "speak", "content": ["第一轮"]}',
+        '{"decision": "speak", "content": ["第二轮"]}',
+    ]
+    assert steps[0].is_final is False
+    assert steps[0].tool_calls
+    assert steps[1].is_final is True
+    assert not steps[1].tool_calls
+
+    first_step = events.index(steps[0])
+    tool_results = [i for i, event in enumerate(events) if isinstance(event, ToolCallResultChunk)]
+    second_step = events.index(steps[1])
+    assert tool_results, "未知工具也应产出错误结果并继续下一轮"
+    assert first_step < tool_results[0] < second_step
+    assert isinstance(events[-1], GenerationCompleted)
 
 
 class _RecordingHooks(BaseLLMHooks):
@@ -231,6 +341,33 @@ async def test_group_chat_with_stream_enabled(bot: BotEnv) -> None:
     assert bot.model_api.calls[0]["entry"] == "client_post_stream"
     await bot.wait_sent()
     assert "流式回复" in "".join(bot.send_client.sent_texts)
+
+
+async def test_group_chat_dispatches_each_round_once(bot: BotEnv) -> None:
+    """群聊流式：每轮 StepSummary 立即发送，收尾不重复发"""
+    bot.group_chat.template_request_simplify.parameter["stream"] = True
+    bot.model_api.stream_scripts = [
+        [
+            _chunk(content='{"decision": "speak", "content": ["第一轮"], "reason": "a"}'),
+            _chunk(tool_calls=[{
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "fake_tool", "arguments": "{}"},
+            }]),
+            _chunk(finish_reason="tool_calls"),
+        ],
+        [_chunk(content='{"decision": "speak", "content": ["第二轮"], "reason": "b"}'), _chunk(finish_reason="stop")],
+    ]
+
+    assert await bot.inject_group(group_id=1001, user_id=5001, text="你好呀", at=True, message_id=603)
+    await bot.settle()
+    await bot.wait_sent()
+
+    texts = bot.send_client.sent_texts
+    assert sum(text.count("第一轮") for text in texts) == 1
+    assert sum(text.count("第二轮") for text in texts) == 1
+    assert "无法解析" not in bot.send_client.sent_text
 
 
 async def test_fallback_model_resumes_from_partial(bot: BotEnv) -> None:

@@ -157,9 +157,15 @@ class StreamAccumulator:
         Returns:
             被丢弃的工具调用列表
         """
-        dropped = [tc for tc in self.tool_calls if not self.is_tool_call_complete(tc)]
+        complete: List[Dict[str, Any]] = []
+        dropped: List[Dict[str, Any]] = []
+        for tool_call in self.tool_calls:
+            if self.is_tool_call_complete(tool_call):
+                complete.append(tool_call)
+            else:
+                dropped.append(tool_call)
         if dropped:
-            self.tool_calls = [tc for tc in self.tool_calls if self.is_tool_call_complete(tc)]
+            self.tool_calls = complete
             self._started_tools = {}
         return dropped
 
@@ -204,13 +210,3 @@ class StreamAccumulator:
         if not self.content:
             return None
         return {"role": "assistant", "content": self.content}
-
-    def reset(self) -> None:
-        """清空全部累积状态(重试整轮时使用)"""
-        self.reasoning_content = ""
-        self.content = ""
-        self.tool_calls = []
-        self.usage = None
-        self.finish_reason = None
-        self.extra_content = None
-        self._started_tools = {}

@@ -339,6 +339,8 @@ class FakeModelApi:
         """脚本化流式 chunk；设置后 ``client_post_stream`` 逐个产出"""
         self.stream_scripts: list[list[dict[str, Any]]] | None = None
         """多轮流式脚本(每次调用消费一个)；元素为 ``{"__error__": "..."}`` 时抛出异常"""
+        self.response_scripts: list[dict[str, Any]] | None = None
+        """非流式脚本(每次调用消费一个)；元素为 ``{"__error__": "..."}`` 时抛出异常"""
 
     def update_parameters(self, new_parameters: dict[str, Any] | None) -> None:
         self.parameters = dict(new_parameters or {})
@@ -386,6 +388,13 @@ class FakeModelApi:
         if self.fail_times > 0:
             self.fail_times -= 1
             raise RuntimeError("模拟模型请求失败")
+        if self.response_scripts is not None:
+            if not self.response_scripts:
+                raise AssertionError("response_scripts 已耗尽")
+            scripted = self.response_scripts.pop(0)
+            if "__error__" in scripted:
+                raise RuntimeError(scripted["__error__"])
+            return scripted
         return {
             "id": "fake-completion",
             "object": "chat.completion",

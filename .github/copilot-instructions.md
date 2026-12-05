@@ -427,14 +427,17 @@ async def main(**kwargs) -> Any:
 ### 8. LLM 流式生成事件与钩子
 - `LLMCoordinator.run(request: GenerationRequestSimplify)` 是**异步生成器**（与 `agent/runners/base_runner.py` 同构），状态全部放在每次调用新建的局部 `_RunState`（服务是容器单例、会被多会话并发调用，**禁止挂实例状态**）
   - `request.parameter["stream"] = True`：逐 chunk 产出 `ReasoningDeltaChunk` / `TextDeltaChunk` / `ToolCallStartChunk` / `ToolCallResultChunk`
-  - 为假：不产出中间事件，只产出一个 `GenerationCompleted`（`agent/runners/response.py`）
-  - 两种形态都以 `GenerationCompleted`（携带完整 `GenerationResponse`）结束；`collect(request)` 直接取最终响应，`step()` 保留兼容签名
-- **断点续写**：流式中断且已有输出时丢弃半截 `tool_calls`（不执行、不重试），把已输出内容作为 assistant 前缀 + 续写指令再请求（上限 `_MAX_STREAM_RESUMES=5`），已推送增量不重复推送；`reply_text` 每轮只保留一条合并文本（JSON action 不会被拆碎）
+  - `stream` 为假：不产出增量事件
+  - **两种模式都会在每一轮结束后产出一条 `StepSummary`**（`content` 为该轮完整正文，`step_index` 为轮次，`is_final` 表示不再调用工具），并且都在该轮工具执行之前产出
+  - 最终都以 `GenerationCompleted`（携带完整 `GenerationResponse`）结束；`collect(request)` 直接取最终响应，`step()` 保留兼容签名
+- **逐步解析分发**：`chat.py` 的 `_consume_generation()` 收到 `StepSummary` 就立即用该步 `content` 解析 actions JSON 并分发（`_on_step_summary`），不再等整次 `run()` 结束；`_ActionDispatchState` 记录已分发数量与是否执行过有效 action，收尾 `_finalize_response_actions()` 只补发 `reply_text[dispatched:]` 的剩余文本，避免重复发送；跨备用模型尝试共享该状态
+- **断点续写**：流式中断且已有输出时丢弃半截 `tool_calls`（不执行、不重试），把已输出内容作为 assistant 前缀 + 续写指令再请求（上限 `_MAX_STREAM_RESUMES=5`），已推送增量不重复推送；部分输出只存在本轮临时上下文里，**该步最终完成后才产出 StepSummary**，因此不会提前/重复分发
+- **步级重试**：流式无输出时重置 accumulator 并重建 payload 整步重试；非流式请求异常同样在 `_MAX_EMPTY_RETRIES` 内重建请求重试该步，超限才抛 `LLMSRequestFailed` 交给备用模型
 - **失败传递**：重试耗尽抛 `LLMSRequestFailed(error, partial)`；`chat.py` 的备用模型列表逻辑不变，但会以 `e.get_response()` 作为续写起点，**跨备用模型也能接着已输出内容继续**
 - **工具调用统一**：`LLMCoordinator` 与 `SubAgentRunner` 共用 `ToolCalls.executor.execute_batch()`（并发/background、per-tool 信号量、统一错误文本、`ToolSearchRequested`）；`ToolCalls.get_func(name)` 为公共访问入口
 - **钩子**：
   - LLM 层：`atribot/LLMchat/hooks.py::BaseLLMHooks`（`before_run` / `after_run` / `on_round_start` / `on_retry` / `on_stream_interrupt` / `on_tool_call` / `on_tool_return` / `on_error`），挂到 `GenerationRequest(Simplify).hooks`，异常只记日志
-  - chat 层：`ChatBasics._consume_generation()` 统一消费事件，可覆写 `_on_generation_event` / `_on_text_delta` / `_on_tool_call_start` / `_on_tool_call_result` / `_should_stream_response` / `_supports_incremental_send` / `_send_incremental_delta` / `_on_fallback_model`
+  - chat 层：`ChatBasics._consume_generation()` 统一消费事件，可覆写 `_on_generation_event` / `_on_step_summary` / `_on_text_delta` / `_on_tool_call_start` / `_on_tool_call_result` / `_should_stream_response` / `_supports_incremental_send` / `_send_incremental_delta` / `_on_fallback_model`
   - 平台层：`SendClientBase.supports_streaming`（默认 `False`）+ `send_stream_delta()`（默认 `NotImplementedError`）——**增量发送目前无平台声明，留作计划**
 
 ## SendMessage API（SendClientBase / event.send_client）

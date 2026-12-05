@@ -300,7 +300,7 @@ class RunSummary(AgentSummary):
 class GenerationCompleted(AgentSummary):
     """LLM 生成完成事件 — LLMCoordinator.run() 的终止产出
 
-    ``stream=True`` 时前面会依次产出流式中间事件；``stream=False`` 时是唯一产出。
+    流式请求先产出中间事件；两种模式都以本事件携带完整响应结束。
 
     Attributes:
         response: 完整的 GenerationResponse(新增上下文 / 回复文本 / 用量等)
