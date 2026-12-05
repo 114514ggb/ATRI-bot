@@ -25,7 +25,6 @@ DEFAULT_MAX_FORMULA_LENGTH = 300
 _MATH_HINT_PATTERN = re.compile(r"[\\^_{}=+<>|]")
 """行内 $...$ 的内容需包含这些数学特征字符之一才认定为公式，防止货币金额等误判"""
 
-
 @dataclass(slots=True)
 class FormulaMatch:
     """文本中匹配到的一段公式"""
@@ -162,10 +161,11 @@ class MessageSender(ServiceBase):
             str: 转换后的带有 CQ 码的字符串
         """
         text = replace_formulas(text, self.formula_renderer.render)
+        parse_reply_id = reply_id if reply_id and not text.startswith("[CQ:reply,") else None
         return self.emoji_core.parse_text_to_cqcode_with_emotion(
             text,
             self.emoji_core.emoji_file_dict,
-            reply_id,
+            parse_reply_id,
             max_emoji=max_emoji,
         )
 
@@ -189,10 +189,15 @@ class MessageSender(ServiceBase):
             replace_formulas(text, self.formula_renderer.render)
             for text in text_list
         ]
+        parse_reply_id = (
+            reply_id
+            if reply_id and rendered_list and not rendered_list[0].startswith("[CQ:reply,")
+            else None
+        )
         return self.emoji_core.parse_list_to_cqcode_with_emotion(
             rendered_list,
             self.emoji_core.emoji_file_dict,
-            reply_id,
+            parse_reply_id,
             max_emoji=max_emoji,
         )
 
@@ -208,7 +213,7 @@ class MessageSender(ServiceBase):
             str: 降级文本，剥掉标签后为空时返回空字符串
         """
         clean_text = re.sub(r"(?<!\\)\[.*?\]", "", text).strip()
-        if clean_text and reply_id:
+        if clean_text and reply_id and not clean_text.startswith("[CQ:reply,"):
             clean_text = f"[CQ:reply,id={reply_id}]{clean_text}"
 
         return clean_text
@@ -341,9 +346,12 @@ class MessageSender(ServiceBase):
 
             if result and result.get("status") != "ok":
                 self.log.warning(
-                    "分条消息发送失败(index=%s,status=%s)，改用降级纯文本重发",
+                    "分条消息发送失败(index=%s,status=%s,retcode=%s,message=%s,wording=%s)，改用降级纯文本重发",
                     index,
                     result.get("status"),
+                    result.get("retcode"),
+                    result.get("message"),
+                    result.get("wording"),
                 )
                 clean_text = self.fallback_text(
                     original_texts[index],

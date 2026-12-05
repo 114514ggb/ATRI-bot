@@ -716,7 +716,8 @@ class ChatBasics(ABC):
                 event.tool_name, event.tool_call_id, event.is_error, uid, scene
             )
         else:
-            self.log.debug(f"[{uid}]{scene}生成事件:{event.to_dict()}")
+            pass
+            # self.log.debug(f"[{uid}]{scene}生成事件:{event.to_dict()}")
 
     async def _on_text_delta(
         self,
@@ -1391,7 +1392,6 @@ class GroupChat(ChatBasics):
                 send_client=send_client,
                 group_id=group_id,
                 text_list=chat_text_list,
-                reply_id=message_id,
                 delay=MESSAGE_DELAY,
             )
         else:
