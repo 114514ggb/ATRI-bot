@@ -20,7 +20,7 @@ Logo illustrated by [吖密](https://space.bilibili.com/1196260828)
 [![Python](https://img.shields.io/badge/Python-3.14-blue.svg)](https://www.python.org/)
 [![PostgreSQL](https://img.shields.io/badge/Database-PostgreSQL-336791.svg)](https://www.postgresql.org/)
 [![Docker](https://img.shields.io/badge/Container-Docker-2496ED.svg)](https://www.docker.com/)
-[![NapCat](https://img.shields.io/badge/Backend-NapCat-green.svg)](https://github.com/NapNeko/NapCatQQ)
+[![LuckyLillia](https://img.shields.io/badge/Backend-LuckyLillia-green.svg)](https://github.com/LLOneBot/LuckyLilliaBot)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Version](https://img.shields.io/badge/version-1.2.4-orange.svg)](./pyproject.toml)
 
@@ -38,7 +38,7 @@ Logo illustrated by [吖密](https://space.bilibili.com/1196260828)
   - [🖥️ Web Admin Panel](#-web-admin-panel)
   - [🛠️ Other Practical Features](#-other-practical-features)
 - [🚀 Quick Start (How to Run)](#-quick-start-how-to-run)
-  - [1. Frontend Connection (NapCat)](#1-frontend-connection-napcat)
+  - [1. Frontend Connection (LuckyLillia)](#1-frontend-connection-luckylillia)
   - [2. Database Configuration (PostgreSQL)](#2-database-configuration-postgresql)
   - [3. Model & Environment Configuration](#3-model--environment-configuration)
   - [4. Start the Project](#4-start-the-project)
@@ -76,7 +76,7 @@ The codebase is well-structured with detailed comments in core pipelines — sui
 
 ## ✨ Core Features
 
-A QQ Bot connected through **NapCat** (an OneBot v11 backend), deeply customized for group chat scenarios, with full private chat support as well.
+A QQ Bot connected through **LuckyLillia** (a OneBot v11 backend), deeply customized for group chat scenarios, with full private chat support as well.
 
 ### 🧠 Deep LLM Chat Integration
 Fully self-implemented LLM chat pipeline with complete control from input processing to output response:
@@ -129,16 +129,19 @@ A web admin panel runs as an in-process background task when the bot starts (sam
 > To run the bot natively while keeping the database in a container:
 > `docker compose up -d db` → `uv sync` → `uv run main.py`.
 
-### 1. Frontend Connection (NapCat)
-First, you need a frontend (an OneBot v11 backend) that can communicate with the QQ server. This project uses **NapCat**:
+### 1. Frontend Connection (LuckyLillia)
+First, you need a frontend (a OneBot v11 backend) that can communicate with the QQ server. This project recommends **LuckyLillia**:
 
-**NapCat**
-- [NapCat Installation Guide](https://napneko.github.io/guide/napcat)
-- [NapCat Repository](https://github.com/NapNeko/NapCatQQ)
+**LuckyLillia**
+- [LuckyLillia Official Website](https://LuckyLillia.com)
+- [LuckyLillia Installation Guide](https://LuckyLillia.com/guide/choice_install)
+- [LuckyLillia Repository](https://github.com/LLOneBot/LuckyLilliaBot)
 
-> Set `config.platforms.<name>.adapter` to `onebot` (forward WS default path `/websocket`).
+After installation and QQ login, enable the **OneBot 11** plugin in LuckyLillia and add a **reverse WebSocket connection** at `ws://127.0.0.1:8888/websocket`. Use the same token as ATRI's `access_token`, and set `config.platforms.<name>.connection_type` to `WebSocket_server`.
+
+> Set `config.platforms.<name>.adapter` to `onebot` (server WS default path `/websocket`).
 >
-> *Note: You can also implement your own frontend, as long as it can connect properly.*
+> *Note: other OneBot v11 backends and the official QQ Bot API are also supported. Some upstream repositories may be unavailable for legal reasons; links are not provided here.*
 
 ### 2. Database Configuration (PostgreSQL)
 The project only supports PostgreSQL.
@@ -195,13 +198,13 @@ Equips the AI model with a default **code sandbox environment** to safely execut
 #### ⚙️ Configuration Files
 Before starting, ensure to check the  `assets` folder:
 1.  Refer to `assets\如何配置配置文件.md` (Chinese guide) for configuration details.
-2.  **Platform connection**: `config.platforms.<name>` configures the connection to the protocol backend (NapCat) (`adapter` is `onebot`, `connection_type` supports `WebSocket_client` / `WebSocket_server` / `http`, `access_token` must match the backend, `url` is the address; forward WS path defaults to `/websocket` and can be overridden via `ws_path`).
+2.  **Platform connection**: `config.platforms.<name>` configures the connection to the protocol backend (LuckyLillia recommended) (`adapter` is `onebot`, `connection_type` supports `WebSocket_client` / `WebSocket_server` / `http`, `access_token` must match the backend, `url` is the address; WS path defaults to `/websocket` and can be overridden via `ws_path`).
 3.  Configure `supplier_config.json` (model supplier settings).
 4.  Configure `config.json` (project basic settings).
 5.  **MCP Configuration**：Default path is `atribot\LLMchat\MCP\mcp_server.json`. Specific MCP tools can be toggled via `"active": false`; remote servers use SSE by default, set `"transport": "streamable_http"` to use Streamable HTTP.
 6.  Under root `document/`, you can add corresponding audio, emoji, and file configurations according to the project structure.
 7.  **Web admin panel**: `config.web_panel` controls the admin panel (`enable` on by default, `port` falls back to `5125` when unset (this repo uses `5308`), `access_token` is the master token / login credential — this repo ships a random strong default, replace it with your own before deployment; the master token can also be provided via the `ATRI_PANEL_TOKEN` env var).
-8.  **Path mapping**: When the bot and the protocol frontend (NapCat) run on different filesystems (e.g. bot in WSL, NapCat on Windows), configure a "local path prefix → frontend path prefix" mapping in `file_path.path_mapping` (e.g. `"E:/": "/mnt/e/"`); `file://` paths are converted automatically when sending. Leave empty to disable.
+8.  **Path mapping**: When the bot and the protocol backend (e.g. LuckyLillia) run on different filesystems (e.g. bot in WSL, backend on Windows), configure a "local path prefix → backend path prefix" mapping in `file_path.path_mapping` (e.g. `"E:/": "/mnt/e/"`); `file://` paths are converted automatically when sending. Leave empty to disable.
 ### 4. Start the Project
 The project requires **Python 3.14**. Using `uv` for package management is recommended.
 
@@ -240,13 +243,13 @@ The repository includes a ready-to-run `Docker Compose` configuration that start
 
 Before first use, ensure:
 1. Model API in `assets/supplier_config.json` is accessible.
-2. NapCat can connect to `ws://host-ip:8888/websocket?access_token=your-token`.
+2. LuckyLillia can connect to `ws://host-ip:8888/websocket?access_token=your-token`.
 
 **Copy the environment file first:**
 ```bash
 cp .env.docker.example .env
 ```
-> **Note**: Check the ports and token settings in `.env` to match your NapCat configuration.
+> **Note**: Check the ports and token settings in `.env` to match your LuckyLillia configuration.
 
 **Environment Variables** (`.env.docker.example`):
 
@@ -258,8 +261,8 @@ cp .env.docker.example .env
 | `ATRI_DB_APP_PASSWORD` | Application database password | `180710` |
 | `ATRI_DB_PORT_FORWARD` | Host port for the database (bound to 127.0.0.1 only) | `5432` |
 | `ATRI_BOT_PORT` | Bot WebSocket service port | `8888` |
-| `ATRI_ACCESS_TOKEN` | NapCat connection token | `ATRI114514` |
-| `ATRI_NAPCAT_URL` | NapCat WebSocket URL (client mode only) | `host.docker.internal:3001` |
+| `ATRI_ACCESS_TOKEN` | OneBot backend connection token | `ATRI114514` |
+| `ATRI_NAPCAT_URL` | OneBot WebSocket URL (client mode only; legacy variable name retained) | `host.docker.internal:3001` |
 | `ATRI_PANEL_PORT` | Web admin panel port (inside the container equals the host mapping) | `5308` |
 | `ATRI_PANEL_TOKEN` | Web admin panel login credential (required for Docker; ⚠️ overridden by `web_panel.access_token`, see below) | empty |
 | `ATRI_SANDBOX_IMAGE` | AI sandbox image (build it manually first, see section 4) | `atri-sandbox:latest` |
@@ -285,23 +288,7 @@ docker compose logs -f app
 docker compose logs -f db
 ```
 
-**Running NapCat in a container too** (tested): join the network created by Compose and mount the login state plus the `document` directory:
-```bash
-# The network name defaults to "<project-dir>_atri-net"; check with `docker network ls`
-docker run -d --name atri-napcat \
-  --network atri-main_atri-net \
-  -p 6099:6099 \
-  -v <host>/napcat/config:/app/napcat/config \
-  -v <host>/napcat/qq:/app/.config/QQ \
-  -v <host>/document:/app/document:ro \
-  mlikiowa/napcat-docker:latest
-```
-- Add a **WebSocket client** in NapCat's OneBot config pointing to `ws://atri-bot:8888/websocket`
-  with the same token as `ATRI_ACCESS_TOKEN` (the bot runs in `WebSocket_server` mode).
-- First login: `docker logs -f atri-napcat` prints the QR code, or open
-  `http://localhost:6099/webui?token=<WebUI token from the log>` and scan it.
-- Mounting `/app/.config/QQ` keeps the login state across restarts; mount `document` at the
-  **same path** so the bot's `file:///app/document/...` paths are readable by NapCat.
+**Running LuckyLillia in a container too**: follow the [official LuckyLillia installation guide](https://LuckyLillia.com/guide/choice_install) for Docker Compose or single-image deployment, and mount its data directory. Enable the OneBot 11 **reverse WebSocket connection** at `ws://atri-bot:8888/websocket`, using the same token as `ATRI_ACCESS_TOKEN` (ATRI runs in `WebSocket_server` mode). Complete the first login through the LuckyLillia WebUI (default `http://localhost:3080`) or container logs. If the backend and bot need to read each other's local media files, mount `document` at the same path in both containers.
 
 Stop and remove containers:
 ```bash
@@ -319,7 +306,7 @@ http://localhost:5308/admin/
 ```
 The login credential is `web_panel.access_token` in `assets/config.json` (this repo ships a random strong default — **replace it with your own before deploying**). To make `ATRI_PANEL_TOKEN` from `.env` effective, remove `access_token` from the config file first (it has higher priority). The panel no longer falls back to a platform `access_token`; when unconfigured every API returns 503. Login exchanges the credential for a session token with a fixed lifetime (default 4 hours, adjustable via `web_panel.session_ttl_hours`, 1-24 h); the WebUI logs out automatically on expiry, and logout or changing the credential invalidates all sessions immediately. Three consecutive wrong attempts trigger a global lockout (starting at 10 minutes, doubling, capped at 24 hours; the correct credential is rejected while locked). The host port mapping binds `127.0.0.1` only by default.
 
-**⚠️ Path mapping (required when NapCat runs on the host)**: when sending local media, the bot hands NapCat a `file://` path **inside the container** (e.g. `/app/document/...`), which the host NapCat cannot read. Configure `assets/config.json` on the host:
+**⚠️ Path mapping (required when the backend runs on the host)**: when sending local media, the bot hands the backend a `file://` path **inside the container** (e.g. `/app/document/...`), which the host backend cannot read. Configure `assets/config.json` on the host:
 ```json
 "file_path": {
     "path_mapping": {
@@ -328,7 +315,7 @@ The login credential is `web_panel.access_token` in `assets/config.json` (this r
     }
 }
 ```
-Typical symptoms without it: TTS voice, emoji, local images/files fail to send (NapCat reports the file does not exist).
+Typical symptoms without it: TTS voice, emoji, local images/files fail to send (the backend reports the file does not exist).
 
 **Stop & graceful shutdown**: the app container uses `stop_signal: SIGINT` (Python's graceful shutdown is wired to the Ctrl+C path; SIGTERM kills the process immediately) plus a 30s grace period:
 ```bash
@@ -423,7 +410,7 @@ ATRI-main/
 ### Message Flow Overview
 
 ```
-NapCat (QQ Client)
+LuckyLillia / OneBot backend (QQ Client)
       │  WebSocket / HTTP
       ▼
 Platform Adapter (OneBotAdapter, multi-platform)

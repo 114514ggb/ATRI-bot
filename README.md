@@ -20,7 +20,7 @@
 [![Python](https://img.shields.io/badge/Python-3.14-blue.svg)](https://www.python.org/)
 [![PostgreSQL](https://img.shields.io/badge/Database-PostgreSQL-336791.svg)](https://www.postgresql.org/)
 [![Docker](https://img.shields.io/badge/Container-Docker-2496ED.svg)](https://www.docker.com/)
-[![NapCat](https://img.shields.io/badge/Backend-NapCat-green.svg)](https://github.com/NapNeko/NapCatQQ)
+[![LuckyLillia](https://img.shields.io/badge/Backend-LuckyLillia-green.svg)](https://github.com/LLOneBot/LuckyLilliaBot)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Version](https://img.shields.io/badge/version-1.2.4-orange.svg)](./pyproject.toml)
 
@@ -38,7 +38,7 @@
   - [🖥️ Web 管理面板](#-web-管理面板)
   - [🛠️ 其他实用功能](#-其他实用功能)
 - [🚀 快速开始 (How to Run)](#-快速开始-how-to-run)
-  - [1. 前端连接 (NapCat)](#1-前端连接-napcat)
+  - [1. 前端连接 (LuckyLillia)](#1-前端连接-luckylillia)
   - [2. 数据库配置 (PostgreSQL)](#2-数据库配置-postgresql)
   - [3. 模型与环境配置](#3-模型与环境配置)
   - [4. 启动项目](#4-启动项目)
@@ -74,7 +74,7 @@
 
 ## ✨ 项目核心功能
 
-一个基于 **NapCat**（OneBot v11 协议端）对接的 QQ Bot，以群聊场景为核心深度定制
+一个基于 **LuckyLillia**（OneBot v11 协议端）对接的 QQ Bot，以群聊场景为核心深度定制
 
 ### 🧠 深度 LLM 聊天集成
 
@@ -133,17 +133,20 @@ Bot 启动时会以内置后台任务的形式拉起一个 Web 管理面板
 > 若只想在原生 Windows 上跑 bot、数据库用容器，最短路径是：
 > `docker compose up -d db` → `uv sync` → `uv run main.py`。
 
-### 1. 前端连接 (NapCat)
-首先需要一个能够与 QQ 通信的前端（OneBot v11 协议端）。本项目使用 **NapCat**：
+### 1. 前端连接 (LuckyLillia)
+首先需要一个能够与 QQ 通信的前端（OneBot v11 协议端）。本项目推荐使用 **LuckyLillia**：
 
-**NapCat**
-- [NapCat 安装指南](https://napneko.github.io/guide/napcat)
-- [NapCat 项目地址](https://github.com/NapNeko/NapCatQQ)
+**LuckyLillia**
+- [LuckyLillia 官方网站](https://LuckyLillia.com)
+- [LuckyLillia 安装指南](https://LuckyLillia.com/guide/choice_install)
+- [LuckyLillia 项目地址](https://github.com/LLOneBot/LuckyLilliaBot)
 
-> 对接本项目时，`config.platforms.<name>.adapter` 填 `onebot`（正向 WS 默认路径 `/websocket`）；
+安装并登录 QQ 后，在 LuckyLillia 中启用 **OneBot 11** 插件，添加 **WebSocket 反向连接**，地址填写 `ws://127.0.0.1:8888/websocket`，Token 与 ATRI 的 `access_token` 保持一致。此时 ATRI 的 `config.platforms.<name>.connection_type` 应填 `WebSocket_server`。
+
+> 对接本项目时，`config.platforms.<name>.adapter` 填 `onebot`（服务端 WS 默认路径 `/websocket`）；
 > 详细字段见 [如何配置配置文件](assets/如何配置配置文件.md)。
 >
-> *注：你也可以自己实现前端，只要能对接上即可。*
+> *注：也支持其他 OneBot v11 协议端，以及直接接入 QQ 官方机器人；相关主仓可能因法律原因已不可用，此处不提供链接。*
 
 ### 2. 数据库配置 (PostgreSQL)
 项目当前仅支持 PostgreSQL 数据库。
@@ -216,7 +219,7 @@ docker build -t atri-sandbox:latest -f atribot/LLMchat/sandbox/Dockerfile .
 #### ⚙️ 配置文件
 在启动前，请务必检查 `assets` 目录中的配置：
 1.  将 `config copy.json` 重命名为 `config.json` 并配置（记得查看 `如何配置配置文件.md 或 如何配置配置文件.py`）。其中 `model.connect` 指定主模型供应商与模型名，`model.chat_parameter` 控制采样参数（`temperature`/`top_p`/`max_tokens`/`stream`/`tool_choice`），`model.standby_model` 维护备用模型列表；`tool_presets` 配置各会话工具预设（支持 list 或 `{"default": [...], "deferred": [...]}`，deferred 工具由 `tool_search` 动态发现）；`initiative_chat_keyword_trigger` 是主动聊天的关键词触发词表（不写则用内置默认，写 `[]` 关闭）。
-2.  **平台连接**：`config.platforms.<name>` 配置与协议端（NapCat）的对接方式（`adapter` 为 `onebot`（NapCat 等 OneBot v11 实现），`connection_type` 支持 `WebSocket_client` / `WebSocket_server` / `http`，`access_token` 需与协议端一致，`url` 为地址；正向 WS 路径默认 `/websocket`，可用 `ws_path` 覆盖）。
+2.  **平台连接**：`config.platforms.<name>` 配置与协议端（推荐 LuckyLillia）的对接方式（`adapter` 为 `onebot`，`connection_type` 支持 `WebSocket_client` / `WebSocket_server` / `http`，`access_token` 需与协议端一致，`url` 为地址；WS 路径默认 `/websocket`，可用 `ws_path` 覆盖）。
     > 也支持直接接入 **QQ 官方机器人**：`adapter` / `connection_type` 填 `qqbot`，并配置 `app_id` / `app_secret`（可选 `sandbox`），详见 [atribot/docs/qqbot-adapter.md](atribot/docs/qqbot-adapter.md)。
 3.  将 `supplier_config copy.json` 重命名为 `supplier_config.json` 并配置（模型供应商配置，支持任意 OpenAI 兼容的）。
     ```bash
@@ -228,7 +231,7 @@ docker build -t atri-sandbox:latest -f atribot/LLMchat/sandbox/Dockerfile .
 6.  根目录 `document/` 下可按项目结构放置音频、表情包等资源文件。
 7.  **表情包**：在 `document/img/emojis` 文件夹下新建**文件名代表内部表情的文件夹**，放入对应名称的图片（支持 .jpg, .jpeg, .png, .gif），LLM 即可在聊天中自然发送。
 8.  **Web 管理面板**：`config.web_panel` 控制管理面板（`enable` 默认开启、`port` 未配置时缺省 `5125`、`access_token` 为主令牌/登录口令，仓库默认已替换为随机强口令，部署前请改成自建随机值；主令牌也支持环境变量 `ATRI_PANEL_TOKEN`）。
-9.  **路径映射**：Bot 与协议端（NapCat）不在同一文件系统时（例如 Bot 跑在 WSL 而 NapCat 在 Windows），在 `file_path.path_mapping` 中配置「本地路径前缀 → 协议端路径前缀」映射（如 `"E:/": "/mnt/e/"`），发送 `file://` 路径时会自动转换；留空则不做转换。
+9.  **路径映射**：Bot 与协议端（如 LuckyLillia）不在同一文件系统时（例如 Bot 跑在 WSL 而协议端在 Windows），在 `file_path.path_mapping` 中配置「本地路径前缀 → 协议端路径前缀」映射（如 `"E:/": "/mnt/e/"`），发送 `file://` 路径时会自动转换；留空则不做转换。
 10. **TTS（可选）**：参考音频路径不再硬编码，在 `config.tts` 中配置 `api_url` 与 `emotions.<情感>.refer_wav_path`（建议写绝对路径）；不配置则回退内置情感并从 `document/audio/tts_reference/` 读取。
 11. **外部命令（可选）**：音视频转码依赖 **ffmpeg**（需自行安装并加入 `PATH`，缺失时转码降级且日志给出 warning）；Docker 沙盒依赖 Docker Desktop 正常运行。
 
@@ -262,13 +265,13 @@ python main.py
 
 首次使用前，至少确认两件事：
 1. `assets/supplier_config.json` 中的模型接口可用。
-2. NapCat 能连接到 `ws://宿主机IP:8888/websocket?access_token=你的token`。
+2. LuckyLillia 能连接到 `ws://宿主机IP:8888/websocket?access_token=你的token`。
 
 **推荐先复制一份环境变量文件：**
 ```bash
 cp .env.docker.example .env
 ```
-> **注意**：请检查 `.env` 文件中的端口与 Token 设置，确保与 NapCat 配置一致。
+> **注意**：请检查 `.env` 文件中的端口与 Token 设置，确保与 LuckyLillia 配置一致。
 
 **环境变量说明**（`.env.docker.example`）：
 
@@ -280,8 +283,8 @@ cp .env.docker.example .env
 | `ATRI_DB_APP_PASSWORD` | 应用数据库密码 | `180710` |
 | `ATRI_DB_PORT_FORWARD` | 数据库的宿主机映射端口（仅绑定 127.0.0.1） | `5432` |
 | `ATRI_BOT_PORT` | Bot WebSocket 服务端口 | `8888` |
-| `ATRI_ACCESS_TOKEN` | NapCat 连接验证 Token | `ATRI114514` |
-| `ATRI_NAPCAT_URL` | NapCat WebSocket 地址（仅客户端模式使用） | `host.docker.internal:3001` |
+| `ATRI_ACCESS_TOKEN` | OneBot 协议端连接验证 Token | `ATRI114514` |
+| `ATRI_NAPCAT_URL` | OneBot WebSocket 地址（仅客户端模式使用；沿用旧变量名） | `host.docker.internal:3001` |
 | `ATRI_PANEL_PORT` | Web 管理面板端口（容器内与宿主映射一致） | `5308` |
 | `ATRI_PANEL_TOKEN` | Web 管理面板登录口令（Docker 下必填；⚠️ 会被 `web_panel.access_token` 覆盖，见下） | 空 |
 | `ATRI_SANDBOX_IMAGE` | AI 沙盒镜像（需先手动构建，见第 4 节） | `atri-sandbox:latest` |
@@ -312,23 +315,7 @@ docker compose logs -f app
 docker compose logs -f db
 ```
 
-**NapCat 也用容器跑时**（实测可用）：让它加入 compose 创建的网络，并挂载登录态与 `document` 目录：
-```bash
-# 网络名默认为 "<项目目录名>_atri-net"，可先用 docker network ls 确认
-docker run -d --name atri-napcat \
-  --network atri-main_atri-net \
-  -p 6099:6099 \
-  -v <宿主机>/napcat/config:/app/napcat/config \
-  -v <宿主机>/napcat/qq:/app/.config/QQ \
-  -v <宿主机>/document:/app/document:ro \
-  mlikiowa/napcat-docker:latest
-```
-- 在 NapCat 的 OneBot 配置里添加 **WebSocket 客户端**：`ws://atri-bot:8888/websocket`，
-  token 与 `.env` 的 `ATRI_ACCESS_TOKEN` 一致（bot 是 `WebSocket_server` 模式）
-- 首次登录：`docker logs -f atri-napcat` 会打印二维码，或打开 WebUI
-  `http://localhost:6099/webui?token=<日志里的 WebUI Token>` 扫码
-- 挂载 `/app/.config/QQ` 才能复用登录态；把 `document` 以**相同路径**挂进 NapCat，
-  bot 发出的 `file:///app/document/...` 才能被 NapCat 读到（否则图片/语音/文件发送失败）
+**LuckyLillia 也用容器跑时**：按照 [LuckyLillia 官方安装指南](https://LuckyLillia.com/guide/choice_install) 选择 Docker Compose 或单镜像部署，并挂载数据目录。启用 OneBot 11 的 **WebSocket 反向连接**，填写 `ws://atri-bot:8888/websocket`，Token 与 `.env` 的 `ATRI_ACCESS_TOKEN` 一致（ATRI 为 `WebSocket_server` 模式）。首次登录通过 LuckyLillia WebUI（默认 `http://localhost:3080`）或容器日志完成。若协议端与 Bot 需要互相读取本地媒体文件，请将 `document` 目录以相同路径挂载到双方容器。
 
 停止并删除容器：
 ```bash
@@ -348,7 +335,7 @@ http://localhost:5308/admin/
 
 登录口令取 `assets/config.json` 的 `web_panel.access_token`；若想让 `.env` 里的 `ATRI_PANEL_TOKEN` 生效，需要先把配置文件里的 `access_token` 删掉（它优先级更高）。面板不会回退使用平台 `access_token`；未配置口令时所有接口返回 503。登录页用口令换取会话令牌（**固定有效期**，默认 4 小时，可在 `web_panel.session_ttl_hours` 调整 1-24 小时），到期后 WebUI 自动退出登录；登出、修改口令都会立即让全部会话失效。连续输错口令 3 次会触发**全局锁定**（10 分钟起步、指数递增、封顶 24 小时；锁定期间口令正确也拒绝）。
 
-**⚠️ 路径映射（NapCat 跑在宿主机时必配）**：Bot 给 NapCat 发本地媒体时用的是 `file://` **容器内**路径（如 `/app/document/...`），宿主机上的 NapCat 读不到。请在宿主机的 `assets/config.json` 中配置：
+**⚠️ 路径映射（协议端跑在宿主机时必配）**：Bot 给协议端发本地媒体时用的是 `file://` **容器内**路径（如 `/app/document/...`），宿主机上的协议端读不到。请在宿主机的 `assets/config.json` 中配置：
 ```json
 "file_path": {
     "path_mapping": {
@@ -357,7 +344,7 @@ http://localhost:5308/admin/
     }
 }
 ```
-不配置的典型症状：TTS 语音、表情包、本地图片/文件发送失败（NapCat 报文件不存在）。
+不配置的典型症状：TTS 语音、表情包、本地图片/文件发送失败（协议端报文件不存在）。
 
 **停止与优雅关闭**：Compose 给 app 容器设了 `stop_signal: SIGINT`（Python 的优雅关闭挂在 Ctrl+C 路径上，SIGTERM 会直接杀进程），并留了 30s 宽限：
 ```bash
@@ -508,7 +495,7 @@ ATRI-main/
 ### 整体消息流
 
 ```
-NapCat (QQ客户端)
+LuckyLillia / OneBot 协议端 (QQ 客户端)
       │  WebSocket / HTTP
       ▼
 平台适配器 (OneBotAdapter，支持多平台)

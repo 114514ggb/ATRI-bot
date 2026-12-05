@@ -28,7 +28,8 @@ class universal_ai_api(model_api_basics,StreamProcessor):
         
         self.headers = {
             'Accept': 'application/json',
-            'Authorization': f'Bearer {api_key}'
+            'Authorization': f'Bearer {api_key}',
+            'User-Agent': 'ATRI-bot/1.0 (+https://github.com/114514ggb/ATRI)',
         }
         """请求头"""
         

@@ -82,6 +82,7 @@ class ai_api_account_pool(universal_ai_api):
                 timeout=aiohttp.ClientTimeout(total=180, connect=20), # 细分连接超时和总超时
                 headers={
                     'Accept': 'application/json',
+                    'User-Agent': 'ATRI-bot/1.0 (+https://github.com/114514ggb/ATRI)',
                 }
             )
         return self
