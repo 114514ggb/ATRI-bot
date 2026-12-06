@@ -30,6 +30,7 @@ line-length = 120
 target-version = "py314"
 extend-exclude = [
     "document",
+    "test.py",
 ]
 
 [tool.ruff.lint]
