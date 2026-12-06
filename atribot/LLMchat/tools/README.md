@@ -14,9 +14,9 @@
 - 工具内**不要**在模块顶层获取可能不存在的服务（如 `container.get("SandBox")`）：`exec_module` 期间的任何异常都会让整个工具从注册表消失。请把获取放到 `main()` 里。
 
 > **沙盒依赖工具已合并**：`run_python_code` / `run_command` / `send_file` /
-> `add_file` 不再有独立目录，统一实现在 `sandbox_tools/`（`runtime` / `env` /
-> `workspace` / `execution` / `tools`），并由 `ToolCalls` 通过
-> `SANDBOX_TOOL_SPECS` 显式注册。
+> `add_file` / `read_multimodal_content` 不再有独立目录，统一实现在
+> `sandbox_tools/`（`runtime` / `env` / `workspace` / `execution` /
+> `media_read` / `tools`），并由 `ToolCalls` 通过 `SANDBOX_TOOL_SPECS` 显式注册。
 
 ## 全量重载本地工具
 
@@ -26,8 +26,8 @@
 当前入口：聊天命令 `/tools reload`、WebUI `POST /api/sandbox/refresh-tools`
 与 `POST /api/tools/refresh`。
 
-- 沙盒依赖工具（`run_python_code` / `run_command` / `send_file` / `add_file`）
-  在 `sandbox_tools/tools.py` 中定义 handler，描述由
+- 沙盒依赖工具（`run_python_code` / `run_command` / `send_file` / `add_file` /
+  `read_multimodal_content`）在 `sandbox_tools/tools.py` 中定义 handler，描述由
   `sandbox_tools.env.build_tool_json(工具名, properties)` 按后端
   （docker / 本机直执行 / e2b）× 平台在加载/重载时生成，并支持
   `config.json` 的 `sand_box.tool_prompts` 追加或替换。
@@ -119,6 +119,7 @@ async def main(url: str, message_data: atriMessageEvent) -> str:
 ## 返回值与异常
 
 - 返回任意值即可，**会被转成字符串作为工具结果回给 LLM**，超过 20000 字符自动截断。惯例返回 `f"xxx执行结果:{...}"` 这样带上下文的字符串，方便模型理解。
+- 需要把图片/音频/视频回灌给模型时，返回 `mcp.types.CallToolResult`：图片用 `ImageContent`，音频用 `AudioContent`，视频用 `EmbeddedResource(BlobResourceContents(mimeType="video/..."))`。工具结果格式化层会根据当前模型能力直传或调用配置的识别模型转文本；写回长期上下文时媒体自动折叠为占位符。参考 `sandbox_tools/media_read.py`。
 - 特殊控制流（高级）：`tool_search` 工具通过抛 `ToolSearchRequested` 实现工具发现，参考 `tool_search/__init__.py`。
 - 工具抛出的普通异常会被上层捕获并作为错误信息回给模型，注意不要在异常里泄露敏感内容。
 
@@ -160,5 +161,5 @@ async def sub_agent(...):
 - 会话上下文发送类：`send_image_message`、`send_speech_message`、`send_cloud_music`
 - 限定会话类型：`set_group_ban`（`"chat_scope": "group"`）
 - 装饰器注册 + 辅助模块：`sub_agent`、`schedule_self_trigger`
-- 动态装饰器注册（环境描述）：`sandbox_tools/tools.py`（`run_python_code` / `run_command` / `send_file` / `add_file`）
+- 动态装饰器注册（环境描述）：`sandbox_tools/tools.py`（`run_python_code` / `run_command` / `send_file` / `add_file` / `read_multimodal_content`）
 - JSON Schema 的 strict 模式写法另见 `atribot/docs/LLM_tool.md`

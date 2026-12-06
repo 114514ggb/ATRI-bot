@@ -1,3 +1,4 @@
+import base64
 from logging import Logger
 from typing import Optional
 
@@ -6,6 +7,58 @@ from atribot.core.atri_config import atriConfig
 from atribot.core.service_container import container
 from atribot.LLMchat.model_api.ai_connection_manager import LLMConnectionManager
 from atribot.LLMchat.model_api.universal_async_llm_api import universal_ai_api
+
+
+def _split_media_data_uri(source: str) -> tuple[str, str] | None:
+    """解析 data URI 并校验 base64；非 data URI 返回 None。"""
+    if not source.startswith("data:") or ";base64," not in source:
+        return None
+    header, payload = source.split(";base64,", 1)
+    mime = header[len("data:"):].split(";", 1)[0]
+    base64.b64decode(payload, validate=True)
+    return mime, payload
+
+
+def _normalize_media_source(source: str) -> str:
+    """把工具结果格式化层传入的 data URI 归一为文件解析器支持的 base64 URI。"""
+    parsed = _split_media_data_uri(source)
+    if parsed is None:
+        return source
+    mime, payload = parsed
+    if not mime.startswith(("image/", "audio/", "video/")):
+        raise ValueError(f"不支持的媒体 MIME 类型: {mime}")
+    return f"base64://{payload}"
+
+
+def _audio_input_part(source: str) -> dict[str, str]:
+    """构造识别模型的 input_audio 内容块；外部 URL 保留原有 url 形式。"""
+    parsed = _split_media_data_uri(source)
+    if parsed is not None:
+        mime, payload = parsed
+        if not mime.startswith("audio/"):
+            raise ValueError(f"不支持的音频 MIME 类型: {mime}")
+        audio_format = mime.split("/", 1)[1].lower()
+        audio_format = {
+            "mpeg": "mp3",
+            "x-wav": "wav",
+            "wave": "wav",
+            "x-m4a": "m4a",
+        }.get(audio_format, audio_format)
+        return {"data": payload, "format": audio_format}
+    if source.startswith("base64://"):
+        payload = source[len("base64://"):]
+        base64.b64decode(payload, validate=True)
+        return {"data": payload, "format": "mp3"}
+    return {"url": source}
+
+
+def _video_url_source(source: str) -> str:
+    """把 base64 URI 还原为视频 URL 内容块可用的 data URI。"""
+    if source.startswith("base64://"):
+        payload = source[len("base64://"):]
+        base64.b64decode(payload, validate=True)
+        return f"data:video/mp4;base64,{payload}"
+    return source
 
 
 class MediaProcessor:
@@ -87,6 +140,7 @@ class MediaProcessor:
         if not image_url:
             return "图片识别出现错误: 图片地址为空"
         try:
+            image_url = _normalize_media_source(image_url)
             convert_result = await url_to_image_jpeg(
                 image_url, file_name=file_name
             )
@@ -119,12 +173,13 @@ class MediaProcessor:
         if not self._audio_api:
             return "音频转文本失败,未配置"
         try:
+            audio_url = _normalize_media_source(audio_url)
             result = await self._audio_api.generate_text_lightweight(
                 model=self._audio_model,
                 messages=[{
                     "role": "user",
                     "content": [
-                        {"type": "input_audio", "input_audio": {"url": audio_url}},
+                        {"type": "input_audio", "input_audio": _audio_input_part(audio_url)},
                         {"type": "text", "text": "请将音频内容转录为文字，并描述其中的语气、情绪或背景声音"}
                     ]
                 }],
@@ -146,6 +201,7 @@ class MediaProcessor:
         if not self._video_api:
             return "视频转文本失败,未配置"
         try:
+            video_url = _video_url_source(_normalize_media_source(video_url))
             result = await self._video_api.generate_text_lightweight(
                 model=self._video_model,
                 messages=[{

@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import zipfile
+from pathlib import Path
 
 from atribot.common_utils import resolve_file_to_bytes
 from atribot.core.service_container import container
@@ -125,6 +126,68 @@ def _safe_filename(name: str) -> str:
     """
     safe_name = os.path.basename(name).strip()
     return safe_name or "input.bin"
+
+
+async def read_sandbox_bytes(path: str, max_bytes: int) -> tuple[bytes, str] | None:
+    """读取沙盒内二进制文件，返回 ``(内容, 文件名)``；不存在返回 ``None``。
+
+    NoSandbox 直接读本机文件，Docker 走 ``get_archive``，其余后端通过
+    ``download_file`` 下载到临时文件后读取。所有后端统一执行大小上限。
+
+    Raises:
+        RuntimeError: 沙盒未运行或无法提取文件内容。
+        ValueError: 文件超过 ``max_bytes``。
+    """
+    sand_box = require_sandbox()
+    if not sand_box.is_running:
+        raise RuntimeError("沙盒未运行")
+    if not await sand_box.file_exists(path):
+        return None
+
+    if isinstance(sand_box, NoSandbox):
+        if os.path.getsize(path) > max_bytes:
+            raise ValueError(f"文件过大(超过{max_bytes} bytes)")
+        content = await asyncio.to_thread(Path(path).read_bytes)
+        return content, os.path.basename(path) or "file"
+
+    if isinstance(sand_box, DockerSandbox):
+        if not sand_box.container:
+            raise RuntimeError("Sandbox container is not initialized")
+        bits, _ = await asyncio.to_thread(sand_box.container.get_archive, path)
+        file_obj = io.BytesIO()
+        for chunk in bits:
+            file_obj.write(chunk)
+        file_obj.seek(0)
+
+        with tarfile.open(fileobj=file_obj, mode="r") as tar:
+            members = [member for member in tar.getmembers() if member.isfile()]
+            if not members:
+                raise RuntimeError("无法提取文件内容")
+            member = members[0]
+            if member.size > max_bytes:
+                raise ValueError(f"文件过大(超过{max_bytes} bytes)")
+            extracted = tar.extractfile(member)
+            if not extracted:
+                raise RuntimeError("无法读取文件内容")
+            content = extracted.read(max_bytes + 1)
+            if len(content) > max_bytes:
+                raise ValueError(f"文件过大(超过{max_bytes} bytes)")
+            filename = member.name.split("/")[-1] or "file"
+        return content, filename
+
+    fd, tmp_path = tempfile.mkstemp(prefix="atri_download_")
+    os.close(fd)
+    try:
+        await sand_box.download_file(path, tmp_path)
+        if os.path.getsize(tmp_path) > max_bytes:
+            raise ValueError(f"文件过大(超过{max_bytes} bytes)")
+        content = await asyncio.to_thread(Path(tmp_path).read_bytes)
+        return content, os.path.basename(path) or "file"
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 async def _upload_bytes_to_sandbox(content: bytes, remote_path: str) -> None:

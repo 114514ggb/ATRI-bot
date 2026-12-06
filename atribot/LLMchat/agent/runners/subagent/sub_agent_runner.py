@@ -16,6 +16,7 @@ from atribot.LLMchat.agent.message import (
     MessageSegment,
     TextSegment,
     ToolMessage,
+    VideoBase64Segment,
 )
 from atribot.LLMchat.agent.runners.base_runner import AgentState, BaseAgentRunner
 from atribot.LLMchat.agent.runners.response import (
@@ -74,6 +75,7 @@ class SubAgentRunner(BaseAgentRunner):
         # 多模态能力
         self._visual_sense: bool = False
         self._audio_sense: bool = False
+        self._video_sense: bool = False
         self._resolve_model_capabilities()
 
         # 按名称解析到的供应商 API 对象缓存
@@ -122,10 +124,11 @@ class SubAgentRunner(BaseAgentRunner):
             model_info = conn.model_dict.get(model_name, {})
             self._visual_sense = model_info.get("visual_sense", False)
             self._audio_sense = model_info.get("audio_sense", False)
+            self._video_sense = model_info.get("video_sense", False)
         else:
             self.log.warning(
                 f"未找到供应商 '{supplier_name}' 的模型 {model_name} 的多模态能力配置，"
-                f"默认 visual_sense=False, audio_sense=False"
+                f"默认 visual_sense=False, audio_sense=False, video_sense=False"
             )
 
     def _get_tool_json(self) -> Optional[List[Dict[str, Any]]]:
@@ -321,7 +324,7 @@ class SubAgentRunner(BaseAgentRunner):
             ToolMessage: 链式构建的 ToolMessage 实例
         """
         msg = ToolMessage(name=name, tool_call_id=tool_call_id)
-        msg.add_text(f"[{'ERROR' if result.isError else 'SUCCESS'}]")
+        msg.add_text(f"[{'ERROR' if result.is_error else 'SUCCESS'}]")
 
         for block in result.content:
             if block.type == "text":  # TextContent
@@ -329,18 +332,18 @@ class SubAgentRunner(BaseAgentRunner):
 
             elif block.type == "image":  # ImageContent
                 msg.add_segment(await self._handle_image_block(
-                    block.data, block.mimeType
+                    block.data, block.mime_type
                 ))
 
             elif block.type == "audio":  # AudioContent
                 msg.add_segment(await self._handle_audio_block(
-                    block.data, block.mimeType
+                    block.data, block.mime_type
                 ))
 
             elif block.type == "resource":  # EmbeddedResource
                 res = block.resource
                 uri = str(getattr(res, "uri", "unknown"))
-                mime = str(getattr(res, "mimeType", "") or "")
+                mime = str(getattr(res, "mime_type", "") or "")
                 if isinstance(res, TextResourceContents) and res.text:
                     header = f"[Resource: {uri}]" + (f" ({mime})" if mime else "")
                     msg.add_text(f"{header}\n{res.text}")
@@ -361,6 +364,10 @@ class SubAgentRunner(BaseAgentRunner):
                         msg.add_segment(await self._handle_audio_block(
                             blob, mime, label=f"Resource({uri})"
                         ))
+                    elif blob and mime.startswith("video/"):
+                        msg.add_segment(await self._handle_video_block(
+                            blob, mime, label=f"Resource({uri})"
+                        ))
                     else:
                         msg.add_text(f"[Resource: {uri} - {mime}]")
 
@@ -368,7 +375,7 @@ class SubAgentRunner(BaseAgentRunner):
                 uri = str(getattr(block, "uri", "unknown"))
                 block_name = str(getattr(block, "name", "") or "")
                 description = str(getattr(block, "description", "") or "")
-                mime = str(getattr(block, "mimeType", "") or "")
+                mime = str(getattr(block, "mime_type", "") or "")
                 display = block_name or uri
                 lines = [f"[ResourceLink:{display}]"]
                 if block_name and uri != block_name:
@@ -379,8 +386,8 @@ class SubAgentRunner(BaseAgentRunner):
                     lines.append(f"类型:{mime}")
                 msg.add_text("\n".join(lines))
 
-        if result.structuredContent:
-            msg.add_text(str(result.structuredContent))
+        if result.structured_content:
+            msg.add_text(str(result.structured_content))
 
         msg.refresh_cache()
         
@@ -434,6 +441,25 @@ class SubAgentRunner(BaseAgentRunner):
             except Exception as e:
                 self.log.warning(f"工具返回{tag}降级转文字失败:{e}")
                 return TextSegment(f"[{tag}:{mime}]")
+
+    async def _handle_video_block(
+        self,
+        data: str,
+        mime: str,
+        label: str = "",
+    ) -> MessageSegment:
+        """处理一块视频数据：支持时直传，否则降级为文字描述。"""
+        if self._video_sense:
+            return VideoBase64Segment(data, mime)
+        tag = f"视频{f'({label})' if label else ''}"
+        try:
+            desc = await self._media_processor.video_to_text(
+                f"data:{mime};base64,{data}"
+            )
+            return TextSegment(f"[{tag}转文字:{desc}]")
+        except Exception as e:
+            self.log.warning(f"工具返回{tag}降级转文字失败: {e}")
+            return TextSegment(f"[{tag}:{mime}]")
 
     def _handle_tool_search_request(self, search_req: ToolSearchRequested) -> str:
         """处理 tool_search 的发现请求：搜索待发现工具并启用至本次运行的工具集
@@ -564,7 +590,9 @@ class SubAgentRunner(BaseAgentRunner):
                     tool_msg.content = [*tool_msg.content, TextSegment(hint)]
                 tool_msg.refresh_cache()
 
-            self.log.debug(f"工具 {tool_name} 输出: {str(tool_msg.content)[:300]}...")
+            self.log.debug(
+                f"工具 {tool_name} 输出: {self._stringify_content(tool_msg.content)[:300]}..."
+            )
 
             self.agent_data.context.append(tool_msg)
 

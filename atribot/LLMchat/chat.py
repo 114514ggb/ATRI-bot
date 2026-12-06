@@ -47,6 +47,7 @@ from atribot.LLMchat.LLM_supervisor import (
 )
 from atribot.LLMchat.MCP.tool_calls import ToolCalls
 from atribot.LLMchat.MCP.tool_model import ToolSet
+from atribot.LLMchat.media_context import collapse_tool_media
 from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.memory.memory_system import MemorySystem
 from atribot.LLMchat.memory.user_info_system import UserSystem
@@ -308,6 +309,16 @@ class ChatBasics(ABC):
     @abstractmethod
     def _static_rules(self) -> str:
         """场景相关的纯静态决策规则"""
+
+    @staticmethod
+    def _store_response_messages(context: Context, messages: ChatMessages) -> None:
+        """写回 assistant/tool 消息，并把工具媒体折叠为文字占位符。"""
+        stored = (
+            message
+            for message in messages
+            if message.get("role") in ("assistant", "tool")
+        )
+        context.extend(collapse_tool_media(list(stored)))
 
     @staticmethod
     def _format_stored_message(
@@ -810,7 +821,7 @@ class ChatBasics(ABC):
                     message_builder.add_image_base64(result.data, result.mime)
                 except Exception as e:
                     self.log.warning(f"图片处理失败 url={message.url}: {e}")
-                    message_builder.add_text("[CQ:image,summary=图片出现问题]")
+                    message_builder.add_text(f"[CQ:image,summary=图片出现问题,url={message.url}]")
         else:
             async def dispose_img(message: ImageSegment):
                 if message.text_description:
@@ -822,7 +833,7 @@ class ChatBasics(ABC):
                     )
                     message.text_description = desc
                     self.log.info(f"图像识别文本结果:{desc}")
-                message_builder.add_text(f"[CQ:image,summary:{desc}]")
+                message_builder.add_text(f"[CQ:image,summary:{desc},url={message.url}]")
 
         if including_audios:
             async def dispose_audio(segment: RecordSegment) -> None:
@@ -841,7 +852,7 @@ class ChatBasics(ABC):
                         desc = await self.media_processor.audio_to_text(audio_url)
                         segment.text_description = desc
                     self.log.info(f"音频识别文本结果:{desc}")
-                    message_builder.add_text(f"[CQ:record,summary:{desc}]")
+                    message_builder.add_text(f"[CQ:record,summary:{desc},url={segment.url}]")
         else:
             async def dispose_audio(segment: RecordSegment) -> None:
                 audio_url = segment.url or segment.file.file
@@ -851,7 +862,7 @@ class ChatBasics(ABC):
                     desc = await self.media_processor.audio_to_text(audio_url)
                     segment.text_description = desc
                     self.log.info(f"音频识别文本结果:{desc}")
-                message_builder.add_text(f"[CQ:record,summary:{desc}]")
+                message_builder.add_text(f"[CQ:record,summary:{desc},url={segment.url}]")
 
         if including_videos:
             async def dispose_video(segment: VideoSegment) -> None:
@@ -861,7 +872,7 @@ class ChatBasics(ABC):
                     message_builder.add_video_base64(result.data, result.mime)
                 except Exception as e:
                     self.log.warning(f"视频处理失败 url={video_url}: {e}")
-                    message_builder.add_text("[CQ:video,summary:错误内容]")
+                    message_builder.add_text(f"[CQ:video,summary:错误内容,url={segment.url}]")
         else:
             async def dispose_video(segment: VideoSegment) -> None:
                 video_url = segment.url or segment.file.file
@@ -871,7 +882,7 @@ class ChatBasics(ABC):
                     desc = await self.media_processor.video_to_text(video_url)
                     segment.text_description = desc
                     self.log.info(f"视频识别文本结果:{desc}")
-                message_builder.add_text(f"[CQ:video,summary:{desc}]")
+                message_builder.add_text(f"[CQ:video,summary:{desc},url={segment.url}]")
 
         async def append_segments(segments:List[MessageSegment]) -> None:
             for segment in segments:
@@ -1076,7 +1087,7 @@ class GroupChat(ChatBasics):
         request: GenerationRequestSimplify = replace(
             self.template_request_simplify,
             increment_messages=[message_builder.build()],
-            messages=original_context.get_messages(),
+            messages=collapse_tool_media(original_context.get_messages()),
             message_data=event,
             tool_json=round_toolset,
             user_id=derive_chat_api_user_id(group_id, user_id, self._user_global_context),
@@ -1110,9 +1121,7 @@ class GroupChat(ChatBasics):
                 body=f"用户消息:{event.llm_formatted_message}",
             )
         )
-        original_context.extend(
-            msg for msg in response.messages if msg["role"] in ["assistant", "tool"]
-        )
+        self._store_response_messages(original_context, response.messages)
         
         if response.reasoning_content:
             self.log.info(f"[{uid}]推理内容:\n{"".join(response.reasoning_content)}")
@@ -1213,7 +1222,7 @@ class GroupChat(ChatBasics):
         request: GenerationRequestSimplify = replace(
             self.template_request_simplify,
             increment_messages=[message_builder.build()],
-            messages=original_context.get_messages(),
+            messages=collapse_tool_media(original_context.get_messages()),
             message_data=event,
             tool_json=round_toolset,
             user_id=derive_chat_api_user_id(group_id, user_id, self._user_global_context),
@@ -1236,9 +1245,7 @@ class GroupChat(ChatBasics):
         original_context.add_user_message(
             self._format_stored_message(group_id=group_id, user_id=user_id, prompt=prompt)
         )
-        original_context.extend(
-            msg for msg in response.messages if msg["role"] in ["assistant", "tool"]
-        )
+        self._store_response_messages(original_context, response.messages)
         
         if response.reasoning_content:
             self.log.info(f"[{uid}]推理内容:\n{"".join(response.reasoning_content)}")
@@ -1478,7 +1485,7 @@ class PrivateChat(ChatBasics):
         request: GenerationRequestSimplify = replace(
             self.template_request_simplify,
             increment_messages=[message_builder.build()],
-            messages=original_context.get_messages(),
+            messages=collapse_tool_media(original_context.get_messages()),
             message_data=latest,
             tool_json=round_toolset,
         )
@@ -1511,9 +1518,7 @@ class PrivateChat(ChatBasics):
                 body=self._format_private_batch_body(events),
             )
         )
-        original_context.extend(
-            msg for msg in response.messages if msg["role"] in ["assistant", "tool"]
-        )
+        self._store_response_messages(original_context, response.messages)
 
         if response.reasoning_content:
             self.log.info(f"[{uid}]推理内容:\n{''.join(response.reasoning_content)}")
@@ -1603,7 +1608,7 @@ class PrivateChat(ChatBasics):
         request: GenerationRequestSimplify = replace(
             self.template_request_simplify,
             increment_messages=[message_builder.build()],
-            messages=original_context.get_messages(),
+            messages=collapse_tool_media(original_context.get_messages()),
             message_data=event,
             tool_json=round_toolset,
         )
@@ -1626,9 +1631,7 @@ class PrivateChat(ChatBasics):
         original_context.add_user_message(
             self._format_stored_message(prompt=prompt)
         )
-        original_context.extend(
-            msg for msg in response.messages if msg["role"] in ["assistant", "tool"]
-        )
+        self._store_response_messages(original_context, response.messages)
 
         if response.reasoning_content:
             self.log.info(f"[{uid}]推理内容:\n{''.join(response.reasoning_content)}")

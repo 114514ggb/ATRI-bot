@@ -31,12 +31,13 @@ from atribot.LLMchat.hooks import BaseLLMHooks, fire_hooks
 from atribot.LLMchat.MCP.tool_calls import ToolCalls
 from atribot.LLMchat.MCP.tool_model import ToolSet
 from atribot.LLMchat.MCP.tool_repeat_guard import ToolRepeatGuard, append_hint_to_output
+from atribot.LLMchat.media_context import summarize_tool_result
 from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.model_api.ai_connection_manager import LLMConnectionManager
 from atribot.LLMchat.model_api.llm_types import ChatCompletion
 from atribot.LLMchat.model_api.model_api_basics import model_api_basics
 
-_MAX_TOOL_ROUNDS = 10
+_MAX_TOOL_ROUNDS = 15
 """工具调用最大轮数，防止无限循环"""
 
 _MAX_EMPTY_RETRIES = 5
@@ -634,7 +635,10 @@ class LLMCoordinator():
                 )
             elif isinstance(result.result, CallToolResult):
                 tool_output = await self._format_mcp_result_rich(
-                    result.result, request.visual_sense, request.audio_sense
+                    result.result,
+                    request.visual_sense,
+                    request.audio_sense,
+                    request.video_sense,
                 )
             else:
                 tool_output = str(result.result)
@@ -646,7 +650,7 @@ class LLMCoordinator():
                 tool_output = append_hint_to_output(tool_output, hint)
                 self.log.info(f"检测到连续重复工具调用: {tool_name}")
 
-            self.log.debug(f"工具调用输出:{tool_output}")
+            self.log.debug(f"工具调用输出:{summarize_tool_result(tool_output)}")
             await fire_hooks(
                 request.hooks, self.log, "on_tool_return", request, tool_name, tool_output
             )
@@ -802,6 +806,7 @@ class LLMCoordinator():
         result: CallToolResult,
         visual_sense: bool,
         audio_sense: bool = False,
+        video_sense: bool = False,
     ) -> ChatContent:
         """将 MCP 工具执行结果格式化，支持全类型 ContentBlock 多模态处理
 
@@ -809,27 +814,28 @@ class LLMCoordinator():
             result: MCP 工具返回值
             visual_sense: 当前模型是否支持图像输入
             audio_sense: 当前模型是否支持音频输入
+            video_sense: 当前模型是否支持视频输入
 
         Returns:
             纯文本(str) 或 多模态内容列表(list)
         """
         builder = MessageBuilder("tool")
-        builder.add_text(f"[{'ERROR' if result.isError else 'SUCCESS'}]")
+        builder.add_text(f"[{'ERROR' if result.is_error else 'SUCCESS'}]")
 
         for block in result.content: 
             if block.type == "text":#TextContent
                 builder.add_text(block.text)
 
             elif block.type == "image":#ImageContent
-                await self._handle_image_block(block.data, block.mimeType, visual_sense, builder)
+                await self._handle_image_block(block.data, block.mime_type, visual_sense, builder)
 
             elif block.type == "audio":#AudioContent
-                await self._handle_audio_block(block.data, block.mimeType, audio_sense, builder)
+                await self._handle_audio_block(block.data, block.mime_type, audio_sense, builder)
 
             elif block.type == "resource":  # EmbeddedResource
                 res = block.resource
                 uri = str(getattr(res, "uri", "unknown"))
-                mime = str(getattr(res, "mimeType", "") or "")
+                mime = str(getattr(res, "mime_type", "") or "")
                 if isinstance(res, TextResourceContents) and res.text:
                     header = f"[Resource: {uri}]" + (f" ({mime})" if mime else "")
                     builder.add_text(f"{header}\n{res.text}")
@@ -842,6 +848,8 @@ class LLMCoordinator():
                         await self._handle_image_block(blob, mime, visual_sense, builder, label=f"Resource({uri})")
                     elif blob and mime.startswith("audio/"):
                         await self._handle_audio_block(blob, mime, audio_sense, builder, label=f"Resource({uri})")
+                    elif blob and mime.startswith("video/"):
+                        await self._handle_video_block(blob, mime, video_sense, builder, label=f"Resource({uri})")
                     else:
                         builder.add_text(f"[Resource: {uri} - {mime}]")
 
@@ -849,7 +857,7 @@ class LLMCoordinator():
                 uri = str(getattr(block, "uri", "unknown"))
                 name = str(getattr(block, "name", "") or "")
                 description = str(getattr(block, "description", "") or "")
-                mime = str(getattr(block, "mimeType", "") or "")
+                mime = str(getattr(block, "mime_type", "") or "")
                 display = name or uri
                 lines = [f"[ResourceLink:{display}]"]
                 if name and uri != name:
@@ -903,6 +911,26 @@ class LLMCoordinator():
                 self.log.warning(f"工具返回{tag}降级转文字失败:{e}")
                 builder.add_text(f"[{tag}:{mime}]")
 
+    async def _handle_video_block(
+        self,
+        data: str,
+        mime: str,
+        video_sense: bool,
+        builder: MessageBuilder,
+        label: str = "",
+    ) -> None:
+        """处理一块视频数据：支持时直传，否则调用配置的视频识别模型转文本。"""
+        if video_sense:
+            builder.add_video_base64(data, mime)
+        else:
+            tag = f"视频{f'({label})' if label else ''}"
+            try:
+                desc = await self._media_processor.video_to_text(f"data:{mime};base64,{data}")
+                builder.add_text(f"[{tag}转文字:{desc}]")
+            except Exception as e:
+                self.log.warning(f"工具返回{tag}降级转文字失败:{e}")
+                builder.add_text(f"[{tag}:{mime}]")
+
     @staticmethod
     def format_mcp_result(result: CallToolResult) -> str:
         """将 MCP 工具执行结果格式化为纯文本字符串（文本降级版本）
@@ -913,14 +941,14 @@ class LLMCoordinator():
         Returns:
             包含格式化状态和内容的字符串
         """
-        parts = [f"[{'ERROR' if result.isError else 'SUCCESS'}]"]
+        parts = [f"[{'ERROR' if result.is_error else 'SUCCESS'}]"]
 
         for block in result.content:
             if block.type == "text":
                 parts.append(block.text)
 
             elif block.type in ("image", "audio"):
-                parts.append(f"[{block.type.capitalize()}: {block.mimeType}]")
+                parts.append(f"[{block.type.capitalize()}: {block.mime_type}]")
 
             elif block.type == "resource":
                 res = block.resource
@@ -928,7 +956,7 @@ class LLMCoordinator():
                 if hasattr(res, "text") and res.text:
                     parts.append(f"[Resource: {uri}]\n{res.text}")
                 else:
-                    mime = getattr(res, "mimeType", "application/octet-stream")
+                    mime = getattr(res, "mime_type", "application/octet-stream")
                     parts.append(f"[Resource: {uri} - {mime}]")
 
             elif block.type == "resource_link":

@@ -500,17 +500,17 @@ class ChatManager(ServiceBase):
                             if remaining_pictures > 0:
                                 remaining_pictures -= 1
                         cq_text = (
-                            f"[CQ:image,file={segment.file_name or 'unknown'}]"
+                            f"[CQ:image,file={segment.file_name or 'unknown'},url={segment.url}]"
                         )
                         builder.add_text_left(cq_text)
                     elif including_pictures:
                         summary = f",summary:{segment.summary}" if segment.summary else ""
                         builder.add_text_left(
-                            f"[CQ:image,file={segment.file_name or 'unknown'}{summary}]"
+                            f"[CQ:image,file={segment.file_name or 'unknown'}{summary},url={segment.url}]"
                         )
                     else:
                         desc = await self._segment_text_description(segment, "image")
-                        builder.add_text_left(f"[CQ:image,file={segment.file_name or 'unknown'},summary:{desc}]")
+                        builder.add_text_left(f"[CQ:image,file={segment.file_name or 'unknown'},summary:{desc},url={segment.url}]")
 
                 elif isinstance(segment, RecordSegment):
                     if remaining_audios != 0:
@@ -524,23 +524,23 @@ class ChatManager(ServiceBase):
                             if remaining_audios > 0:
                                 remaining_audios -= 1
                             cq_text = (
-                                f"[CQ:record,file={segment.file_name or 'unknown'}]"
+                                f"[CQ:record,file={segment.file_name or 'unknown'},url={segment.url}]"
                             )
                             builder.add_text_left(cq_text)
                         except Exception as e:
                             self.log.warning(f"音频下载失败，降级文本识别 url={audio_url}: {e}")
                             desc = await self._segment_text_description(segment, "audio")
                             builder.add_text_left(
-                                f"[CQ:record,file={segment.file_name or 'unknown'},summary:{desc}]"
+                                f"[CQ:record,file={segment.file_name or 'unknown'},summary:{desc},url={segment.url}]"
                             )
                     else:
                         if including_audios:
                             builder.add_text_left(
-                                f"[CQ:record,file={segment.file_name or 'unknown'}]"
+                                f"[CQ:record,file={segment.file_name or 'unknown'},url={segment.url}]"
                             )
                         else:
                             desc = await self._segment_text_description(segment, "audio")
-                            builder.add_text_left(f"[CQ:record,file={segment.file_name or 'unknown'},summary:{desc}]")
+                            builder.add_text_left(f"[CQ:record,file={segment.file_name or 'unknown'},summary:{desc},url={segment.url}]")
 
                 elif isinstance(segment, VideoSegment):
                     if remaining_videos != 0:
@@ -553,17 +553,17 @@ class ChatManager(ServiceBase):
                         if remaining_videos > 0:
                             remaining_videos -= 1
                         cq_text = (
-                            f"[CQ:video,file={segment.file_name or 'unknown'}]"
+                            f"[CQ:video,file={segment.file_name or 'unknown'},url={segment.url}]"
                         )
                         builder.add_text_left(cq_text)
                     else:
                         if including_videos:
                             builder.add_text_left(
-                                f"[CQ:video,file={segment.file_name or 'unknown'}]"
+                                f"[CQ:video,file={segment.file_name or 'unknown'},url={segment.url}]"
                             )
                         else:
                             desc = await self._segment_text_description(segment, "video")
-                            builder.add_text_left(f"[CQ:video,file={segment.file_name or 'unknown'},summary:{desc}]")
+                            builder.add_text_left(f"[CQ:video,file={segment.file_name or 'unknown'},summary:{desc},url={segment.url}]")
 
                 else:
                     builder.add_text_left(segment.__str__())

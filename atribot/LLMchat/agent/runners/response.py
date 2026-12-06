@@ -151,11 +151,13 @@ class ToolCallResultChunk(AgentStreamChunk):
     event_type: Literal[AgentEventType.TOOL_CALL_RESULT] = field(default=AgentEventType.TOOL_CALL_RESULT, init=False)
 
     def to_dict(self) -> Dict[str, Any]:
+        from atribot.LLMchat.media_context import summarize_tool_result
+
         return {
             "event_type": self.event_type.name,
             "tool_name": self.tool_name,
             "tool_call_id": self.tool_call_id,
-            "result": str(self.result)[:2000],
+            "result": summarize_tool_result(self.result),
             "is_error": self.is_error,
             "step_index": self.step_index,
         }

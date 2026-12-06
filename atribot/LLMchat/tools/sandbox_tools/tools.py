@@ -1,29 +1,28 @@
-"""沙盒依赖工具统一定义（run_python_code / run_command / send_file / add_file）
+"""沙盒依赖工具统一定义（run_python_code / run_command / send_file / add_file / read_multimodal_content）
 
-四个工具的 handler 统一在此定义，并以 ``SANDBOX_TOOL_SPECS`` 导出给
+五个工具的 handler 统一在此定义，并以 ``SANDBOX_TOOL_SPECS`` 导出给
 :class:`ToolCalls` 显式注册；描述与启用状态由 :func:`env.build_tool_json`
 按当前沙盒环境(后端 x 平台 x shell)在加载/重载时生成。
 """
 
-import asyncio
 import base64
-import io
-import os
 import shlex
-import tarfile
 from typing import Any
+
+from mcp.types import CallToolResult
 
 from atribot.common_utils import resolve_file_to_bytes
 from atribot.core.type.bot_types import atriMessageEvent
-from atribot.LLMchat.sandbox.no_sandbox import NoSandbox
 from atribot.LLMchat.sandbox.sandbox_base import ExecutionResult
 from atribot.LLMchat.tools.sandbox_tools.env import MAX_OUTPUT_CHARS
 from atribot.LLMchat.tools.sandbox_tools.execution import (
     _COLLECT_MAX_BYTES,
     _upload_bytes_to_sandbox,
     collect_context_file_segments,
+    read_sandbox_bytes,
     run_python_code_with_segments,
 )
+from atribot.LLMchat.tools.sandbox_tools.media_read import read_workspace_media
 from atribot.LLMchat.tools.sandbox_tools.runtime import require_sandbox
 from atribot.LLMchat.tools.sandbox_tools.workspace import session_workspace
 
@@ -61,6 +60,16 @@ _SEND_FILE_PROPERTIES = {
 _ADD_FILE_PROPERTIES = {
     "file_name": {"type": "string", "description": "要上传的文件名(需在聊天上下文中存在)"},
     "dest": {"type": "string", "description": "沙盒内目标绝对路径，留空时默认上传到沙盒工作区根目录"},
+}
+
+_READ_MULTIMODAL_CONTENT_PROPERTIES = {
+    "path": {
+        "type": "string",
+        "description": (
+            "要读取的图片、音频或视频文件路径。相对路径基于当前会话工作区"
+            "也可传沙盒内绝对路径"
+        ),
+    },
 }
 
 
@@ -140,47 +149,6 @@ async def run_command(command: str, message_data: atriMessageEvent, path: str | 
     return f"[{status}]\n{output}" if output else f"[{status}]\n(无输出)"
 
 
-async def _read_file_content(path: str) -> tuple[bytes, str] | None:
-    """读取沙盒内文件,返回 (内容, 文件名);文件不存在返回 None
-
-    Raises:
-        RuntimeError: 文件过大或内容无法读取
-    """
-    sand_box = require_sandbox()
-    if isinstance(sand_box, NoSandbox):
-        if not os.path.isfile(path):
-            return None
-        if os.path.getsize(path) > _MAX_SEND_BYTES:
-            raise RuntimeError("文件过大(超过200MB)")
-        with open(path, "rb") as f:
-            return f.read(), os.path.basename(path) or "file"
-
-    check = await sand_box.run_command(
-        f"test -f {shlex.quote(path)} && echo EXISTS || echo NOTFOUND", timeout=5
-    )
-    if "NOTFOUND" in check.stdout:
-        return None
-
-    bits, _ = await asyncio.to_thread(sand_box.container.get_archive, path)
-    file_obj = io.BytesIO()
-    for chunk in bits:
-        file_obj.write(chunk)
-        if file_obj.tell() > _MAX_SEND_BYTES:
-            raise RuntimeError("文件过大(超过200MB)")
-    file_obj.seek(0)
-
-    with tarfile.open(fileobj=file_obj, mode="r") as tar:
-        members = [m for m in tar.getmembers() if m.isfile()]
-        if not members:
-            raise RuntimeError("无法提取文件内容")
-        extracted = tar.extractfile(members[0])
-        if not extracted:
-            raise RuntimeError("无法读取文件内容")
-        content = extracted.read()
-        filename = members[0].name.split("/")[-1] or "file"
-    return content, filename
-
-
 async def send_file(path: str, message_data: atriMessageEvent) -> str:
     """将沙盒内生成的文件发送给用户"""
     sand_box = require_sandbox()
@@ -188,7 +156,7 @@ async def send_file(path: str, message_data: atriMessageEvent) -> str:
         return "[Error]沙盒未运行"
 
     try:
-        read_result = await _read_file_content(path)
+        read_result = await read_sandbox_bytes(path, _MAX_SEND_BYTES)
     except Exception as e:
         return f"[Error]读取沙盒文件失败:{e}"
 
@@ -232,9 +200,24 @@ async def add_file(file_name: str, message_data: atriMessageEvent, dest: str = "
     return f"已上传 {file_name} → {remote_path} ({len(content)} 字节)"
 
 
+async def read_multimodal_content(path: str, message_data: atriMessageEvent) -> CallToolResult:
+    """读取工作区媒体；模型能力判断与不支持时的文本降级由结果格式化层负责。"""
+    return await read_workspace_media(
+        path,
+        group_id=message_data.group_id,
+        user_id=message_data.user_id,
+    )
+
+
 SANDBOX_TOOL_SPECS: list[tuple[str, Any, dict, dict]] = [
     ("run_python_code", run_python_code, _RUN_PYTHON_CODE_PROPERTIES, {}),
     ("run_command", run_command, _RUN_COMMAND_PROPERTIES, {"required": ["command"]}),
     ("send_file", send_file, _SEND_FILE_PROPERTIES, {}),
     ("add_file", add_file, _ADD_FILE_PROPERTIES, {}),
+    (
+        "read_multimodal_content",
+        read_multimodal_content,
+        _READ_MULTIMODAL_CONTENT_PROPERTIES,
+        {"required": ["path"]},
+    ),
 ]

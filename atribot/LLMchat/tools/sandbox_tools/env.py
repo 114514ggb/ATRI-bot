@@ -175,11 +175,23 @@ def _build_add_file(facts: dict) -> str:
     )
 
 
+def _build_read_multimodal_content(facts: dict) -> str:
+    """read_multimodal_content 的描述"""
+    scope = "本机" if facts["backend"] == runtime.BACKEND_LOCAL else "沙盒内"
+    return (
+        f"让你能查看存在于{scope}工作区中的图片、音频或视频文件.把指定路径的文件放到当前对话上下文供你查看或聆听。"
+        f"path 为相对路径时基于当前会话工作区"
+        f"也可传{scope}绝对路径；目录根为 {facts['work_dir']}。"
+        "仅支持图片(30MB)、音频(50MB)、视频(200MB)，会统一压缩/转码"
+    )
+
+
 _BUILDERS: Dict[str, Callable[[dict], str]] = {
     "run_python_code": _build_run_python_code,
     "run_command": _build_run_command,
     "send_file": _build_send_file,
     "add_file": _build_add_file,
+    "read_multimodal_content": _build_read_multimodal_content,
 }
 
 SANDBOX_TOOL_NAMES: tuple[str, ...] = tuple(_BUILDERS)
