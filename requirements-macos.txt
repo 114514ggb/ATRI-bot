@@ -57,7 +57,7 @@ courlan==1.5.0
     # via trafilatura
 croniter==7.0.0
     # via atri-bot (pyproject.toml)
-cryptography==50.0.2
+cryptography==51.0.0
     # via pyjwt
 dateparser==1.5.1
     # via htmldate
