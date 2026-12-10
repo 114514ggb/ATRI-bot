@@ -1,8 +1,9 @@
+import asyncio
 import json
 import re
 from dataclasses import dataclass, field
 from logging import Logger
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Callable
 
 from mcp.types import BlobResourceContents, CallToolResult, TextResourceContents
 
@@ -28,6 +29,7 @@ from atribot.LLMchat.agent.runners.response import (
 )
 from atribot.LLMchat.agent.runners.stream_events import StreamAccumulator
 from atribot.LLMchat.hooks import BaseLLMHooks, fire_hooks
+from atribot.LLMchat.increment_context import IncrementContext
 from atribot.LLMchat.MCP.tool_calls import ToolCalls
 from atribot.LLMchat.MCP.tool_model import ToolSet
 from atribot.LLMchat.MCP.tool_repeat_guard import ToolRepeatGuard, append_hint_to_output
@@ -40,10 +42,10 @@ from atribot.LLMchat.model_api.model_api_basics import model_api_basics
 _MAX_TOOL_ROUNDS = 15
 """工具调用最大轮数，防止无限循环"""
 
-_MAX_EMPTY_RETRIES = 5
+_MAX_EMPTY_RETRIES = 3
 """空响应重试上限"""
 
-_MAX_STREAM_RESUMES = 5
+_MAX_STREAM_RESUMES = 3
 """流式中断后的续写上限"""
 
 _TOOL_OUTPUT_LIMIT = 20000
@@ -79,49 +81,6 @@ class GenerationResponse():
     
     
 @dataclass(slots=True)
-class GenerationRequest():
-    """请求响应"""
-    
-    model: str
-    """模型名称"""
-    new_message: str
-    """最新一条需要回答的聊天内容"""
-    messages: ChatMessages
-    """聊天历史"""
-    supplier_name: str = ""
-    """供应商"""
-    model_api: model_api_basics | None = None
-    """模型的api实例"""
-    prompt: str = ""
-    """嵌入上下文的模型输出内容提示"""
-    image_url_list: list[str] | None = None
-    """如果有有的话会加入响应"""
-    system_review: bool = False
-    """prompt嵌入时是否单独使用system而不是采用直接拼接"""
-    tool_json: ToolSet | None = None
-    """可供模型调用工具集合"""
-    parameter: dict[str, Any] | None = None
-    """模型参数"""
-    generation_response: GenerationResponse | None = None
-    """
-    从上次错误继承来未完成返回值\n
-    如果是调用工具时出现api响应错误时重试的时候这个会有值\n
-    如果是初始请求则为None
-    """
-    message_data: MessageEventEnvelope | None = None
-    """触发此次请求的事件对象,工具调用时自动注入到声明了 message_data 参数的本地工具函数"""
-    visual_sense: bool = False
-    """当前模型是否支持图像输入，工具返回图片时决定直接传图还是降级为文字描述"""
-    audio_sense: bool = False
-    """当前模型是否支持音频输入，工具返回音频时决定直接传递还是降级转文字"""
-    video_sense: bool = False
-    """当前模型是否支持视频输入，回退到备用模型时据此重建请求负载"""
-    user_id: str | None = None
-    """请求体中的 user_id,用于供应商侧的内容安全 / KVCache / 调度隔离"""
-    hooks: list[BaseLLMHooks] = field(default_factory=list)
-    """生命周期钩子(见 atribot.LLMchat.hooks.BaseLLMHooks)"""
-
-@dataclass(slots=True)
 class GenerationRequestSimplify():
     """请求响应"""
     
@@ -132,7 +91,11 @@ class GenerationRequestSimplify():
     supplier_name: str = ""
     """供应商"""
     increment_messages: ChatMessages | None = None
-    """增量上下文""" 
+    """增量上下文"""
+    increment_context: IncrementContext | None = None
+    """用户级唯一增量上下文"""
+    payload_transform: Callable[[ChatMessages], ChatMessages] | None = None
+    """发送前对 payload 消息列表做转换（如按备用模型能力剔除多模态）"""
     model_api: model_api_basics | None = None
     """模型的api实例"""
     tool_json: ToolSet | None = None
@@ -209,9 +172,15 @@ class _RunState:
     因此所有运行时状态必须放在每次调用新建的局部对象里。
     """
 
-    def __init__(self, request: GenerationRequest | GenerationRequestSimplify) -> None:
+    def __init__(self, request: GenerationRequestSimplify) -> None:
         self.request = request
-        self.history: Context = Context(messages=list(request.increment_messages or []))
+        increment_context = request.increment_context
+        if increment_context is not None:
+            # 直接复用 context.model_messages 这个 list 对象，保证 assistant/tool
+            # 消息对 IncrementContext 立即可见；Context 只提供便捷方法。
+            self.history: Context = Context(messages=increment_context.model_messages)
+        else:
+            self.history = Context(messages=list(request.increment_messages or []))
         """本轮新增的上下文(increment + assistant/tool)"""
         self.reply_text: list[str] = []
         """每轮一段的回复文本"""
@@ -228,6 +197,8 @@ class _RunState:
         """当前轮的用量信息"""
         self.round_finish_reason: str | None = None
         """当前轮的结束原因"""
+        self.current_accumulator: StreamAccumulator | None = None
+        """当前流式轮次的累加器，取消时用于保留已产出的纯文本"""
 
     def payload_messages(self) -> ChatMessages:
         """本轮实际要发送的增量消息"""
@@ -253,6 +224,44 @@ class _RunState:
             accumulator.content,
             reasoning_content=accumulator.reasoning_content or None,
         )
+
+    def on_cancel(self) -> None:
+        """取消时保留已完成的纯文本内容，丢弃未完成的工具调用
+
+        - 已完成轮次的 assistant/tool 消息已经写入 history,无需处理
+        - 当前流式半截内容只保留纯文本（工具调用没有执行，丢弃）；
+        - 清除尾部「assistant(tool_calls) 没有对应 tool 结果」的悬空消息，
+          避免下一次请求出现不合法的消息序列。
+        """
+        accumulator = self.current_accumulator
+        if accumulator is not None:
+            # 取消意味着这些工具不会被真正执行，全部丢弃
+            if accumulator.tool_calls:
+                accumulator.tool_calls.clear()
+            if accumulator.content:
+                if accumulator.reasoning_content:
+                    self.reasoning_content.append(accumulator.reasoning_content)
+                self.reply_text.append(accumulator.content)
+                self.history.add_assistant_message(
+                    accumulator.content,
+                    reasoning_content=accumulator.reasoning_content or None,
+                )
+            self.current_accumulator = None
+
+        self._drop_unanswered_tool_calls()
+
+    def _drop_unanswered_tool_calls(self) -> None:
+        """删除尾部未完成的工具调用消息assistant(tool_calls) / tool"""
+        messages = self.history.messages
+        while messages:
+            last = messages[-1]
+            role = last.get("role")
+            if role == "tool":
+                messages.pop()
+                continue
+            if role == "assistant" and last.get("tool_calls"):
+                messages.pop()
+            break
 
     def build_response(self) -> GenerationResponse:
         """构建最终响应"""
@@ -293,42 +302,9 @@ class LLMCoordinator():
         self.tool_management: ToolCalls = container.get_by_type(ToolCalls)
         self.log: Logger = container.get_by_type(Logger).getChild("LLMCoord")
         self._media_processor: MediaProcessor = container.get_by_type(MediaProcessor)
-        
-    # ------------------------------------------------------------------
-    # 公共入口
-    # ------------------------------------------------------------------
-
-    async def step(self, request: GenerationRequest) -> GenerationResponse:
-        """``GenerationRequest`` 的兼容入口(非流式，返回完整响应)
-
-        Args:
-            request (GenerationRequest): 输入
-
-        Returns:
-            GenerationResponse: 输出
-        """
-        increase_context = self.get_init_context(request)
-        return await self.collect(
-            GenerationRequestSimplify(
-                model=request.model,
-                messages=request.messages,
-                supplier_name=request.supplier_name,
-                increment_messages=increase_context.messages,
-                model_api=request.model_api,
-                tool_json=request.tool_json,
-                parameter=request.parameter,
-                generation_response=request.generation_response,
-                message_data=request.message_data,
-                visual_sense=request.visual_sense,
-                audio_sense=request.audio_sense,
-                video_sense=request.video_sense,
-                user_id=request.user_id,
-                hooks=request.hooks,
-            )
-        )
 
     async def collect(
-        self, request: GenerationRequest | GenerationRequestSimplify
+        self, request: GenerationRequestSimplify
     ) -> GenerationResponse:
         """消费 :meth:`run` 生成器并返回最终响应
 
@@ -352,7 +328,7 @@ class LLMCoordinator():
         return response
 
     async def run(
-        self, request: GenerationRequest | GenerationRequestSimplify
+        self, request: GenerationRequestSimplify
     ) -> AsyncGenerator[AgentEvent, None]:
         """执行一次完整生成，按需实时产出中间事件
 
@@ -378,6 +354,9 @@ class LLMCoordinator():
         try:
             async for event in self._run_rounds(state):
                 yield event
+        except asyncio.CancelledError:
+            state.on_cancel()
+            raise
         except LLMSRequestFailed:
             raise
         except Exception as e:
@@ -435,6 +414,9 @@ class LLMCoordinator():
                     reasoning_content=assistant_message.get("reasoning_content"),
                     extra_content=assistant_message.get("extra_content"),
                 )
+                # 最终返回前，把运行中到达的异步通知注入同一增量上下文
+                if await self._drain_notifications(state):
+                    continue
                 return
 
             state.history.add_assistant_tool_message(
@@ -446,7 +428,26 @@ class LLMCoordinator():
             async for event in self._execute_tools(state, tool_calls):
                 yield event
 
+            # 工具执行后，检查是否有异步通知需要在本轮内处理
+            if await self._drain_notifications(state):
+                continue
+
         self.log.warning(f"工具调用达到上限 {_MAX_TOOL_ROUNDS} 轮,强制结束")
+
+    async def _drain_notifications(self, state: "_RunState") -> bool:
+        """在模型轮次之间注入异步通知(Shell / 内部触发)
+
+        通知由 ``IncrementContext`` 直接追加到共享的 ``model_messages``，
+        与 ``state.history`` 是同一个列表对象，这里不需要再 extend。
+
+        Returns:
+            bool: 是否有新通知被注入；有则需要再请求一次模型
+        """
+        context: IncrementContext | None = state.request.increment_context
+        if context is None:
+            return False
+        return await context.drain_notifications()
+
 
     async def _request_round(
         self, state: _RunState, round_index: int
@@ -464,11 +465,14 @@ class LLMCoordinator():
         state.round_finish_reason = choice.get("finish_reason")
 
     async def _stream_round(
-        self, state: "_RunState", round_index: int
+        self,
+        state: _RunState, 
+        round_index: int
     ) -> AsyncGenerator[AgentEvent, None]:
         """流式请求一轮，中断时按已输出内容续写"""
         request = state.request
         accumulator = StreamAccumulator(step_index=state.step_index)
+        state.current_accumulator = accumulator
         extra_messages: list[dict[str, Any]] = []
         resume_count = 0
 
@@ -510,6 +514,7 @@ class LLMCoordinator():
                     #还没有任何可见输出，整轮重来
                     self.log.warning(f"流式请求失败,重新请求(第 {resume_count} 次): {e}")
                     accumulator = StreamAccumulator(step_index=state.step_index)
+                    state.current_accumulator = accumulator
                     extra_messages = []
                     continue
 
@@ -526,6 +531,7 @@ class LLMCoordinator():
 
                 accumulator = StreamAccumulator(step_index=state.step_index)
                 accumulator.seed(prefix_content, prefix_reasoning)
+                state.current_accumulator = accumulator
 
         if not accumulator.content and not accumulator.tool_calls:
             raise LLMSRequestFailed(
@@ -536,9 +542,12 @@ class LLMCoordinator():
         state.round_assistant_message = accumulator.to_assistant_message()
         state.round_usage = accumulator.usage or {}
         state.round_finish_reason = accumulator.finish_reason
+        state.current_accumulator = None
 
     async def _nonstream_round(
-        self, state: "_RunState", round_index: int
+        self, 
+        state: _RunState, 
+        round_index: int
     ) -> ChatCompletion:
         """非流式请求一轮(含空响应 / 请求异常重试)"""
         request = state.request
@@ -682,6 +691,13 @@ class LLMCoordinator():
         if generation_response is None:
             return
 
+        # 共享增量上下文时，generation_response.messages 往往就是 history.messages
+        # 本身（build_response 返回同一 list 引用），不能再次追加，否则会自复制。
+        if generation_response.messages is state.history.messages:
+            if state.history.messages and state.history.messages[-1].get("role") == "assistant":
+                state.history.messages.append({"role": "user", "content": _CONTINUE_PROMPT})
+            return
+
         self.log.debug("从中断继续请求!")
         for msg in generation_response.messages:
             if msg.get("role") in ("assistant", "tool"):
@@ -692,7 +708,7 @@ class LLMCoordinator():
             state.history.messages.append({"role": "user", "content": _CONTINUE_PROMPT})
 
     def _resolve_model_api(
-        self, request: GenerationRequest | GenerationRequestSimplify
+        self, request: GenerationRequestSimplify
     ) -> model_api_basics:
         """获取本次请求使用的模型 api 实例"""
         if request.model_api is not None:
@@ -714,7 +730,7 @@ class LLMCoordinator():
 
     def _build_payload(
         self,
-        request: GenerationRequest | GenerationRequestSimplify,
+        request: GenerationRequestSimplify,
         messages: ChatMessages,
         extra_messages: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -726,6 +742,8 @@ class LLMCoordinator():
         )
 
         merged: list[Any] = [*(request.messages or []), *messages]
+        if transform := request.payload_transform:
+            merged = transform(merged)
         if extra_messages:
             merged.extend(extra_messages)
 
@@ -740,7 +758,7 @@ class LLMCoordinator():
 
     def _handle_tool_search_request(
         self,
-        request: GenerationRequest | GenerationRequestSimplify,
+        request: GenerationRequestSimplify,
         search_req: ToolSearchRequested,
     ) -> str:
         """处理 tool_search 的发现请求：搜索待发现工具并启用至本轮 request.tool_json
@@ -781,24 +799,6 @@ class LLMCoordinator():
         lines += [f"- {t.name}: {t.description}" for t in matched]
         lines.append("如需使用，请直接调用对应工具。")
         return "\n".join(lines)
-
-    @staticmethod
-    def get_init_context(request: GenerationRequest) -> Context:
-        """获取初始上下文"""
-        increase_context = Context()
-            
-        if request.system_review:
-            increase_context.add_system_message(request.prompt)
-            base_message = request.new_message
-        else:
-            base_message = request.prompt + request.new_message
-
-        if request.image_url_list:
-            increase_context.add_img_message("user", base_message, request.image_url_list)
-        else:
-            increase_context.add_user_message(base_message)
-        
-        return increase_context
 
     
     async def _format_mcp_result_rich(
@@ -987,7 +987,7 @@ class LLMCoordinator():
     
     async def get_chat_json(
         self,
-        request: GenerationRequest | GenerationRequestSimplify, 
+        request: GenerationRequestSimplify, 
         messages: ChatMessages, 
         model_api: model_api_basics
     ) -> ChatCompletion:
@@ -996,7 +996,7 @@ class LLMCoordinator():
         流式请求请直接使用 :meth:`run` 生成器。
 
         Args:
-            request (GenerationRequest | GenerationRequestSimplify): 请求体
+            request (GenerationRequestSimplify): 请求体
             messages (ChatMessages): 消息的新增部分
             model_api (model_api_basics): 模型 api 实例
 

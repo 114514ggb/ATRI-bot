@@ -429,16 +429,33 @@ async def main(**kwargs) -> Any:
   - `request.parameter["stream"] = True`：逐 chunk 产出 `ReasoningDeltaChunk` / `TextDeltaChunk` / `ToolCallStartChunk` / `ToolCallResultChunk`
   - `stream` 为假：不产出增量事件
   - **两种模式都会在每一轮结束后产出一条 `StepSummary`**（`content` 为该轮完整正文，`step_index` 为轮次，`is_final` 表示不再调用工具），并且都在该轮工具执行之前产出
-  - 最终都以 `GenerationCompleted`（携带完整 `GenerationResponse`）结束；`collect(request)` 直接取最终响应，`step()` 保留兼容签名
+  - 最终都以 `GenerationCompleted`（携带完整 `GenerationResponse`）结束；`collect(request)` 直接取最终响应（旧的 `step()` 兼容入口已移除，统一使用 `GenerationRequestSimplify`）
 - **逐步解析分发**：`chat.py` 的 `_consume_generation()` 收到 `StepSummary` 就立即用该步 `content` 解析 actions JSON 并分发（`_on_step_summary`），不再等整次 `run()` 结束；`_ActionDispatchState` 记录已分发数量与是否执行过有效 action，收尾 `_finalize_response_actions()` 只补发 `reply_text[dispatched:]` 的剩余文本，避免重复发送；跨备用模型尝试共享该状态
 - **断点续写**：流式中断且已有输出时丢弃半截 `tool_calls`（不执行、不重试），把已输出内容作为 assistant 前缀 + 续写指令再请求（上限 `_MAX_STREAM_RESUMES=5`），已推送增量不重复推送；部分输出只存在本轮临时上下文里，**该步最终完成后才产出 StepSummary**，因此不会提前/重复分发
 - **步级重试**：流式无输出时重置 accumulator 并重建 payload 整步重试；非流式请求异常同样在 `_MAX_EMPTY_RETRIES` 内重建请求重试该步，超限才抛 `LLMSRequestFailed` 交给备用模型
 - **失败传递**：重试耗尽抛 `LLMSRequestFailed(error, partial)`；`chat.py` 的备用模型列表逻辑不变，但会以 `e.get_response()` 作为续写起点，**跨备用模型也能接着已输出内容继续**
 - **工具调用统一**：`LLMCoordinator` 与 `SubAgentRunner` 共用 `ToolCalls.executor.execute_batch()`（并发/background、per-tool 信号量、统一错误文本、`ToolSearchRequested`）；`ToolCalls.get_func(name)` 为公共访问入口
 - **钩子**：
-  - LLM 层：`atribot/LLMchat/hooks.py::BaseLLMHooks`（`before_run` / `after_run` / `on_round_start` / `on_retry` / `on_stream_interrupt` / `on_tool_call` / `on_tool_return` / `on_error`），挂到 `GenerationRequest(Simplify).hooks`，异常只记日志
+  - LLM 层：`atribot/LLMchat/hooks.py::BaseLLMHooks`（`before_run` / `after_run` / `on_round_start` / `on_retry` / `on_stream_interrupt` / `on_tool_call` / `on_tool_return` / `on_error`），挂到 `GenerationRequestSimplify.hooks`，异常只记日志
   - chat 层：`ChatBasics._consume_generation()` 统一消费事件，可覆写 `_on_generation_event` / `_on_step_summary` / `_on_text_delta` / `_on_tool_call_start` / `_on_tool_call_result` / `_should_stream_response` / `_supports_incremental_send` / `_send_incremental_delta` / `_on_fallback_model`
   - 平台层：`SendClientBase.supports_streaming`（默认 `False`）+ `send_stream_delta()`（默认 `NotImplementedError`）——**增量发送目前无平台声明，留作计划**
+
+### 9. 通知投递（`notify_chat` / `ChatBasics.notify`）
+后台任务、沙盒 shell、子代理收尾等场景要把结果送进某个会话的增量上下文，统一用 `atribot/LLMchat/notify.py::notify_chat`——**只收会话目标，不需要伪造事件信封**：
+
+```python
+from atribot.LLMchat.notify import notify_chat
+
+await notify_chat("后台命令已完成：exit_code=0", group_id=123456, kind="shell")   # 群级上下文
+await notify_chat("你的任务完成了", group_id=123456, user_id=789)                 # 该用户的用户级上下文
+await notify_chat("任务完成", user_id=789, commit_text="...")                      # 私聊上下文
+await notify_chat(payload, target=ChatTarget.from_event(event))                    # 已有信封时
+```
+
+- `ChatTarget`（`atribot/core/type/chat_target.py`）：`group_id` / `user_id` / `source`，`scope` 派生（`group_id is not None → "group"`），两者皆空抛 `ValueError`
+- 落点规则与聊天入口一致：有 `group_id` 无 `user_id` → 群级增量上下文；`group_id` + `user_id` → 该用户（群里也是用户级）；只有 `user_id` → 该用户私聊
+- `send_client` 不传时由 `PlatformManager.resolve_send_client(source)` 解析（来源不可用回退任一适配器，都没有抛 `RuntimeError`）；WebUI/测试可显式传入
+- 底层是 `ChatBasics.notify(target, payload, *, send_client, ...)`（原 `notify_from_event` 已删除），内部用 `atribot/core/platform/synthetic_event.py::build_synthetic_event` 合成信封喂给 `ChatIncrementRunner`（工具注入的 `message_data`、`reply_conduct` 发送、`set_input_status` 都依赖它）；合成信封的 `primeval` 是合法最小 OneBot 字典，`schedule_self_trigger` 之类会持久化 `primeval` 的工具可安全使用
 
 ## SendMessage API（SendClientBase / event.send_client）
 > ~~`SendMessage` 服务~~（旧 `QQAPIClient` / `container.get("SendMessage")` 已废弃删除）。发送能力统一走 `atriMessageEvent` 信封体系：事件处理函数中用 `event.send_client`（`SendClientBase`）；广播发送用 `container.get_by_type(PlatformManager).send(GroupMessage(...))`（遍历全部适配器逐个发送）

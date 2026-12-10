@@ -96,7 +96,11 @@ class BotEnv:
         return self.platform_manager.event_bus
 
     async def settle(self, timeout: float = 5.0) -> None:
-        """等待队列排空、全部消息处理完毕，并把消息落库缓冲区写干净"""
+        """等待队列排空、全部消息处理完毕，并等待增量上下文空闲
+
+        增量 run 在独立 task 中执行，``settle`` 必须等它结束，否则断言
+        ``model_api.calls`` / 发送记录时会落在任务启动之前。
+        """
         bus = self.platform_manager.event_bus
 
         async def _idle() -> bool:
@@ -104,6 +108,15 @@ class BotEnv:
             return self.queue.depth == 0 and not bus._pending_tasks
 
         await wait_for_coro(_idle, timeout=timeout, message="消息总线未在超时内处理完积压消息")
+
+        await wait_until(
+            lambda: all(
+                context.is_idle
+                for context in self.chat_manager.iter_increment_contexts()
+            ),
+            timeout=timeout,
+            message="增量上下文未在超时内进入空闲状态",
+        )
         await self.flush_storage()
 
     async def flush_storage(self) -> None:

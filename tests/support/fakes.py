@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import logging
@@ -341,6 +342,10 @@ class FakeModelApi:
         """多轮流式脚本(每次调用消费一个)；元素为 ``{"__error__": "..."}`` 时抛出异常"""
         self.response_scripts: list[dict[str, Any]] | None = None
         """非流式脚本(每次调用消费一个)；元素为 ``{"__error__": "..."}`` 时抛出异常"""
+        self.started = asyncio.Event()
+        """每次进入模型请求前 set，便于测试等待「请求已经开始」"""
+        self.gate: asyncio.Event | None = None
+        """设置后，所有模型请求在返回前等待该 event（用于模拟慢响应 / 中断）"""
 
     def update_parameters(self, new_parameters: dict[str, Any] | None) -> None:
         self.parameters = dict(new_parameters or {})
@@ -385,6 +390,9 @@ class FakeModelApi:
 
     async def _respond(self, entry: str, model: str, payload: dict[str, Any]) -> dict[str, Any]:
         self.calls.append({"entry": entry, "model": model, "payload": payload})
+        self.started.set()
+        if self.gate is not None:
+            await self.gate.wait()
         if self.fail_times > 0:
             self.fail_times -= 1
             raise RuntimeError("模拟模型请求失败")

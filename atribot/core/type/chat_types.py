@@ -9,6 +9,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Coroutine, Hashable, List
 
 from atribot.core.type.context_types import Context
+from atribot.LLMchat.increment_context import IncrementContext
 
 if TYPE_CHECKING:
     from atribot.core.type.bot_types import atriMessageEvent
@@ -266,6 +267,10 @@ class GroupContext:
     """是否启用主动加入聊天"""
     information_extraction: bool = field(default=False)
     """是否启用群信息提取"""
+    increment_context: IncrementContext = field(
+        default_factory=IncrementContext, init=False
+    )
+    """群级增量上下文"""
 
     def __post_init__(self, window_time: int = 60):
         self.messages = deque(maxlen=self.group_max_record)
@@ -369,6 +374,10 @@ class PrivateContext:
     """未总结的计数"""
     async_summarize_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     """私聊异步总结锁"""
+    increment_context: IncrementContext = field(
+        default_factory=IncrementContext, init=False
+    )
+    """用户级唯一增量上下文（进程内，不持久化）"""
 
     def __post_init__(self, window_time: int = 60):
         self.messages = deque(maxlen=self.max_record)

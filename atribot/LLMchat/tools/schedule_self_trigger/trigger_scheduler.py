@@ -334,21 +334,8 @@ class SelfTriggerScheduler:
         )
 
     def _resolve_send_client(self, source: str) -> SendClientBase:
-        """按来源平台解析发送客户端, 目标适配器不可用时回退到任一可用适配器"""
-        manager = container.get_by_type(PlatformManager)
-        adapter = manager.get_adapter(source)
-        if adapter is not None:
-            client = adapter.get_client()
-            if isinstance(client, SendClientBase):
-                return client
-
-        for name, candidate in manager.adapters.items():
-                client = candidate.get_client()
-                if isinstance(client, SendClientBase):
-                    self.log.warning(f"来源平台 '{source}' 不可用, 已回退到平台 '{name}'")
-                    return client
-
-        raise RuntimeError(f"没有可用的平台适配器来重建发送客户端(来源: {source!r})")
+        """按来源平台解析发送客户端（统一走 PlatformManager 的回退逻辑）"""
+        return container.get_by_type(PlatformManager).resolve_send_client(source)
 
     def list_pending(self) -> list[dict[str, Any]]:
         """列出全部待触发任务(按触发时刻升序), 供查询命令使用"""

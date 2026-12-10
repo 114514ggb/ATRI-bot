@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, Dict
 
 if TYPE_CHECKING:
     from atribot.LLMchat.LLM_supervisor import (
-        GenerationRequest,
         GenerationRequestSimplify,
         GenerationResponse,
     )
@@ -23,20 +22,20 @@ class BaseLLMHooks:
 
     async def before_run(
         self,
-        request: GenerationRequest | GenerationRequestSimplify,
+        request: GenerationRequestSimplify,
     ) -> None:
         """在一次完整生成开始前触发"""
 
     async def after_run(
         self,
-        request: GenerationRequest | GenerationRequestSimplify,
+        request: GenerationRequestSimplify,
         response: GenerationResponse,
     ) -> None:
         """在一次完整生成正常结束后触发"""
 
     async def on_round_start(
         self,
-        request: GenerationRequest | GenerationRequestSimplify,
+        request: GenerationRequestSimplify,
         round_index: int,
         messages: Any,
     ) -> None:
@@ -44,7 +43,7 @@ class BaseLLMHooks:
 
     async def on_retry(
         self,
-        request: GenerationRequest | GenerationRequestSimplify,
+        request: GenerationRequestSimplify,
         attempt: int,
         error: Exception,
         partial: GenerationResponse | None,
@@ -53,7 +52,7 @@ class BaseLLMHooks:
 
     async def on_stream_interrupt(
         self,
-        request: GenerationRequest | GenerationRequestSimplify,
+        request: GenerationRequestSimplify,
         error: Exception,
         partial: GenerationResponse | None,
     ) -> None:
@@ -61,7 +60,7 @@ class BaseLLMHooks:
 
     async def on_tool_call(
         self,
-        request: GenerationRequest | GenerationRequestSimplify,
+        request: GenerationRequestSimplify,
         tool_name: str,
         arguments: Dict[str, Any],
     ) -> None:
@@ -69,7 +68,7 @@ class BaseLLMHooks:
 
     async def on_tool_return(
         self,
-        request: GenerationRequest | GenerationRequestSimplify,
+        request: GenerationRequestSimplify,
         tool_name: str,
         result: Any,
     ) -> None:
@@ -77,7 +76,7 @@ class BaseLLMHooks:
 
     async def on_error(
         self,
-        request: GenerationRequest | GenerationRequestSimplify,
+        request: GenerationRequestSimplify,
         error: Exception,
     ) -> None:
         """不可恢复错误抛出前触发"""

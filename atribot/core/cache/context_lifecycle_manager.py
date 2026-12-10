@@ -47,6 +47,16 @@ class ContextLifecycleManager:
         for key, container_data in list(management_context_dict.items()):
             
             if current_time - container_data.last_msg_at > self.archival_after:
+
+                increment_context = getattr(container_data, "increment_context", None)
+                if increment_context is not None and (
+                    not increment_context.is_idle or increment_context.model_messages
+                ):
+                    self.log.info(
+                        f"上下文仍在使用中，跳过归档: "
+                        f"{'User' if is_user_context else 'Group'} {key}"
+                    )
+                    continue
                 
                 context_obj = container_data.chat_context
                 messages = getattr(context_obj, "messages", [])

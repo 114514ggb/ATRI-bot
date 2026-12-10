@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from typing import Any
 
-from atribot.core.platform.send_client import LoginInfo
+from atribot.core.platform.send_client import LoginInfo, SendClientBase
 from atribot.core.type.chat_message_types import SendMessage
 
 
@@ -46,7 +46,7 @@ class PlatformAdapter(ABC):
         ...
 
     @abstractmethod
-    def get_client(self) -> object:
+    def get_client(self) -> SendClientBase:
         """获取平台的底层客户端对象
 
         返回平台原生客户端对象（如 OneBotSendClient

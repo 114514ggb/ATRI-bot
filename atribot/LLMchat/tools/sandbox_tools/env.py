@@ -137,11 +137,11 @@ def _workspace_desc(facts: dict, *, env_exports: bool) -> str:
 def _build_run_python_code(facts: dict) -> str:
     """run_python_code 的描述"""
     return (
-        f"执行 Python 代码,可传入输入文件并返回执行结果与新生成文件。"
+        f"一次性执行 Python 代码,可传入输入文件并返回执行结果与新生成文件。"
         f"{_runtime_desc(facts)},"
         f"{_python_libs_desc(facts)}。"
         f"{_workspace_desc(facts, env_exports=True)};"
-        f"生成文件直接写在脚本同级目录且不超过 20MB 时会自动发送给你"
+        f"生成文件直接写在脚本同级目录且不超过 20MB 时会自动发送出去"
     )
 
 
@@ -161,7 +161,7 @@ def _build_send_file(facts: dict) -> str:
     """send_file 的描述"""
     scope = "本机" if facts["backend"] == runtime.BACKEND_LOCAL else "沙盒内"
     return (
-        f"将{scope}生成的文件发送给用户(图片会直接发送,其他类型作为文件发送)。"
+        f"将{scope}的文件发送给用户"
         f"path 使用{scope}文件的绝对路径,目录根为 {facts['work_dir']}"
     )
 
@@ -170,7 +170,7 @@ def _build_add_file(facts: dict) -> str:
     """add_file 的描述"""
     scope = "本机" if facts["backend"] == runtime.BACKEND_LOCAL else "沙盒内"
     return (
-        f"将聊天上下文中的文件上传到{scope}指定路径,自动在聊天历史中查找匹配文件名的文件。"
+        f"提供文件名后将,聊天上下文中存在的文件或图片音频视频等资源上传到{scope}指定路径"
         f"dest 为{scope}目标绝对路径,默认放在 {facts['work_dir']}/<文件名>"
     )
 

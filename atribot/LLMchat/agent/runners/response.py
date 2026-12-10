@@ -477,7 +477,7 @@ def generation_response_to_step_summary(
 ) -> StepSummary:
     """将 LLMCoordinator 的 GenerationResponse 转换为 Agent StepSummary
 
-    用于在 Agent Runner 内部调用 LLMCoordinator.step() / run() 后，
+    用于在 Agent Runner 内部调用 LLMCoordinator.collect() / run() 后，
     桥接 LLM 层的返回值到 Agent 事件体系
 
     Args:

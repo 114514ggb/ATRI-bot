@@ -1,6 +1,7 @@
+import asyncio
 import datetime
 from logging import Logger
-from typing import TYPE_CHECKING, Any, Callable, Dict, List
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List
 
 from atribot.common_utils import url_to_audio_mp3, url_to_image_jpeg, url_to_video_mp4
 from atribot.core.atri_config import atriConfig
@@ -24,6 +25,7 @@ from atribot.core.type.onebot_event_types import (
     PostType,
     PrivateMessageEvent,
 )
+from atribot.LLMchat.increment_context import IncrementContext
 from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.memory.memory_system import MemorySystem
 
@@ -94,6 +96,10 @@ class ChatManager(ServiceBase):
         """存储群组上下文实例"""
         self.private_dict:Dict[int, PrivateContext] = {}
         """存储私聊上下文实例"""
+        self._private_locks: Dict[int, asyncio.Lock] = {}
+        """按 user_id 串行化 PrivateContext 的创建，避免并发重复创建"""
+        self._group_locks: Dict[int, asyncio.Lock] = {}
+        """按 group_id 串行化 GroupContext 的创建，避免并发重复创建"""
         self.default_play_role: str = default_play_role
         """默认扮演角色"""
         self.group_max_record: int = group_messages_max_limit
@@ -207,6 +213,8 @@ class ChatManager(ServiceBase):
                 self._pm.event_bus.remove_listener(self._listener_fn)
                 self._listener_fn = None
 
+        await self.shutdown_increment_contexts()
+
         try:
             await self.lifecycle_manager.flush_all_contexts(
                 group_context_dict=self.group_dict,
@@ -214,6 +222,21 @@ class ChatManager(ServiceBase):
             )
         except Exception as e:
             self.log.error("退出落盘上下文失败，忽略并继续关闭: %s", e, exc_info=True)
+
+    async def shutdown_increment_contexts(self) -> None:
+        """取消全部用户级增量上下文任务"""
+        tasks = []
+        for context in self.iter_increment_contexts():
+            tasks.append(context.shutdown())
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def iter_increment_contexts(self) -> Iterator[IncrementContext]:
+        """遍历当前内存中的全部增量上下文"""
+        for private_context in self.private_dict.values():
+            yield private_context.increment_context
+        for group_context in self.group_dict.values():
+            yield group_context.increment_context
 
     async def _context_loader(self, msg: atriMessageEvent) -> atriMessageEvent | None:
         """加载上下文,更新时间窗口"""
@@ -288,6 +311,8 @@ class ChatManager(ServiceBase):
 
     async def get_private_context(self, user_id: int) -> PrivateContext:
         """获取指定user的PrivateContext实例
+
+        通过每用户锁串行化创建过程，保证并发调用最多创建一个实例。
         
         Args:
             user_id: 用户ID
@@ -295,11 +320,12 @@ class ChatManager(ServiceBase):
         Returns:
             PrivateContext: 私聊上下文实例
         """
-        if private_example := self.private_dict.get(user_id):
-            private_example.update_time()
-            return private_example
-        else:
-            
+        lock = self._private_locks.setdefault(user_id, asyncio.Lock())
+        async with lock:
+            if private_example := self.private_dict.get(user_id):
+                private_example.update_time()
+                return private_example
+
             stored = await self.lifecycle_manager.get_user_context(
                 user_id
             )
@@ -328,6 +354,8 @@ class ChatManager(ServiceBase):
         
     async def get_group_context(self, group_id: int) -> GroupContext:
         """获取指定群的GroupContext实例
+
+        通过每群锁串行化创建过程，保证并发调用最多创建一个实例。
         
         Args:
             group_id: 群组ID
@@ -335,10 +363,11 @@ class ChatManager(ServiceBase):
         Returns:
             GroupContext: 群组上下文实例
         """
-        if group_example := self.group_dict.get(group_id):
-            pass
-        else:
-            
+        lock = self._group_locks.setdefault(group_id, asyncio.Lock())
+        async with lock:
+            if group_example := self.group_dict.get(group_id):
+                return group_example
+
             stored = await self.lifecycle_manager.get_group_context(
                 group_id
             )
@@ -363,8 +392,7 @@ class ChatManager(ServiceBase):
                 initiative_chat = group_id in self.initiative_white_list,
                 information_extraction = group_id in self.information_extraction
             )
-        #因为这个群聊接收消息时会刷新时间，需要获取的时候更新时间了
-        return group_example
+            return group_example
 
     def _resolve_play_role(self, stored_role: str | None) -> str:
         """解析持久化的人设名称，不存在或已不在人设列表则回退默认"""

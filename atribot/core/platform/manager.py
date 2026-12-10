@@ -12,6 +12,7 @@ from atribot.core.pipeline.pipeline import Pipeline
 from atribot.core.platform import _ADAPTER_REGISTRY, get_registered_adapters
 from atribot.core.platform.base import PlatformAdapter
 from atribot.core.platform.message_queue import MessageQueue
+from atribot.core.platform.send_client import SendClientBase
 from atribot.core.service_container import container
 from atribot.core.type.chat_message_types import SendMessage
 
@@ -253,6 +254,39 @@ class PlatformManager:
             适配器实例，未找到返回 None
         """
         return self._adapters.get(name)
+
+    def resolve_send_client(self, source: str | None = None) -> "SendClientBase":
+        """按来源标识解析可用的发送客户端
+
+        优先使用 ``source`` 对应的适配器；该来源不存在或不可用时回退到任一
+        可用适配器（记录 warning），都没有则抛 ``RuntimeError``。
+
+        Args:
+            source: 平台来源标识（``config.platforms.<name>.source_name``），
+                为空或无法匹配时回退到第一个可用适配器
+
+        Returns:
+            SendClientBase: 可用于发送的客户端
+
+        Raises:
+            RuntimeError: 没有任何可用的平台适配器
+        """
+        if source:
+            for name, adapter in self._adapters.items():
+                if adapter.source_name != source:
+                    continue
+                return adapter.get_client()
+                
+        for name, adapter in self._adapters.items():
+            client = adapter.get_client()
+            if isinstance(client, SendClientBase):
+                if source:
+                    self._log.warning(
+                        "来源平台 '%s' 不可用，已回退到平台 '%s' 发送", source, name
+                    )
+                return client
+
+        raise RuntimeError(f"没有可用的平台适配器来发送消息（来源: {source!r}）")
 
     @property
     def adapters(self) -> dict[str, PlatformAdapter]:
