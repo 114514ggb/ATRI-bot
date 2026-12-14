@@ -20,7 +20,11 @@ from atribot.LLMchat.agent.runners.response import (
 )
 from atribot.LLMchat.agent.runners.stream_events import StreamAccumulator
 from atribot.LLMchat.hooks import BaseLLMHooks
-from atribot.LLMchat.LLM_supervisor import GenerationRequestSimplify, LLMCoordinator
+from atribot.LLMchat.LLM_supervisor import (
+    GenerationRequestSimplify,
+    GenerationResponse,
+    LLMCoordinator,
+)
 from tests.support.bot_env import BotEnv
 
 pytestmark = pytest.mark.integration
@@ -183,32 +187,30 @@ async def test_stream_yields_deltas_then_completion(bot: BotEnv) -> None:
     assert assistant_messages[0]["content"] == "你好呀"
 
 
-async def test_stream_interrupt_resumes_without_duplicating(bot: BotEnv) -> None:
-    """流式中断后按已输出内容续写，已推送的增量不重复推送"""
+async def test_stream_interrupt_drops_partial_output(bot: BotEnv) -> None:
+    """流式中断后丢弃半截正文，整轮重新请求（不保留前缀）"""
     bot.model_api.stream_scripts = [
         [_chunk(content="你"), {"__error__": "连接被重置"}],
-        [_chunk(content="好呀"), _chunk(finish_reason="stop")],
+        [_chunk(content="你好呀"), _chunk(finish_reason="stop")],
     ]
 
     events = await _collect_events(_coordinator(), _make_request(stream=True))
 
-    texts = [e.delta for e in events if isinstance(e, TextDeltaChunk)]
-    assert texts == ["你", "好呀"], "续写不应重复已推送的增量"
-
     steps = [e for e in events if isinstance(e, StepSummary)]
     assert len(steps) == 1
-    assert steps[0].content == "你好呀", "截断续写后该步只产出一条完整 StepSummary"
+    assert steps[0].content == "你好呀", "中断丢弃半截正文后该步只产出重新生成的完整内容"
 
     completed = events[-1]
     assert isinstance(completed, GenerationCompleted)
     assert completed.response.reply_text == ["你好呀"]
-    assert len([m for m in completed.response.messages if m["role"] == "assistant"]) == 1
 
-    # 第二次流式请求带上了助手前缀与"继续"指令
+    # 重试只重复发同一份请求，不携带任何半截前缀
     assert len(bot.model_api.calls) == 2
     retry_messages = bot.model_api.calls[1]["payload"]["messages"]
-    assert retry_messages[-2] == {"role": "assistant", "content": "你"}
-    assert retry_messages[-1]["role"] == "user"
+    assert not any(
+        msg.get("role") == "assistant" for msg in retry_messages
+    ), "中断的助手前缀不应回灌进请求"
+    assert retry_messages[0]["content"] == "system prompt"
 
 
 async def test_incomplete_tool_call_is_dropped(bot: BotEnv) -> None:
@@ -387,3 +389,62 @@ async def test_fallback_model_resumes_from_partial(bot: BotEnv) -> None:
 
     # 首选与备用都发了请求(备用模型此前被 fake 的 fail_times 耗尽场景覆盖，这里只验证不崩)
     assert bot.model_api.calls
+
+
+async def test_resume_reuses_previous_messages(bot: BotEnv) -> None:
+    """续写直接沿用上一轮消息：旧的 user turn 保留，半截正文不进入请求"""
+    bot.model_api.stream_scripts = [
+        [_chunk(content='{"decision": "speak", "content": ["重新生成"], "reason": "r"}'), _chunk(finish_reason="stop")],
+    ]
+
+    tool_step = {
+        "role": "assistant",
+        "content": "先查一下",
+        "tool_calls": [{"id": "c1", "function": {"name": "web_search", "arguments": "{}"}}],
+    }
+    request = _make_request(stream=True)
+    request.generation_response = GenerationResponse(
+        model="fake-model",
+        messages=[
+            {"role": "user", "content": "完整格式化提示（旧）"},
+            tool_step,
+            {"role": "tool", "tool_call_id": "c1", "content": "搜索结果"},
+            {"role": "assistant", "content": '{"decision": "speak", "content": ["半'},
+        ],
+    )
+
+    events = await _collect_events(_coordinator(), request)
+
+    steps = [e for e in events if isinstance(e, StepSummary)]
+    assert steps, "重试完成后应产出一条 StepSummary"
+    assert steps[0].content == '{"decision": "speak", "content": ["重新生成"], "reason": "r"}'
+
+    messages = bot.model_api.calls[0]["payload"]["messages"]
+    assert {"role": "user", "content": "完整格式化提示（旧）"} in messages
+    assert "搜索结果" in str(messages), "已完成的工具步骤应继承"
+    assert '["半' not in str(messages), "半截正文不应回灌"
+    user_messages = [message for message in messages if message.get("role") == "user"]
+    assert len(user_messages) == 1, "不应额外拼出一条 user 消息"
+    assert "你好" not in str(user_messages), "本次请求的完整提示不应与旧 user turn 并存"
+
+
+async def test_resume_without_completed_steps_falls_back_to_increment(bot: BotEnv) -> None:
+    """中断只剩半截正文时丢弃它，退回本次请求的完整提示"""
+    bot.model_api.stream_scripts = [
+        [_chunk(content="重来"), _chunk(finish_reason="stop")],
+    ]
+
+    request = _make_request(stream=True)
+    request.generation_response = GenerationResponse(
+        model="fake-model",
+        messages=[
+            {"role": "user", "content": "完整格式化提示（旧）"},
+            {"role": "assistant", "content": "半截"},
+        ],
+    )
+
+    await _collect_events(_coordinator(), request)
+
+    messages = bot.model_api.calls[0]["payload"]["messages"]
+    assert {"role": "user", "content": "你好"} in messages, "无已完成步骤时用 increment_messages"
+    assert "半截" not in str(messages)

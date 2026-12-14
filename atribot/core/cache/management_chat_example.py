@@ -26,6 +26,7 @@ from atribot.core.type.onebot_event_types import (
 )
 from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.memory.memory_system import MemorySystem
+from atribot.LLMchat.turn_manager import ChatTurnManager
 
 # 多模态历史消息默认保留数量
 DEFAULT_INCLUDING_PICTURES = 2
@@ -110,8 +111,12 @@ class ChatManager(ServiceBase):
         """配置文件里的群主动聊天白名单(非动态)"""
         self.information_extraction:list = information_extraction if information_extraction else []
         """配置文件里的是否启用群信息提取白名单(非动态)"""
+        self.user_global_context: bool = True
+        """群聊是否复用用户的私聊上下文(model.connect.user_global_context)"""
         self.lifecycle_manager = ContextLifecycleManager(archival_after = archival_after)
         """用于持久化上下文的,生命周期管理器"""
+        self.turns = ChatTurnManager(self.log)
+        """聊天轮次调度器"""
         self.time_trigger.add_task(
             task_id = 1001,
             func = self.groom_context_storage,
@@ -132,7 +137,9 @@ class ChatManager(ServiceBase):
         self._mw_instance: PipelineMiddleware | None = None
         self._listener_fn = None
         self._pm: PlatformManager | None = None
+        self._config: atriConfig | None = None
         self._unsubscribe_ai_chat: Callable[[], None] | None = None
+        self._unsubscribe_model: Callable[[], None] | None = None
 
     @staticmethod
     def _media_limit(value: Any, default: int) -> int:
@@ -163,13 +170,31 @@ class ChatManager(ServiceBase):
             self.history_video_limit,
         )
 
-    async def initialize(self) -> None:
-        """初始化：注册上下文加载中间件和消息存储监听器"""
-        pm = container.get_by_type(PlatformManager)
+    def context_key(self, *, group_id: int | None = None, user_id: int | None = None) -> str:
+        """计算上下文 key:群聊独占上下文用 ``group:<gid>``，否则按用户
+
+        取用口径与 ``GroupChat._on_model_config_applied`` 一致：
+        ``user_global_context`` 为真时群聊复用私聊上下文,key 也就该按用户算。
+        """
+        if group_id and not self.user_global_context:
+            return f"group:{group_id}"
+        if user_id:
+            return f"user:{user_id}"
+        return f"group:{group_id}"
+
+    async def initialize(
+        self,
+        config: atriConfig,
+        platform_manager: PlatformManager,
+    ) -> None:
+        """初始化：注册上下文加载中间件和消息存储监听器
+
+        ``config`` / ``platform_manager`` 由容器按类型注解自动注入，无需自行查容器。
+        """
+        self._config = config
+        pm = platform_manager
         self._pm = pm
-        self._unsubscribe_ai_chat = container.get_by_type(atriConfig).on_change(
-            "ai_chat", self._apply_ai_chat_config
-        )
+        self._unsubscribe_ai_chat = config.on_change("ai_chat", self._apply_ai_chat_config)
 
         class _ContextLoader(PipelineMiddleware):
             name = "context_loader"
@@ -193,11 +218,31 @@ class ChatManager(ServiceBase):
             priority = 60
         )(self._store_message_context)
 
+        #群聊口径跟随 model.connect.user_global_context，决定上下文 key 的归属
+        self._refresh_user_global_context()
+        self._unsubscribe_model = config.on_change(
+            "model", self._on_model_config_changed_for_key
+        )
+
+    def _refresh_user_global_context(self) -> None:
+        """按 model.connect.user_global_context 刷新上下文 key 口径"""
+        if self._config is None:
+            return
+        self.user_global_context = self._config.model.connect.user_global_context
+
+    def _on_model_config_changed_for_key(self, _value: Any) -> None:
+        """model 段变更时刷新上下文 key 口径"""
+        self._refresh_user_global_context()
+
     async def cleanup(self) -> None:
         """清理：注销上下文处理器,并对剩余上下文做最终落盘"""
         if self._unsubscribe_ai_chat is not None:
             self._unsubscribe_ai_chat()
             self._unsubscribe_ai_chat = None
+
+        if self._unsubscribe_model is not None:
+            self._unsubscribe_model()
+            self._unsubscribe_model = None
 
         if self._pm is not None:
             if self._mw_instance is not None:
@@ -206,6 +251,9 @@ class ChatManager(ServiceBase):
             if self._listener_fn is not None:
                 self._pm.event_bus.remove_listener(self._listener_fn)
                 self._listener_fn = None
+
+        #先停轮次再落盘，避免进行中的轮次在退出时还改上下文
+        await self.turns.shutdown()
 
         try:
             await self.lifecycle_manager.flush_all_contexts(

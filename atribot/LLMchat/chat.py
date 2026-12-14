@@ -2,6 +2,7 @@ import datetime
 import time
 import uuid
 from abc import ABC, abstractmethod
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from logging import Logger
 from typing import Any, Awaitable, Callable, ClassVar, Coroutine, Dict, List
@@ -29,7 +30,7 @@ from atribot.core.type.chat_message_types import (
     VideoSegment,
 )
 from atribot.core.type.context_types import Context, MessageBuilder
-from atribot.core.type.llm_message_types import ChatContentPart, ChatMessages
+from atribot.core.type.llm_message_types import ChatMessages
 from atribot.core.type.onebot_event_types import TEXT_LENGTH_LIMIT
 from atribot.LLMchat.agent.runners.response import (
     GenerationCompleted,
@@ -38,6 +39,7 @@ from atribot.LLMchat.agent.runners.response import (
     ToolCallResultChunk,
     ToolCallStartChunk,
 )
+from atribot.LLMchat.context_hygiene import merge_boundary_user_turns
 from atribot.LLMchat.emoji_system import EmojiCore
 from atribot.LLMchat.LLM_supervisor import (
     GenerationRequestSimplify,
@@ -47,7 +49,12 @@ from atribot.LLMchat.LLM_supervisor import (
 )
 from atribot.LLMchat.MCP.tool_calls import ToolCalls
 from atribot.LLMchat.MCP.tool_model import ToolSet
-from atribot.LLMchat.media_context import collapse_tool_media
+from atribot.LLMchat.media_context import (
+    MediaCapability,
+    collapse_tool_media,
+    has_media_parts,
+    strip_unsupported_media,
+)
 from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.memory.memory_system import MemorySystem
 from atribot.LLMchat.memory.user_info_system import UserSystem
@@ -56,6 +63,10 @@ from atribot.LLMchat.model_api.ai_connection_manager import LLMConnectionManager
 from atribot.LLMchat.prepare_model_prompt import build_prompt
 from atribot.LLMchat.skills.skills_manager import SkillsManager
 from atribot.LLMchat.token_manage import TokenManager
+from atribot.LLMchat.turn_manager import (
+    TurnHandle,
+    TurnPreempted,
+)
 
 TEXT_EXTENSIONS = {
     # 纯文本
@@ -78,94 +89,14 @@ MAX_SINGLE_MESSAGE_LENGTH = 4  # 分条发送长度阈值
 LLM_COOLDOWN_THRESHOLD = 5 #间隔时间,防止多条消息同时发送
 STRING_LENGTH_LIMIT = 500 #字符串长度限制
 
-_MEDIA_PARTS = {
-    "image_url": ("visual_sense", "[图片已省略:未识别成功]"),
-    "input_audio": ("audio_sense", "[音频已省略:未识别成功]"),
-    "video_url": ("video_sense", "[视频已省略:未识别成功]"),
-}
-"""多模态片段的类型标识、对应能力字段与占位文本"""
-
-
-@dataclass(frozen=True, slots=True)
-class MediaCapability:
-    """模型的多模态输入能力（字段与供应商配置一致）"""
-
-    visual_sense: bool = False
-    audio_sense: bool = False
-    video_sense: bool = False
-
-    @classmethod
-    def from_model_info(cls, model_info: Dict[str, Any] | None) -> MediaCapability:
-        """从供应商模型配置中读取能力标记"""
-        info = model_info or {}
-        return cls(**{
-            field: bool(info.get(field, False))
-            for field, _ in _MEDIA_PARTS.values()
-        })
-
-
-def strip_unsupported_media(
-    messages: ChatMessages,
-    capability: MediaCapability,
-) -> ChatMessages:
-    """剔除目标模型不支持的多模态片段
-
-    Args:
-        messages: 消息列表
-        capability: 目标模型的多模态能力
-
-    Returns:
-        ChatMessages: 处理后的消息列表；无需剔除时返回原列表
-    """
-    stripped: ChatMessages = []
-    changed = False
-
-    for message in messages:
-        content = message.get("content")
-        if not isinstance(content, list):
-            stripped.append(message)
-            continue
-
-        message_changed = False
-        new_content: list[ChatContentPart] = []
-        for part in content:
-            part_type = part.get("type") if isinstance(part, dict) else None
-            media = _MEDIA_PARTS.get(part_type)
-            if media is not None and not getattr(capability, media[0]):
-                new_content.append({"type": "text", "text": media[1]})
-                message_changed = True
-            else:
-                new_content.append(part)
-
-        if message_changed:
-            stripped.append({**message, "content": new_content})
-            changed = True
-        else:
-            stripped.append(message)
-
-    return stripped if changed else messages
-
-
-def has_media_parts(messages: ChatMessages | None) -> bool:
-    """消息里是否含有受模型能力控制的多模态片段"""
-    for message in messages or []:
-        content = message.get("content")
-        if not isinstance(content, list):
-            continue
-        for part in content:
-            if isinstance(part, dict) and part.get("type") in _MEDIA_PARTS:
-                return True
-    return False
-
-
 @dataclass(slots=True)
 class _ActionDispatchState:
     """按步分发 action 的进度（单次聊天调用内使用）"""
 
-    dispatched: int = 0
-    """已即时分发、对应 response.reply_text 前 N 项"""
     executed: bool = False
     """整次请求是否至少执行过一个有效 action"""
+    turn: TurnHandle | None = None
+    """本轮句柄，用于发送门校验"""
 
 
 class ChatBasics(ABC):
@@ -310,20 +241,136 @@ class ChatBasics(ABC):
     def _static_rules(self) -> str:
         """场景相关的纯静态决策规则"""
 
-    @staticmethod
-    def _store_response_messages(context: Context, messages: ChatMessages) -> None:
-        """写回 assistant/tool 消息，并把工具媒体折叠为文字占位符。"""
-        stored = (
-            message
-            for message in messages
-            if message.get("role") in ("assistant", "tool")
-        )
-        context.extend(collapse_tool_media(list(stored)))
+    def _build_increment_messages(
+        self,
+        inherited: ChatMessages | None,
+        prompt: ChatMessages,
+        uid: str,
+    ) -> ChatMessages:
+        """把继承的增量上下文与本轮提示合成本轮的 ``increment_messages``
+
+        被抢占轮次的增量上下文原样排在前（多模态内容不改写），本轮提示接在
+        最后；接缝处两条都是 ``user`` 时合并成一条，避免连续两个 user。
+
+        Args:
+            inherited: 从被抢占轮次继承的增量上下文
+            prompt: 本轮提示消息列表
+            uid: 本轮唯一标识
+
+        Returns:
+            ChatMessages: 本轮的增量消息列表
+        """
+        if not inherited:
+            return prompt
+        self.log.info(f"[{uid}]继承上一轮增量消息 {len(inherited)} 条")
+        return merge_boundary_user_turns(inherited, prompt)
+
+    async def _commit_turn(
+        self,
+        shared: Context,
+        *,
+        user_message: str,
+        response: GenerationResponse,
+        turn: TurnHandle | None = None,
+    ) -> None:
+        """把本轮增量合并回共享上下文
+
+        Args:
+            shared: 共享上下文
+            user_message: 跨轮累积的纯文本 user 消息
+            response: 本轮响应
+            turn: 本轮句柄，被抢占的轮次不写回
+        """
+        if not self._is_turn_current(turn):
+            self.log.info("本轮已被同上下文的新消息抢占，跳过写回上下文")
+            return
+        async with shared.async_lock:
+            shared.add_user_message(user_message)
+            shared.extend(collapse_tool_media([
+                message
+                for message in response.messages
+                if message.get("role") in ("assistant", "tool")
+            ]))
+
+
+    def _is_turn_current(self, handle: TurnHandle | None) -> bool:
+        """发送门：本轮是否仍是该上下文的有效轮次"""
+        if handle is None:
+            return True
+        return self.chat_manager.turns.is_current(handle)
+
+    async def _after_turn_usage(
+        self,
+        *,
+        shared_context: Context,
+        response: GenerationResponse,
+        uid: str,
+        user_id: int | None,
+        group_id: int | None,
+        user_label: str,
+        turn: TurnHandle | None = None,
+    ) -> None:
+        """轮次收尾：记录 token 用量/缓存命中，并按需裁剪 + 总结过长上下文"""
+        usage = response.metadata or {}
+        if prompt_tokens := usage.get("prompt_tokens"):
+            details = usage.get("prompt_tokens_details") or {}
+            cached = (
+                details.get("cached_tokens")
+                or usage.get("prompt_cache_hit_tokens")
+                or usage.get("cache_read_input_tokens")
+                or 0
+            )
+            self.log.info(
+                f"[{uid}]提示词缓存命中 {cached}/{prompt_tokens} ({cached / prompt_tokens:.0%})"
+            )
+
+        if total_tokens := usage.get("total_tokens"):
+            try:
+                await self.token_manager.record_token_usage(
+                    user_id=user_id,
+                    group_id=group_id,
+                    prompt_tokens=usage.get("prompt_tokens", 0),
+                    completion_tokens=usage.get("completion_tokens", 0),
+                    total_tokens=total_tokens,
+                    model_name=response.model,
+                )
+            except Exception as e:
+                self.log.error(f"[{uid}]记录token使用失败: {e}")
+
+        if not self._is_turn_current(turn):
+            #被抢占的轮次不更新共享上下文（不裁剪也不总结）
+            return
+
+        async with shared_context.async_lock:
+            if total_tokens:
+                shared_context.total_tokens = total_tokens
+            else:
+                shared_context.total_tokens = shared_context.count_estimate_tokens()
+
+            truncated_context = shared_context.record_validity_check()
+
+        if truncated_context is None:
+            return
+
+        try:
+            if summarize_context := await self.memory_system.summarize_context(str(truncated_context)):
+                async with shared_context.async_lock:
+                    shared_context.messages.insert(
+                        0,
+                        #简单做一个限制让这个不要太长
+                        {"role": "assistant", "content": summarize_context[:3000]},
+                    )
+                self.log.info(f"[{uid}]聊天上下文总结完成{user_label}消息:{summarize_context}")
+            else:
+                self.log.info(f"[{uid}]聊天上下文总结{user_label}消息为none")
+        except Exception as e:
+            self.log.exception(f"[{uid}]聊天上下文信息总结出现了错误:{e}")
 
     @staticmethod
     def _format_stored_message(
         prompt: str,
         group_id: int | None = None,
+        user_id: int | None = None,
         body: str = "",
     ) -> str:
         """构造写入历史的精简 user 消息,带上群号/用户等状态以便后续回看时定位来源
@@ -333,6 +380,8 @@ class ChatBasics(ABC):
         attrs = ""
         if group_id:
             attrs += f" group_id=\"{group_id}\""
+        if user_id:
+            attrs += f" user_id=\"{user_id}\""
         text = f"<context{attrs}><prompt>{prompt}</prompt></context>"
         return f"{text}\n{body}" if body else text
 
@@ -350,21 +399,6 @@ class ChatBasics(ABC):
             self._static_rules(),
         ]
         return "\n\n".join(p for p in parts if p)
-
-    def _log_cache_usage(self, uid: str, response: GenerationResponse) -> None:
-        """输出本轮提示词缓存命中情况"""
-        usage = response.metadata or {}
-        if prompt_tokens := usage.get("prompt_tokens"):
-            details = usage.get("prompt_tokens_details") or {}
-            cached = (
-                details.get("cached_tokens")
-                or usage.get("prompt_cache_hit_tokens")
-                or usage.get("cache_read_input_tokens")
-                or 0
-            )
-            self.log.info(
-                f"[{uid}]提示词缓存命中 {cached}/{prompt_tokens} ({cached / prompt_tokens:.0%})"
-            )
 
     @abstractmethod
     async def send_reply_message_separator(self) -> None:
@@ -473,13 +507,21 @@ class ChatBasics(ABC):
         event: MessageEventEnvelope | None,
         dispatch_state: _ActionDispatchState | None,
     ) -> None:
-        """单步完成即解析分发该步的 actions（失败不影响后续生成）"""
+        """单步完成即解析分发该步的 actions(失败不影响后续生成）"""
         if (
-            not isinstance(summary.content, str)
-            or not summary.content
+            not summary.content
             or event is None
         ):
             return
+
+        turn = dispatch_state.turn if dispatch_state is not None else None
+        if not self._is_turn_current(turn):
+            #发送门：本轮已被同上下文的新消息抢占，旧轮次的后续步骤不再对外发送
+            self.log.info(f"[{uid}]第{summary.step_index}步属于被抢占的轮次，跳过发送")
+            return
+
+        #发送门校验
+        event.set_extra("chat_turn", turn)
 
         executed = False
         try:
@@ -493,7 +535,6 @@ class ChatBasics(ABC):
 
         if dispatch_state is not None:
             dispatch_state.executed = dispatch_state.executed or executed
-            dispatch_state.dispatched += 1
 
     async def _finalize_response_actions(
         self,
@@ -502,25 +543,19 @@ class ChatBasics(ABC):
         uid: str,
         dispatch_state: _ActionDispatchState | None = None,
     ) -> None:
-        """分发尚未按步分发的剩余文本，整次请求无有效 action 时兜底"""
-        executed = dispatch_state.executed if dispatch_state else False
-        remaining = (
-            response.reply_text[dispatch_state.dispatched:]
-            if dispatch_state
-            else response.reply_text
-        )
+        """没有任何一步解析出有效 action 时提示原文"""
+        if dispatch_state is not None and not self._is_turn_current(dispatch_state.turn):
+            # self.log.info(f"[{uid}]轮次已被抢占，跳过无法解析兜底消息")
+            return
 
-        if remaining:
-            executed = (
-                await self._dispatch_response_texts(remaining, event, uid)
-                or executed
-            )
+        executed = dispatch_state.executed if dispatch_state else False
 
         if not executed:
-            await self._send_unparseable_fallback(event, "".join(response.reply_text))
+            await self._send_unparseable_fallback(uid, event, "".join(response.reply_text))
 
     async def _send_unparseable_fallback(
         self,
+        uid: str,
         event: MessageEventEnvelope,
         raw_text: str,
     ) -> None:
@@ -528,7 +563,7 @@ class ChatBasics(ABC):
 
         群聊与私聊均使用合并转发消息，防止长消息刷屏
         """
-        message = f"模型返回无法解析的格式:\n{raw_text}"
+        message = f"uid:{uid}\n模型返回无法解析的格式:\n{raw_text}"
         try:
             if event.group_id:
                 await event.send_client.send_group_merge_text(
@@ -579,6 +614,10 @@ class ChatBasics(ABC):
 
         try:
             return await self._consume_generation(request, uid, scene, dispatch_state)
+
+        except TurnPreempted:
+            self.log.info(f"[{uid}]{scene}轮次被抢占，放弃本轮")
+            raise
 
         except LLMSRequestFailed as e:
             last_error = e
@@ -664,6 +703,15 @@ class ChatBasics(ABC):
 
             try:
                 return await self._consume_generation(new_request, uid, scene, dispatch_state)
+            except TurnPreempted:
+                self.log.info(f"[{uid}]{scene}轮次被抢占，放弃本轮")
+                raise
+            except LLMSRequestFailed as e:
+                last_error = e
+                self.log.error(f"[{uid}]备用api{parameter}出现了错误!:{e}")
+                if e.get_response() is not None:
+                    #后续候选接着本次最进度续写，而不是回到最初的部分结果
+                    request.generation_response = e.get_response()
             except Exception as e:
                 last_error = e
                 self.log.error(f"[{uid}]备用api{parameter}出现了错误!:{e}")
@@ -952,24 +1000,36 @@ class ChatBasics(ABC):
         including_pictures: bool,
         including_audios: bool = False,
         including_videos: bool = False,
+        concise: bool = False,
     ) -> None:
         """为当前用户输入附加结构化的消息片段
 
-        Returns:
-            相关记忆片段文本(随请求变化,由调用方放入临时尾巴);无则为空字符串
+        Args:
+            concise: 继承上一轮增量上下文时使用的精简模式，
+                跳过已存在于上一条 user 消息中的用户信息与最近记忆
         """
         role = event.event.sender.get("role")
-        role_line = f"<group_role>{role}</group_role>" if role != "member" else ""
+        role_line = "" if concise else (f"<group_role>{role}</group_role>" if role != "member" else "")
 
-        message_builder.add_text(
-            f"最新用户消息:\n<MESSAGE>"
-            f"<user_id>{event.user_id}</user_id>"
-            f"<nick_name>{event.event.sender['nickname']}</nick_name>"
-            f"{role_line}"
-            f"<time>{time.strftime('%Y-%m-%d %H:%M:%S')}</time>\n"
-            f"<message_id>{event.event.message_id}</message_id>"
-            "<user_message>"
-        )
+        if concise:
+            message_builder.add_text(
+                f"<MESSAGE>"
+                f"<user_id>{event.user_id}</user_id>"
+                f"<nick_name>{event.event.sender['nickname']}</nick_name>"
+                f"<time>{time.strftime('%Y-%m-%d %H:%M:%S')}</time>\n"
+                f"<message_id>{event.event.message_id}</message_id>"
+                "<user_message>"
+            )
+        else:
+            message_builder.add_text(
+                f"最新用户消息:\n<MESSAGE>"
+                f"<user_id>{event.user_id}</user_id>"
+                f"<nick_name>{event.event.sender['nickname']}</nick_name>"
+                f"{role_line}"
+                f"<time>{time.strftime('%Y-%m-%d %H:%M:%S')}</time>\n"
+                f"<message_id>{event.event.message_id}</message_id>"
+                "<user_message>"
+            )
 
         await self._append_event_segments(
             event,
@@ -978,6 +1038,9 @@ class ChatBasics(ABC):
         )
 
         message_builder.add_text("</user_message></MESSAGE>")
+
+        if concise:
+            return
 
         message_builder.add_text(f"<current_user_info>{await self.user_system.get_user_info(event.user_id)}</current_user_info>")
 
@@ -1054,11 +1117,32 @@ class GroupChat(ChatBasics):
         prompt: str,
         group_id: int,
     ) -> None:
-        """群聊天用的json处理版的加强版本,会携带消息中图片的位置信息"""
-        
+        """群聊天用的json处理版的加强版本,会携带消息中图片的位置信息
+
+        同一上下文的新消息会抢占本轮：旧轮次在轮次边界退出并放弃提交，
+        已完成的工具结果通过 ``inherited_tools`` 交给后面接管的那一轮。
+        """
         user_id = event.user_id
         uid: str = uuid.uuid4().hex
-        
+        conversation_key = self.chat_manager.context_key(group_id=group_id, user_id=user_id)
+        turn = await self.chat_manager.turns.submit(
+            conversation_key,
+            lambda handle: self._run_group_turn(
+                handle, event, prompt, group_id, user_id, uid
+            ),
+        )
+        await self.chat_manager.turns.wait_idle(turn)
+
+    async def _run_group_turn(
+        self,
+        handle: TurnHandle,
+        event: MessageEventEnvelope,
+        prompt: str,
+        group_id: int,
+        user_id: int,
+        uid: str,
+    ) -> None:
+        """群聊单轮执行体"""
         self.log.info(f"[{uid}]群LLM聊天json处理")
 
         await event.send_client.set_msg_emoji_like(
@@ -1066,7 +1150,7 @@ class GroupChat(ChatBasics):
             # emoji_id = 183 #表情:我最可爱
             emoji_id = 66 #爱心❤
         )
-        
+
         message_builder: MessageBuilder = await self.prompt_structure(
             event=event,
             prompt=prompt,
@@ -1074,26 +1158,37 @@ class GroupChat(ChatBasics):
             including_pictures=self.visual_sense,
             including_audios=self.audio_sense,
             including_videos=self.video_sense,
+            concise=bool(handle.incremental_messages),
         )
         
         round_toolset = self._prepare_round_toolset()
         
-        original_context:Context = await self.get_chat_context(
+        shared_context: Context = await self.get_chat_context(
             group_id = group_id,
             user_id = user_id
-        )#以前决策的上下文
-        original_context.static_prompt = self._build_static_system_prompt()
+        )#以前决策的上下文(只读)
+
+        stored_user_message = self._format_stored_message(
+            prompt=prompt,
+            body=f"用户消息:{event.llm_formatted_message}",
+        )
+        #回填本轮的精简 user 消息，供被抢占时下一轮继承
+        handle.add_user_message(stored_user_message)
+        increment_messages = self._build_increment_messages(
+            handle.incremental_messages, [message_builder.build()], uid
+        )
         
         request: GenerationRequestSimplify = replace(
             self.template_request_simplify,
-            increment_messages=[message_builder.build()],
-            messages=collapse_tool_media(original_context.get_messages()),
+            increment_messages=increment_messages,
+            messages=shared_context.get_messages(inject_text=self._build_static_system_prompt()),
             message_data=event,
             tool_json=round_toolset,
             user_id=derive_chat_api_user_id(group_id, user_id, self._user_global_context),
+            preempt=handle.preempt,
         )
         
-        dispatch_state = _ActionDispatchState()
+        dispatch_state = _ActionDispatchState(turn=handle)
 
         response = await self._request_model_with_fallback_(
             request = request, 
@@ -1104,58 +1199,41 @@ class GroupChat(ChatBasics):
                 including_pictures=capability.visual_sense,
                 including_audios=capability.audio_sense,
                 including_videos=capability.video_sense,
+                concise=bool(handle.incremental_messages),
             ),
             uid = uid,
             dispatch_state = dispatch_state,
         )
 
         self.log.info(f"[{uid}]模型返回json_list:\n{"".join(response.reply_text)}")
-        self._log_cache_usage(uid, response)
+
+        if not self._is_turn_current(handle):
+            self.log.info(f"[{uid}]轮次已被抢占，放弃本轮发送与写回")
+            return
 
         await self._finalize_response_actions(response, event, uid, dispatch_state)
-        
-        #存储更新等,因为直接返回的是那个对象所以可以直接改变,虽然中途会有其他协程拿到这个对象改变数值但是不应堵塞其他携程的聊天
-        original_context.add_user_message(
-            self._format_stored_message(
-                prompt=prompt,
-                body=f"用户消息:{event.llm_formatted_message}",
-            )
+
+        await self._commit_turn(
+            shared_context,
+            user_message=handle.user_message,
+            response=response,
+            turn=handle,
         )
-        self._store_response_messages(original_context, response.messages)
         
         if response.reasoning_content:
             self.log.info(f"[{uid}]推理内容:\n{"".join(response.reasoning_content)}")
         
         self.log.info(f"[{uid}]结束json处理!")
         
-        if total_tokens := response.metadata.get("total_tokens"):
-            original_context.total_tokens = total_tokens#更新tiken计数
-            try:
-                await self.token_manager.record_token_usage(
-                    user_id=event.user_id,
-                    group_id=event.group_id,
-                    prompt_tokens=response.metadata.get("prompt_tokens", 0),
-                    completion_tokens=response.metadata.get("completion_tokens", 0),
-                    total_tokens=total_tokens,
-                    model_name=response.model
-                )
-            except Exception as e:
-                self.log.error(f"[{uid}]记录token使用失败: {e}")
-        else:
-            original_context.total_tokens = original_context.count_estimate_tokens()
-        
-        if truncated_context := original_context.record_validity_check():
-            try:
-                if summarize_context := await self.memory_system.summarize_context(str(truncated_context)):
-                    original_context.messages.insert(
-                        0,
-                        {"role": "assistant", "content":  summarize_context[:3000]}#简单做一个限制让这个不要太长
-                    )
-                    self.log.info(f"[{uid}]聊天上下文总结完成{user_id}消息:{summarize_context}")
-                else:
-                    self.log.info(f"[{uid}]聊天上下文总结{user_id}消息为none")
-            except Exception as e:
-                self.log.exception(f"[{uid}]聊天上下文信息总结出现了错误:{e}")
+        await self._after_turn_usage(
+            shared_context=shared_context,
+            response=response,
+            uid=uid,
+            user_id=event.user_id,
+            group_id=event.group_id,
+            user_label=f"user:{user_id}",
+            turn=handle,
+        )
 
     async def trigger_internal_thought(
         self,
@@ -1170,14 +1248,36 @@ class GroupChat(ChatBasics):
             send_client: 发送客户端，必须传入
         """
         uid: str = uuid.uuid4().hex
-        self.log.info(f"[{uid}]群LLM事件通知触发处理")
-
         group_id = event.group_id
         user_id = event.user_id or None
+        conversation_key = self.chat_manager.context_key(
+            group_id=group_id, user_id=user_id
+        )
+        turn = await self.chat_manager.turns.submit(
+            conversation_key,
+            lambda handle: self._run_internal_thought(
+                handle, custom_prompt, event, group_id, user_id, uid
+            ),
+        )
+        await self.chat_manager.turns.wait_idle(turn)
+
+    async def _run_internal_thought(
+        self,
+        handle: TurnHandle,
+        custom_prompt: str,
+        event: OneBotMessageEvent,
+        group_id: int,
+        user_id: int | None,
+        uid: str,
+    ) -> None:
+        """内部触发思考的单轮执行体（由 ChatTurnManager 调度）"""
+        self.log.info(f"[{uid}]群LLM事件通知触发处理")
 
         prompt = custom_prompt
         if user_id:
             prompt += f"\n触发定时消息用户:<user_id>{user_id}</user_id>"
+
+        concise = bool(handle.incremental_messages)
 
         async def build_message(capability: MediaCapability) -> MessageBuilder:
             builder = MessageBuilder()
@@ -1192,12 +1292,12 @@ class GroupChat(ChatBasics):
             if emoji_prompt := self.emoji_core.prompt:
                 builder.add_text(emoji_prompt)
             builder.add_text(f"<prompt>{prompt}</prompt>")
-            builder.add_text(self.build_prompt.group_environment_block(group_id))
-            if user_id:
+            builder.add_text(self.build_prompt.group_environment_block(group_id, concise=concise))
+            if user_id and not concise:
                 builder.add_text(
                     f"<current_user_info>{await self.user_system.get_user_info(user_id)}</current_user_info>"
                 )
-            builder.add_text(self.build_prompt.json_output_reminder())
+            builder.add_text(self.build_prompt.json_output_reminder(concise=concise))
             return builder
 
         primary_capability = MediaCapability(
@@ -1209,26 +1309,34 @@ class GroupChat(ChatBasics):
 
         if user_id:
             #如果一个user触发了定时，那么应该在他的上下文消息里
-            original_context = await self.get_chat_context(
+            shared_context = await self.get_chat_context(
                 group_id = group_id,
                 user_id = user_id
             )
         else:
-            original_context = (await self.chat_manager.get_group_context(group_id)).chat_context
-        original_context.static_prompt = self._build_static_system_prompt()
+            shared_context = (await self.chat_manager.get_group_context(group_id)).chat_context
 
         round_toolset = self._prepare_round_toolset()
 
+        stored_user_message = self._format_stored_message(
+            group_id=group_id, user_id=user_id, prompt=prompt
+        )
+        handle.add_user_message(stored_user_message)
+        increment_messages = self._build_increment_messages(
+            handle.incremental_messages, [message_builder.build()], uid
+        )
+
         request: GenerationRequestSimplify = replace(
             self.template_request_simplify,
-            increment_messages=[message_builder.build()],
-            messages=collapse_tool_media(original_context.get_messages()),
+            increment_messages=increment_messages,
+            messages=shared_context.get_messages(inject_text=self._build_static_system_prompt()),
             message_data=event,
             tool_json=round_toolset,
             user_id=derive_chat_api_user_id(group_id, user_id, self._user_global_context),
+            preempt=handle.preempt,
         )
         
-        dispatch_state = _ActionDispatchState()
+        dispatch_state = _ActionDispatchState(turn=handle)
 
         response = await self._request_model_with_fallback_(
             request = request, 
@@ -1238,48 +1346,34 @@ class GroupChat(ChatBasics):
         )
 
         self.log.info(f"[{uid}]模型返回json_list:\n{"".join(response.reply_text)}")
-        self._log_cache_usage(uid, response)
+
+        if not self._is_turn_current(handle):
+            self.log.info(f"[{uid}]轮次已被抢占，放弃本轮发送与写回")
+            return
 
         await self._finalize_response_actions(response, event, uid, dispatch_state)
 
-        original_context.add_user_message(
-            self._format_stored_message(group_id=group_id, user_id=user_id, prompt=prompt)
+        await self._commit_turn(
+            shared_context,
+            user_message=handle.user_message,
+            response=response,
+            turn=handle,
         )
-        self._store_response_messages(original_context, response.messages)
         
         if response.reasoning_content:
             self.log.info(f"[{uid}]推理内容:\n{"".join(response.reasoning_content)}")
         
         self.log.info(f"[{uid}]结束json处理!")
         
-        if total_tokens := response.metadata.get("total_tokens"):
-            original_context.total_tokens = total_tokens#更新tiken计数
-            try:
-                await self.token_manager.record_token_usage(
-                    user_id=event.user_id,
-                    group_id=event.group_id,
-                    prompt_tokens=response.metadata.get("prompt_tokens", 0),
-                    completion_tokens=response.metadata.get("completion_tokens", 0),
-                    total_tokens=total_tokens,
-                    model_name=response.model
-                )
-            except Exception as e:
-                self.log.error(f"[{uid}]记录token使用失败: {e}")
-        else:
-            original_context.total_tokens = original_context.count_estimate_tokens()
-            
-        if truncated_context := original_context.record_validity_check():
-            try:
-                if summarize_context := await self.memory_system.summarize_context(str(truncated_context)):
-                    original_context.messages.insert(
-                        0,
-                        {"role": "assistant", "content":  summarize_context[:3000]}#简单做一个限制让这个不要太长
-                    )
-                    self.log.info(f"[{uid}]聊天上下文总结完成{user_id}消息:{summarize_context}")
-                else:
-                    self.log.info(f"[{uid}]聊天上下文总结{user_id}消息为none")
-            except Exception as e:
-                self.log.exception(f"[{uid}]聊天上下文信息总结出现了错误:{e}")
+        await self._after_turn_usage(
+            shared_context=shared_context,
+            response=response,
+            uid=uid,
+            user_id=user_id,
+            group_id=group_id,
+            user_label=f"user:{user_id}" if user_id else f"group:{group_id}",
+            turn=handle,
+        )
 
     
     async def prompt_structure(
@@ -1290,6 +1384,7 @@ class GroupChat(ChatBasics):
         including_pictures: bool = False,
         including_audios: bool = False,
         including_videos: bool = False,
+        concise: bool = False,
     ) -> MessageBuilder:
         """构建提示结构
 
@@ -1302,6 +1397,7 @@ class GroupChat(ChatBasics):
             including_pictures: 目标模型是否能够接收图像
             including_audios: 目标模型是否能够接收音频
             including_videos: 目标模型是否能够接收视频
+            concise: 继承上一轮增量上下文时为 True,精简重复信息
 
         Returns:
             MessageBuilder: 包含组装好的提示负载的构建器
@@ -1321,12 +1417,13 @@ class GroupChat(ChatBasics):
             including_pictures,
             including_audios,
             including_videos,
+            concise=concise,
         )
         if emoji_prompt := self.emoji_core.prompt:
             message_builder.add_text(emoji_prompt)
         message_builder.add_text(f"<prompt>{prompt}</prompt>")
-        message_builder.add_text(self.build_prompt.group_environment_block(group_id))
-        message_builder.add_text(self.build_prompt.json_output_reminder())
+        message_builder.add_text(self.build_prompt.group_environment_block(group_id, concise=concise))
+        message_builder.add_text(self.build_prompt.json_output_reminder(concise=concise))
 
         return message_builder
 
@@ -1342,7 +1439,12 @@ class GroupChat(ChatBasics):
         if not chat_text_list:
             self.log.warning("LLM决定回复但content为空,忽略本次发言")
             return
-        
+
+        #发送门：本轮已被同上下文的新消息抢占，旧轮次不再发言
+        if not self._is_turn_current(event.get_extra("chat_turn")):
+            self.log.info("本轮已被同上下文的新消息抢占，跳过发送")
+            return
+
         chat_condition =await self.chat_manager.get_group_LLM_decision_parameters(group_id)
         
         since = chat_condition.claim_speak_slot()
@@ -1455,6 +1557,9 @@ class PrivateChat(ChatBasics):
     async def step(self, events: list[MessageEventEnvelope], prompt: str) -> None:
         """私聊 LLM 处理全流程
 
+        同一用户的新消息会抢占本轮：旧轮次在轮次边界退出并放弃提交，
+        已完成的工具结果通过 ``inherited_tools`` 交给后面接管的那一轮。
+
         Args:
             events: 聚合窗口输出的一批私聊消息(同一用户,按时间升序)
             prompt: 触发场景提示词
@@ -1462,10 +1567,43 @@ class PrivateChat(ChatBasics):
         latest = events[-1]
         user_id = latest.user_id
         uid: str = uuid.uuid4().hex
+        conversation_key = self.chat_manager.context_key(user_id=user_id)
+        turn = await self.chat_manager.turns.submit(
+            conversation_key,
+            lambda handle: self._run_private_turn(handle, events, prompt, uid),
+        )
+        await self.chat_manager.turns.wait_idle(turn)
+
+    async def _run_private_turn(
+        self,
+        handle: TurnHandle,
+        events: list[MessageEventEnvelope],
+        prompt: str,
+        uid: str,
+    ) -> None:
+        """私聊单轮执行体"""
+        latest = events[-1]
+        user_id = latest.user_id
 
         self.log.info(f"[{uid}]私聊LLM聊天json处理 user:{user_id} 共{len(events)}条消息")
 
         await latest.send_client.set_input_status(user_id,1)
+        try:
+            await self._generate_private_turn(handle, events, prompt, uid, user_id)
+        finally:
+            with suppress(Exception):
+                await latest.send_client.set_input_status(user_id, 0)
+
+    async def _generate_private_turn(
+        self,
+        handle: TurnHandle,
+        events: list[MessageEventEnvelope],
+        prompt: str,
+        uid: str,
+        user_id: int,
+    ) -> None:
+        """私聊单轮的模型调用与上下文提交"""
+        latest = events[-1]
 
         message_builder: MessageBuilder = await self.prompt_structure(
             events=events,
@@ -1474,23 +1612,33 @@ class PrivateChat(ChatBasics):
             including_pictures=self.visual_sense,
             including_audios=self.audio_sense,
             including_videos=self.video_sense,
+            concise=bool(handle.incremental_messages),
         )
 
         private_context_obj = await self.chat_manager.get_private_context(user_id)
-        original_context: Context = private_context_obj.chat_context
-        original_context.static_prompt = self._build_static_system_prompt()
+        shared_context: Context = private_context_obj.chat_context
 
         round_toolset = self._prepare_round_toolset()
 
-        request: GenerationRequestSimplify = replace(
-            self.template_request_simplify,
-            increment_messages=[message_builder.build()],
-            messages=collapse_tool_media(original_context.get_messages()),
-            message_data=latest,
-            tool_json=round_toolset,
+        stored_user_message = self._format_stored_message(
+            prompt=prompt,
+            body=self._format_private_batch_body(events),
+        )
+        handle.add_user_message(stored_user_message)
+        increment_messages = self._build_increment_messages(
+            handle.incremental_messages, [message_builder.build()], uid
         )
 
-        dispatch_state = _ActionDispatchState()
+        request: GenerationRequestSimplify = replace(
+            self.template_request_simplify,
+            increment_messages=increment_messages,
+            messages=shared_context.get_messages(inject_text=self._build_static_system_prompt()),
+            message_data=latest,
+            tool_json=round_toolset,
+            preempt=handle.preempt,
+        )
+
+        dispatch_state = _ActionDispatchState(turn=handle)
 
         response = await self._request_model_with_fallback_(
             request=request,
@@ -1501,6 +1649,7 @@ class PrivateChat(ChatBasics):
                 including_pictures=capability.visual_sense,
                 including_audios=capability.audio_sense,
                 including_videos=capability.video_sense,
+                concise=bool(handle.incremental_messages),
             ),
             uid=uid,
             scene="私聊",
@@ -1508,51 +1657,34 @@ class PrivateChat(ChatBasics):
         )
 
         self.log.info(f"[{uid}]私聊模型返回json_list:\n{''.join(response.reply_text)}")
-        self._log_cache_usage(uid, response)
+
+        if not self._is_turn_current(handle):
+            self.log.info(f"[{uid}]轮次已被抢占，放弃本轮发送与写回")
+            return
 
         await self._finalize_response_actions(response, latest, uid, dispatch_state)
 
-        original_context.add_user_message(
-            self._format_stored_message(
-                prompt=prompt,
-                body=self._format_private_batch_body(events),
-            )
+        await self._commit_turn(
+            shared_context,
+            user_message=handle.user_message,
+            response=response,
+            turn=handle,
         )
-        self._store_response_messages(original_context, response.messages)
 
         if response.reasoning_content:
             self.log.info(f"[{uid}]推理内容:\n{''.join(response.reasoning_content)}")
 
         self.log.info(f"[{uid}]私聊json处理结束!")
 
-        if total_tokens := response.metadata.get("total_tokens"):
-            original_context.total_tokens = total_tokens
-            try:
-                await self.token_manager.record_token_usage(
-                    user_id=latest.user_id,
-                    group_id=latest.group_id,
-                    prompt_tokens=response.metadata.get("prompt_tokens", 0),
-                    completion_tokens=response.metadata.get("completion_tokens", 0),
-                    total_tokens=total_tokens,
-                    model_name=response.model
-                )
-            except Exception as e:
-                self.log.error(f"[{uid}]记录token使用失败: {e}")
-        else:
-            original_context.total_tokens = original_context.count_estimate_tokens()
-
-        if truncated_context := original_context.record_validity_check():
-            try:
-                if summarize_context := await self.memory_system.summarize_context(str(truncated_context)):
-                    original_context.messages.insert(
-                        0,
-                        {"role": "assistant", "content": summarize_context[:3000]},
-                    )
-                    self.log.info(f"[{uid}]私聊上下文总结完成 user:{user_id} 消息:{summarize_context}")
-                else:
-                    self.log.info(f"[{uid}]私聊上下文总结为none user:{user_id}")
-            except Exception as e:
-                self.log.exception(f"[{uid}]私聊上下文信息总结出现了错误:{e}")
+        await self._after_turn_usage(
+            shared_context=shared_context,
+            response=response,
+            uid=uid,
+            user_id=latest.user_id,
+            group_id=latest.group_id,
+            user_label=f"user:{user_id}",
+            turn=handle,
+        )
 
     @staticmethod
     def _format_private_batch_body(events: list[MessageEventEnvelope]) -> str:
@@ -1580,9 +1712,29 @@ class PrivateChat(ChatBasics):
         """系统内部触发思考的入口(定时自触发等场景)"""
         uid: str = uuid.uuid4().hex
         user_id = event.user_id
+        conversation_key = self.chat_manager.context_key(user_id=user_id)
+        turn = await self.chat_manager.turns.submit(
+            conversation_key,
+            lambda handle: self._run_private_internal_thought(
+                handle, custom_prompt, event, uid
+            ),
+        )
+        await self.chat_manager.turns.wait_idle(turn)
+
+    async def _run_private_internal_thought(
+        self,
+        handle: TurnHandle,
+        custom_prompt: str,
+        event: MessageEventEnvelope,
+        uid: str,
+    ) -> None:
+        """私聊内部触发思考的单轮执行体"""
+        user_id = event.user_id
         self.log.info(f"[{uid}]私聊内部触发思考处理")
 
         prompt = custom_prompt
+
+        concise = bool(handle.incremental_messages)
 
         async def build_message() -> MessageBuilder:
             builder = MessageBuilder()
@@ -1590,30 +1742,37 @@ class PrivateChat(ChatBasics):
             if emoji_prompt := self.emoji_core.prompt:
                 builder.add_text(emoji_prompt)
             builder.add_text(f"<prompt>{prompt}</prompt>")
-            builder.add_text(self.build_prompt.private_environment_block(user_id))
-            builder.add_text(
-                f"<current_user_info>{await self.user_system.get_user_info(user_id)}</current_user_info>"
-            )
-            builder.add_text(self.build_prompt.json_output_reminder())
+            builder.add_text(self.build_prompt.private_environment_block(user_id, concise=concise))
+            if not concise:
+                builder.add_text(
+                    f"<current_user_info>{await self.user_system.get_user_info(user_id)}</current_user_info>"
+                )
+            builder.add_text(self.build_prompt.json_output_reminder(concise=concise))
             return builder
 
         message_builder = await build_message()
 
         private_context_obj = await self.chat_manager.get_private_context(user_id)
-        original_context: Context = private_context_obj.chat_context
-        original_context.static_prompt = self._build_static_system_prompt()
+        shared_context: Context = private_context_obj.chat_context
 
         round_toolset = self._prepare_round_toolset()
 
-        request: GenerationRequestSimplify = replace(
-            self.template_request_simplify,
-            increment_messages=[message_builder.build()],
-            messages=collapse_tool_media(original_context.get_messages()),
-            message_data=event,
-            tool_json=round_toolset,
+        stored_user_message = self._format_stored_message(prompt=prompt)
+        handle.add_user_message(stored_user_message)
+        increment_messages = self._build_increment_messages(
+            handle.incremental_messages, [message_builder.build()], uid
         )
 
-        dispatch_state = _ActionDispatchState()
+        request: GenerationRequestSimplify = replace(
+            self.template_request_simplify,
+            increment_messages=increment_messages,
+            messages=shared_context.get_messages(inject_text=self._build_static_system_prompt()),
+            message_data=event,
+            tool_json=round_toolset,
+            preempt=handle.preempt,
+        )
+
+        dispatch_state = _ActionDispatchState(turn=handle)
 
         response = await self._request_model_with_fallback_(
             request=request,
@@ -1624,48 +1783,34 @@ class PrivateChat(ChatBasics):
         )
 
         self.log.info(f"[{uid}]私聊内部触发模型返回json_list:\n{''.join(response.reply_text)}")
-        self._log_cache_usage(uid, response)
+
+        if not self._is_turn_current(handle):
+            self.log.info(f"[{uid}]轮次已被抢占，放弃本轮发送与写回")
+            return
 
         await self._finalize_response_actions(response, event, uid, dispatch_state)
 
-        original_context.add_user_message(
-            self._format_stored_message(prompt=prompt)
+        await self._commit_turn(
+            shared_context,
+            user_message=handle.user_message,
+            response=response,
+            turn=handle,
         )
-        self._store_response_messages(original_context, response.messages)
 
         if response.reasoning_content:
             self.log.info(f"[{uid}]推理内容:\n{''.join(response.reasoning_content)}")
 
         self.log.info(f"[{uid}]私聊内部触发思考结束!")
 
-        if total_tokens := response.metadata.get("total_tokens"):
-            original_context.total_tokens = total_tokens
-            try:
-                await self.token_manager.record_token_usage(
-                    user_id=user_id,
-                    group_id=event.group_id,
-                    prompt_tokens=response.metadata.get("prompt_tokens", 0),
-                    completion_tokens=response.metadata.get("completion_tokens", 0),
-                    total_tokens=total_tokens,
-                    model_name=response.model
-                )
-            except Exception as e:
-                self.log.error(f"[{uid}]记录token使用失败: {e}")
-        else:
-            original_context.total_tokens = original_context.count_estimate_tokens()
-
-        if truncated_context := original_context.record_validity_check():
-            try:
-                if summarize_context := await self.memory_system.summarize_context(str(truncated_context)):
-                    original_context.messages.insert(
-                        0,
-                        {"role": "assistant", "content": summarize_context[:3000]},
-                    )
-                    self.log.info(f"[{uid}]私聊上下文总结完成 user:{user_id} 消息:{summarize_context}")
-                else:
-                    self.log.info(f"[{uid}]私聊上下文总结{user_id}消息为none")
-            except Exception as e:
-                self.log.exception(f"[{uid}]私聊上下文信息总结出现了错误:{e}")
+        await self._after_turn_usage(
+            shared_context=shared_context,
+            response=response,
+            uid=uid,
+            user_id=user_id,
+            group_id=event.group_id,
+            user_label=f"user:{user_id}",
+            turn=handle,
+        )
 
     async def prompt_structure(
         self,
@@ -1675,6 +1820,7 @@ class PrivateChat(ChatBasics):
         including_pictures: bool,
         including_audios: bool = False,
         including_videos: bool = False,
+        concise: bool = False,
     ) -> MessageBuilder:
         """构建私聊提示结构(批次)
 
@@ -1708,39 +1854,40 @@ class PrivateChat(ChatBasics):
 
         message_builder.add_text("</MESSAGE>")
 
-        message_builder.add_text(
-            f"<current_user_info>{await self.user_system.get_user_info(user_id)}</current_user_info>"
-        )
-        
-        #记忆检索
-        combined_text = "".join(e.event.pure_text for e in events)
-        if (
-            len(combined_text) >= 5
-            and (memory := [
-                (
-                    f"user:{r[0]}",
-                    f"group:{r[1]}",
-                    datetime.datetime.fromtimestamp(r[2]).strftime("%Y-%m-%d %H:%M:%S"),
-                    r[2],
-                    f"可信度:{r[3]}",
-                )
-                for r in await self.memory_system.query_user_recently_memory(
-                    user_id=user_id,
-                    text=combined_text[:100],
-                    limit=10,
-                )
-            ])
-        ):
+        if not concise:
             message_builder.add_text(
-                f"以下是可能相关的最近记忆片段:<recent_memory_snippet>{memory}</recent_memory_snippet>"
+                f"<current_user_info>{await self.user_system.get_user_info(user_id)}</current_user_info>"
             )
+        
+            #记忆检索
+            combined_text = "".join(e.event.pure_text for e in events)
+            if (
+                len(combined_text) >= 5
+                and (memory := [
+                    (
+                        f"user:{r[0]}",
+                        f"group:{r[1]}",
+                        datetime.datetime.fromtimestamp(r[2]).strftime("%Y-%m-%d %H:%M:%S"),
+                        r[2],
+                        f"可信度:{r[3]}",
+                    )
+                    for r in await self.memory_system.query_user_recently_memory(
+                        user_id=user_id,
+                        text=combined_text[:100],
+                        limit=10,
+                    )
+                ])
+            ):
+                message_builder.add_text(
+                    f"以下是可能相关的最近记忆片段:<recent_memory_snippet>{memory}</recent_memory_snippet>"
+                )
 
         if emoji_prompt := self.emoji_core.prompt:
             message_builder.add_text(emoji_prompt)
-        message_builder.add_text(self.build_prompt.private_environment_block(user_id))
+        message_builder.add_text(self.build_prompt.private_environment_block(user_id, concise=concise))
         message_builder.add_text(f"<prompt>{prompt}</prompt>")
 
-        message_builder.add_text(self.build_prompt.json_output_reminder())
+        message_builder.add_text(self.build_prompt.json_output_reminder(concise=concise))
 
         return message_builder
 
@@ -1750,6 +1897,11 @@ class PrivateChat(ChatBasics):
     async def reply_conduct(self, response_json: Dict, event: MessageEventEnvelope) -> None:
         """发送消息决定"""
         self.log.info(f"私聊LLM决定回复 理由:{response_json.get('reason')}")
+
+        if not self._is_turn_current(event.get_extra("chat_turn")):
+            # self.log.info("本轮已被同一用户的新消息抢占，跳过发送")
+            return
+
         await self.send_reply_message_separator(
             chat_text_list=response_json.get("content", []),
             message_id=response_json.get("reply_message_id"),
