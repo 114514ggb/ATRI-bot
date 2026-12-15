@@ -303,11 +303,7 @@ class build_prompt:
                 这里只保留最简提醒避免重复冗余
         """
         if concise:
-            return (
-                "\n输出需为合法JSON,包含\"actions\"键及其对应的JSON列表"
-                "(decision 只能是 speak/silence/update,按上述规则给出参数),"
-                "请灵活调用工具完成任务后给出actions JSON"
-            )
+            return "请给出你的actions JSON:"
         return (
             "\n输出内容要符合要求且合法的JSON\n"
             "JSON里要求是包含\"actions\"键及其对应的JSON列表,JSON列表actions对应值list里可以使用同一个decision或不同decision。\n"

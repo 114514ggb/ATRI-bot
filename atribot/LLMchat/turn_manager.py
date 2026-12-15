@@ -3,10 +3,12 @@
 import asyncio
 from contextlib import suppress
 from dataclasses import dataclass, field
+from enum import Enum
 from logging import Logger
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from atribot.core.type.llm_message_types import ChatMessages
+from atribot.LLMchat.context_debug import log_context_messages
 from atribot.LLMchat.context_hygiene import sanitize_tool_messages
 
 if TYPE_CHECKING:
@@ -14,6 +16,17 @@ if TYPE_CHECKING:
 
 PREEMPT_GRACE_SECONDS = 8.0
 """软抢占等待旧轮次在边界退出的上限（秒），超时后强制取消"""
+
+
+class TurnPhase(str, Enum):
+    """轮次执行阶段：只有请求迭代阶段才允许把临时上下文交给下一轮"""
+
+    BUILDING = "building"
+    """构建请求前（尚未向模型迭代请求）"""
+    REQUESTING = "requesting"
+    """请求迭代中（模型请求 / 工具调用循环）"""
+    FINISHING = "finishing"
+    """收尾存储（发送、写回共享上下文、记账）"""
 
 
 class TurnPreempted(Exception):
@@ -61,8 +74,12 @@ class TurnHandle:
     """抢占标志：置位后旧轮次在下一个轮次边界退出"""
     user_message: str = ""
     """本轮用于写回的纯文本 user 消息"""
+    stored_items: list[dict[str, Any]] = field(default_factory=list)
+    """结构化写回条目（群聊消息聚合用），跨轮继承后统一渲染"""
     incremental_messages: ChatMessages = field(default_factory=list)
     """增量上下文"""
+    phase: TurnPhase = TurnPhase.BUILDING
+    """当前执行阶段；只有 REQUESTING 阶段被抢占才继承增量上下文"""
     task: asyncio.Task[None] | None = None
     """承载本轮次的 asyncio 任务"""
     done: asyncio.Future[None] | None = None
@@ -79,6 +96,11 @@ class TurnHandle:
         if not text:
             return
         self.user_message = f"{self.user_message}\n\n{text}" if self.user_message else text
+        self.stored_items.append({"type": "text", "content": text})
+
+    def add_group_message(self, item: dict[str, Any]) -> None:
+        """累积一条群聊消息写回条目（同 prompt 的条目在写回时聚合）"""
+        self.stored_items.append({"type": "group_message", **item})
 
 
 class ChatTurnManager:
@@ -122,8 +144,12 @@ class ChatTurnManager:
             previous = self._handles.get(key)
             inherited: ChatMessages = []
             user_message = ""
+            stored_items: list[dict[str, Any]] = []
             if previous is not None and self.is_busy(key):
+                phase = previous.phase
                 inherited, user_message = await self._preempt(previous)
+                if phase is TurnPhase.REQUESTING:
+                    stored_items = list(previous.stored_items)
 
             epoch = self._epochs.get(key, 0) + 1
             self._epochs[key] = epoch
@@ -133,6 +159,7 @@ class ChatTurnManager:
                 epoch=epoch,
                 incremental_messages=inherited,
                 user_message=user_message,
+                stored_items=stored_items,
             )
             handle.done = asyncio.get_running_loop().create_future()
             handle.task = asyncio.create_task(
@@ -154,30 +181,55 @@ class ChatTurnManager:
     async def _preempt(self, handle: TurnHandle) -> tuple[ChatMessages, str]:
         """请求旧轮次在下一个边界退出，并等待其结束
 
+        只有旧轮次正处于「请求迭代」阶段时，才把它的临时上下文交给下一轮；
+        构建前 / 收尾存储阶段被抢占时只等它结束（收尾阶段会正常写回共享上下文），
+        下一轮随后新建自己的临时上下文。
+
         Returns:
             tuple: 旧轮次累积的增量上下文、已累积的写回 user 文本
         """
+        phase = handle.phase
+        if phase is TurnPhase.FINISHING:
+            self.log.info(
+                "上下文 %s 的轮次处于收尾阶段(epoch=%d)，等待其完成后再开始新轮次",
+                handle.key,
+                handle.epoch,
+            )
+            task = handle.task
+            if task is not None:
+                with suppress(asyncio.CancelledError, Exception):
+                    await asyncio.shield(task)
+            return [], ""
+
         self.log.info("抢占上下文 %s 的进行中轮次(epoch=%d)", handle.key, handle.epoch)
         handle.preempt.set()
         task = handle.task
-        if task is None:
-            return handle.incremental_messages, handle.user_message
+        if task is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=self.grace_seconds)
+            except asyncio.TimeoutError:
+                self.log.warning(
+                    "上下文 %s 的旧轮次在 %.1fs 内未退出，强制取消",
+                    handle.key,
+                    self.grace_seconds,
+                )
+                task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+            except Exception:
+                #旧轮次自身失败与本轮次无关
+                self.log.warning("上下文 %s 的旧轮次异常退出", handle.key, exc_info=True)
 
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=self.grace_seconds)
-        except asyncio.TimeoutError:
-            self.log.warning(
-                "上下文 %s 的旧轮次在 %.1fs 内未退出，强制取消",
-                handle.key,
-                self.grace_seconds,
-            )
-            task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await task
-        except Exception:
-            #旧轮次自身失败与本轮次无关
-            self.log.warning("上下文 %s 的旧轮次异常退出", handle.key, exc_info=True)
-
+        if phase is not TurnPhase.REQUESTING:
+            #只有请求迭代阶段被抢占才继承临时上下文
+            return [], ""
+        # ===== 调试：打印被抢占轮次交给下一轮的上下文（上传前可注释掉） =====
+        log_context_messages(
+            self.log,
+            f"被抢占轮次交给下一轮的增量上下文（key={handle.key}，epoch={handle.epoch}）",
+            handle.incremental_messages,
+        )
+        # ==================================================================
         return handle.incremental_messages, handle.user_message
 
     async def _run(
@@ -197,6 +249,13 @@ class ChatTurnManager:
                 handle.key,
                 len(handle.incremental_messages),
             )
+            # ===== 调试：打印被抢占轮次清洗后保留的增量上下文（上传前可注释掉） =====
+            log_context_messages(
+                self.log,
+                f"轮次被抢占后保留的增量上下文（key={handle.key}，epoch={handle.epoch}）",
+                handle.incremental_messages,
+            )
+            # ========================================================================
         except asyncio.CancelledError:
             #强制取消拿不到 response：保住已累积的增量上下文，避免进度全丢
             self.log.info("上下文 %s 的轮次被强制取消", handle.key)

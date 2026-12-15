@@ -15,7 +15,7 @@ def test_json_reminder_concise_is_shorter_but_keeps_actions():
     full = build_prompt.json_output_reminder()
     concise = build_prompt.json_output_reminder(concise=True)
 
-    assert '"actions"' in concise
+    assert "actions" in concise
     assert len(concise) < len(full)
     assert '"actions"' in full
 

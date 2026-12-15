@@ -4,7 +4,12 @@ import asyncio
 
 import pytest
 
-from atribot.LLMchat.turn_manager import ChatTurnManager, TurnHandle, TurnPreempted
+from atribot.LLMchat.turn_manager import (
+    ChatTurnManager,
+    TurnHandle,
+    TurnPhase,
+    TurnPreempted,
+)
 
 
 class _Log:
@@ -39,6 +44,7 @@ async def test_preempt_finishes_after_tools_complete():
 
     async def patient(handle: TurnHandle) -> None:
         handle.add_user_message("帮我算个数")
+        handle.phase = TurnPhase.REQUESTING
         #模拟：工具已执行完 → 写回 → 此时才发现被抢占
         await tools_done.wait()
         if handle.preempted:

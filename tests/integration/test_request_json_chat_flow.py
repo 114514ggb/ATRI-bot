@@ -11,6 +11,7 @@ import pytest
 from atribot.core.service_container import container
 from atribot.LLMchat import chat as chat_module
 from tests.support.bot_env import BotEnv, boot_bot
+from tests.support.helpers import log_shared_contexts, trace_chat_contexts
 from tests.support.request_json import (
     RequestJsonToolCalls,
     RequestSnapshot,
@@ -62,6 +63,7 @@ async def test_request_json_runs_full_group_chat_flow(
         chat_parameter=parameters,
     )
     try:
+        trace_chat_contexts(bot, monkeypatch)
         tools = _install_tools(bot, snapshot)
         install_tool_round_script(bot.model_api, snapshot, stream=stream)
         monkeypatch.setattr(chat_module, "MESSAGE_DELAY", 0)
@@ -117,4 +119,5 @@ async def test_request_json_runs_full_group_chat_flow(
         ]
         assert bot.db.params_of("INSERT INTO token_statistics")
     finally:
+        log_shared_contexts(bot)
         await bot.shutdown()

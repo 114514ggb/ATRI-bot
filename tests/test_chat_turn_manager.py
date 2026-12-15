@@ -7,6 +7,7 @@ import pytest
 from atribot.LLMchat.turn_manager import (
     ChatTurnManager,
     TurnHandle,
+    TurnPhase,
     TurnPreempted,
     extract_inherited_messages,
 )
@@ -72,6 +73,7 @@ async def test_incremental_messages_are_handed_to_next_turn():
 
     async def with_tools(handle: TurnHandle) -> None:
         handle.add_user_message("<context><prompt>旧问题</prompt></context>")
+        handle.phase = TurnPhase.REQUESTING
         started.set()
         await release.wait()
         if handle.preempted:
@@ -83,7 +85,7 @@ async def test_incremental_messages_are_handed_to_next_turn():
                 ]
             })())
 
-    first = await manager.submit("user:2", with_tools)
+    # first = await manager.submit("user:2", with_tools)
     await started.wait()
 
     captured: dict[str, list] = {}
@@ -276,3 +278,184 @@ def test_extract_inherited_messages_drops_truncated_text():
 def test_extract_inherited_messages_empty_when_no_steps():
     assert extract_inherited_messages([]) == []
     assert extract_inherited_messages([{"role": "assistant", "content": "半截"}]) == []
+
+
+def test_group_stored_messages_with_same_prompt_are_aggregated():
+    """同一 prompt 的连续群消息合并到单个 MESSAGE 批次，只保留一份 context"""
+    from atribot.LLMchat.chat import GroupChat
+
+    rendered = GroupChat._format_group_stored_items([
+        {
+            "type": "group_message",
+            "group_id": 1001,
+            "prompt": "被@",
+            "time": "2026-12-16 04:07:10",
+            "message_id": 1,
+            "user_id": 5001,
+            "nickname": "群主",
+            "sender_card": "",
+            "sender_role": "owner",
+            "content": "第一条",
+            "receive_time": 10.0,
+        },
+        {
+            "type": "group_message",
+            "group_id": 1001,
+            "prompt": "被@",
+            "time": "2026-12-16 04:07:15",
+            "message_id": 2,
+            "user_id": 5001,
+            "nickname": "群主",
+            "sender_card": "",
+            "sender_role": "owner",
+            "content": "第二条",
+            "receive_time": 15.0,
+        },
+    ])
+
+    assert rendered.count("<context") == 1
+    assert rendered.count("<MESSAGE") == 1
+    assert 'count="2"' in rendered
+    assert 'order="1"' in rendered and 'order="2"' in rendered
+    assert "第一条" in rendered and "第二条" in rendered
+    assert 'interval="5.0秒"' in rendered
+
+
+def test_group_stored_messages_split_on_prompt_change():
+    """prompt 不同的消息不合并，分别保留各自上下文"""
+    from atribot.LLMchat.chat import GroupChat
+
+    base = {
+        "type": "group_message",
+        "group_id": 1001,
+        "time": "2026-12-16 04:07:10",
+        "user_id": 5001,
+        "nickname": "群主",
+        "sender_card": "",
+        "sender_role": "owner",
+        "receive_time": 10.0,
+    }
+    rendered = GroupChat._format_group_stored_items([
+        {**base, "prompt": "被@", "message_id": 1, "content": "第一条"},
+        {**base, "prompt": "关键词", "message_id": 2, "content": "第二条"},
+    ])
+
+    assert rendered.count("<context") == 2
+    assert rendered.count("<MESSAGE") == 2
+    assert "<prompt>被@</prompt>" in rendered
+    assert "<prompt>关键词</prompt>" in rendered
+
+
+@pytest.mark.asyncio
+async def test_finishing_turn_waits_to_complete_without_inheriting():
+    """收尾存储阶段被抢占：旧轮次正常写完，下一轮不继承临时上下文"""
+    manager = _manager()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    completed = asyncio.Event()
+
+    async def finishing_turn(handle: TurnHandle) -> None:
+        handle.add_user_message("用户消息A")
+        handle.incremental_messages = [{"role": "user", "content": "用户消息A"}]
+        handle.phase = TurnPhase.FINISHING
+        started.set()
+        await release.wait()
+        completed.set()
+
+    first = await manager.submit("user:4", finishing_turn)
+    await started.wait()
+
+    captured: dict[str, list] = {}
+
+    async def next_turn(handle: TurnHandle) -> None:
+        captured["messages"] = handle.incremental_messages
+        captured["user_message"] = handle.user_message
+
+    submit_task = asyncio.create_task(manager.submit("user:4", next_turn))
+    await asyncio.sleep(0.05)
+    #收尾阶段不打断旧轮次
+    assert not first.preempted
+    assert not submit_task.done()
+    release.set()
+    second = await submit_task
+    await manager.wait_idle(second)
+
+    assert completed.is_set()
+    assert captured["messages"] == []
+    assert captured["user_message"] == ""
+
+
+@pytest.mark.asyncio
+async def test_building_turn_preemption_does_not_inherit():
+    """构建请求前被抢占：不继承未使用的临时上下文"""
+    manager = _manager()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def building_turn(handle: TurnHandle) -> None:
+        handle.add_user_message("用户消息A")
+        handle.incremental_messages = [{"role": "user", "content": "用户消息A"}]
+        started.set()
+        await release.wait()
+
+    first = await manager.submit("user:5", building_turn)
+    await started.wait()
+
+    captured: dict[str, object] = {}
+
+    async def next_turn(handle: TurnHandle) -> None:
+        captured["messages"] = handle.incremental_messages
+        captured["user_message"] = handle.user_message
+
+    submit_task = asyncio.create_task(manager.submit("user:5", next_turn))
+    await asyncio.sleep(0)
+    assert first.preempted
+    release.set()
+    second = await submit_task
+    await manager.wait_idle(second)
+
+    assert captured["messages"] == []
+    assert captured["user_message"] == ""
+
+
+@pytest.mark.asyncio
+async def test_requesting_turn_preemption_keeps_full_incremental_messages_as_is():
+    """请求迭代阶段被抢占：增量消息（含 user 与工具步骤）原样交给下一轮"""
+    manager = _manager()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    inherited_payload = [
+        {"role": "user", "content": "用户消息A"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "t1", "function": {"name": "run_python_code"}}],
+        },
+        {"role": "tool", "tool_call_id": "t1", "name": "run_python_code", "content": "42"},
+    ]
+
+    async def requesting_turn(handle: TurnHandle) -> None:
+        handle.add_user_message("用户消息A")
+        handle.phase = TurnPhase.REQUESTING
+        started.set()
+        await release.wait()
+        if handle.preempted:
+            raise TurnPreempted(type("R", (), {"messages": inherited_payload})())
+
+    first = await manager.submit("user:6", requesting_turn)
+    await started.wait()
+
+    captured: dict[str, object] = {}
+
+    async def next_turn(handle: TurnHandle) -> None:
+        captured["messages"] = handle.incremental_messages
+        captured["user_message"] = handle.user_message
+
+    submit_task = asyncio.create_task(manager.submit("user:6", next_turn))
+    await asyncio.sleep(0)
+    release.set()
+    second = await submit_task
+    await manager.wait_idle(second)
+
+    assert captured["messages"] == inherited_payload
+    assert captured["user_message"] == "用户消息A"

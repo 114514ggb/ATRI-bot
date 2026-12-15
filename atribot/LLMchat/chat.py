@@ -39,6 +39,8 @@ from atribot.LLMchat.agent.runners.response import (
     ToolCallResultChunk,
     ToolCallStartChunk,
 )
+
+# from atribot.LLMchat.context_debug import log_context_messages
 from atribot.LLMchat.context_hygiene import merge_boundary_user_turns
 from atribot.LLMchat.emoji_system import EmojiCore
 from atribot.LLMchat.LLM_supervisor import (
@@ -65,6 +67,7 @@ from atribot.LLMchat.skills.skills_manager import SkillsManager
 from atribot.LLMchat.token_manage import TokenManager
 from atribot.LLMchat.turn_manager import (
     TurnHandle,
+    TurnPhase,
     TurnPreempted,
 )
 
@@ -237,6 +240,10 @@ class ChatBasics(ABC):
     def _static_rules(self) -> str:
         """场景相关的纯静态决策规则"""
 
+    def _render_stored_user_message(self, handle: TurnHandle) -> str:
+        """把本轮累积的写回内容渲染成一条共享上下文 user 消息"""
+        return handle.user_message
+
     def _build_increment_messages(
         self,
         inherited: ChatMessages | None,
@@ -257,9 +264,16 @@ class ChatBasics(ABC):
             ChatMessages: 本轮的增量消息列表
         """
         if not inherited:
+            # log_context_messages(self.log, f"[{uid}]本轮临时上下文 increment_messages", prompt)
             return prompt
         self.log.info(f"[{uid}]继承上一轮增量消息 {len(inherited)} 条")
-        return merge_boundary_user_turns(inherited, prompt)
+        merged = merge_boundary_user_turns(inherited, prompt)
+        # log_context_messages(
+        #     self.log,
+        #     f"[{uid}]本轮临时上下文 increment_messages（继承 {len(inherited)} 条）",
+        #     merged,
+        # )
+        return merged
 
     async def _commit_turn(
         self,
@@ -277,16 +291,24 @@ class ChatBasics(ABC):
             response: 本轮响应
             turn: 本轮句柄，被抢占的轮次不写回
         """
-        if not self.chat_manager.turns.is_current(turn):
-            #发送/收尾期间可能已被同上下文的新消息抢占，此时不写回
-            return
         async with shared.async_lock:
+            if not self.chat_manager.turns.is_current(turn):
+                #等待锁期间可能已被同上下文的新消息抢占，交回增量给下一轮
+                self.log.info(
+                    f"轮次在提交前被抢占，保留 {len(response.messages)} 条增量消息交给下一轮"
+                )
+                raise TurnPreempted(response)
             shared.add_user_message(user_message)
             shared.extend(collapse_tool_media([
                 message
                 for message in response.messages
                 if message.get("role") in ("assistant", "tool")
             ]))
+            # log_context_messages(
+            #     self.log,
+            #     f"写回后的共享上下文（新增 {len(response.messages)} 条）",
+            #     shared.get_messages(),
+            # )
 
     async def _finish_turn(
         self,
@@ -311,13 +333,14 @@ class ChatBasics(ABC):
             done_label: 结束日志的文案
         """
         if not self.chat_manager.turns.is_current(handle):
-            self.log.info(f"[{uid}]轮次已被抢占，放弃本轮发送与写回")
-            return
+            self.log.info(f"[{uid}]轮次已被抢占，增量消息交给下一轮")
+            raise TurnPreempted(response)
 
+        handle.phase = TurnPhase.FINISHING
         await self._finalize_response_actions(response, event, uid, dispatch_state)
         await self._commit_turn(
             shared_context,
-            user_message=handle.user_message,
+            user_message=self._render_stored_user_message(handle),
             response=response,
             turn=handle,
         )
@@ -647,6 +670,17 @@ class ChatBasics(ABC):
             video_sense=request.video_sense,
         )
         request.messages = strip_unsupported_media(request.messages, primary)
+
+        # log_context_messages(
+        #     self.log,
+        #     f"[{uid}]{scene}请求增量上下文 increment_messages（model={request.model}）",
+        #     request.increment_messages or [],
+        # )
+        # log_context_messages(
+        #     self.log,
+        #     f"[{uid}]{scene}请求共享历史消息（model={request.model}）",
+        #     request.messages or [],
+        # )
 
         last_error: BaseException | None = None
 
@@ -1199,15 +1233,22 @@ class GroupChat(ChatBasics):
             user_id = user_id
         )#以前决策的上下文(只读)
 
-        stored_user_message = self._format_stored_message(
-            prompt=prompt,
-            body=f"用户消息:{event.llm_formatted_message}",
-        )
-        #回填本轮的精简 user 消息，供被抢占时下一轮继承
-        handle.add_user_message(stored_user_message)
+        handle.add_group_message({
+            "group_id": group_id,
+            "prompt": prompt,
+            "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event.event.time)),
+            "message_id": event.event.message_id,
+            "user_id": event.user_id,
+            "nickname": event.event.sender.get("nickname", ""),
+            "sender_card": event.event.sender.get("card", ""),
+            "sender_role": event.event.sender.get("role", "member"),
+            "content": event.event.cq_code[:TEXT_LENGTH_LIMIT],
+            "receive_time": event.receive_time,
+        })
         increment_messages = self._build_increment_messages(
             handle.incremental_messages, [message_builder.build()], uid
         )
+        handle.phase = TurnPhase.REQUESTING
         
         request: GenerationRequestSimplify = replace(
             self.template_request_simplify,
@@ -1305,7 +1346,8 @@ class GroupChat(ChatBasics):
             if emoji_prompt := self.emoji_core.prompt:
                 builder.add_text(emoji_prompt)
             builder.add_text(f"<prompt>{prompt}</prompt>")
-            builder.add_text(self.build_prompt.group_environment_block(group_id, concise=concise))
+            if not concise:
+                builder.add_text(self.build_prompt.group_environment_block(group_id))
             if user_id and not concise:
                 builder.add_text(
                     f"<current_user_info>{await self.user_system.get_user_info(user_id)}</current_user_info>"
@@ -1338,6 +1380,7 @@ class GroupChat(ChatBasics):
         increment_messages = self._build_increment_messages(
             handle.incremental_messages, [message_builder.build()], uid
         )
+        handle.phase = TurnPhase.REQUESTING
 
         request: GenerationRequestSimplify = replace(
             self.template_request_simplify,
@@ -1417,13 +1460,82 @@ class GroupChat(ChatBasics):
         if emoji_prompt := self.emoji_core.prompt:
             message_builder.add_text(emoji_prompt)
         message_builder.add_text(f"<prompt>{prompt}</prompt>")
-        message_builder.add_text(self.build_prompt.group_environment_block(group_id, concise=concise))
+        if not concise:
+            message_builder.add_text(self.build_prompt.group_environment_block(group_id))
         message_builder.add_text(self.build_prompt.json_output_reminder(concise=concise))
 
         return message_builder
 
     def _static_rules(self) -> str:
         return self.build_prompt.group_static_rules()
+
+    @staticmethod
+    def _format_group_stored_items(items: list[dict[str, Any]]) -> str:
+        """把本轮（含被抢占继承的）群聊消息渲染成聚合后的写回文本
+
+        相同 prompt 的连续消息合并到同一个 <MESSAGE> 批次中，避免每条消息
+        都重复携带一份 <context><prompt>...</prompt></context>。
+        """
+        sections: list[str] = []
+        index = 0
+        total = len(items)
+
+        while index < total:
+            prompt = items[index].get("prompt", "")
+            batch: list[dict[str, Any]] = []
+            while (
+                index < total
+                and items[index].get("prompt", "") == prompt
+            ):
+                batch.append(items[index])
+                index += 1
+
+            first = batch[0]
+            latest = batch[-1]
+            attrs = ""
+            if group_id := first.get("group_id"):
+                attrs += f" group_id=\"{group_id}\""
+            if user_id := latest.get("user_id"):
+                attrs += f" user_id=\"{user_id}\""
+            lines = [
+                f"<context{attrs}><prompt>{prompt}</prompt></context>",
+                f"<MESSAGE count=\"{len(batch)}\""
+                f" user_id=\"{latest.get('user_id')}\""
+                f" nickname=\"{latest.get('nickname')}\""
+                f" sender_card=\"{latest.get('sender_card', '')}\""
+                f" sender_role=\"{latest.get('sender_role', 'member')}\">",
+            ]
+            prev_receive: float | None = None
+            for order, entry in enumerate(batch, start=1):
+                interval = ""
+                receive_time = entry.get("receive_time")
+                if prev_receive is not None and receive_time is not None:
+                    interval = f" interval=\"{receive_time - prev_receive:.1f}秒\""
+                lines.append(
+                    f"<user_message order=\"{order}\" time=\"{entry.get('time', '')}\""
+                    f" message_id=\"{entry.get('message_id', '')}\"{interval}>"
+                    f"{entry.get('content', '')}</user_message>"
+                )
+                prev_receive = receive_time
+            lines.append("</MESSAGE>")
+            sections.append("\n".join(lines))
+
+        return "\n\n".join(sections)
+
+    def _render_stored_user_message(self, handle: TurnHandle) -> str:
+        """群聊写回：聚合继承的同 prompt 消息，文本条目保持原样"""
+        texts: list[str] = []
+        group_items: list[dict[str, Any]] = []
+        for item in handle.stored_items:
+            if item.get("type") == "group_message":
+                group_items.append(item)
+            elif item.get("type") == "text":
+                texts.append(str(item.get("content", "")))
+        if not texts and not group_items:
+            return handle.user_message
+        if group_items:
+            texts.append(self._format_group_stored_items(group_items))
+        return "\n\n".join(p for p in texts if p)
 
     async def reply_conduct(self, response_json:Dict, event:MessageEventEnvelope)->None:
         
@@ -1621,6 +1733,7 @@ class PrivateChat(ChatBasics):
         increment_messages = self._build_increment_messages(
             handle.incremental_messages, [message_builder.build()], uid
         )
+        handle.phase = TurnPhase.REQUESTING
 
         request: GenerationRequestSimplify = replace(
             self.template_request_simplify,
@@ -1737,6 +1850,7 @@ class PrivateChat(ChatBasics):
         increment_messages = self._build_increment_messages(
             handle.incremental_messages, [message_builder.build()], uid
         )
+        handle.phase = TurnPhase.REQUESTING
 
         request: GenerationRequestSimplify = replace(
             self.template_request_simplify,
