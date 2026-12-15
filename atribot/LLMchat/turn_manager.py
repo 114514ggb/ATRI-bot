@@ -27,7 +27,7 @@ class TurnPreempted(Exception):
         super().__init__("聊天轮次被同一上下文的新消息抢占")
 
 
-def extract_inherited_messages(messages: ChatMessages) -> ChatMessages:
+def extract_inherited_messages(messages: ChatMessages | None) -> ChatMessages:
     """取出被抢占轮次的增量上下文，交给抢占它的下一轮
 
     被抢占轮次的 ``GenerationResponse.messages`` 就是本次请求的
@@ -103,10 +103,6 @@ class ChatTurnManager:
             return True
         return self._epochs.get(handle.key) == handle.epoch and not handle.preempted
 
-    def current_handle(self, key: str) -> TurnHandle | None:
-        """取出指定上下文当前的活动句柄"""
-        return self._handles.get(key)
-
     async def submit(
         self,
         key: str,
@@ -142,7 +138,7 @@ class ChatTurnManager:
             handle.task = asyncio.create_task(
                 self._run(handle, runner), name=f"ChatTurn.{key}.{epoch}"
             )
-            #即便任务在执行体启动前就被取消（finally 不会跑），也要放行等待方
+            #即便任务在执行体启动前就被取消（不会走 finally），也要放行等待方
             handle.task.add_done_callback(
                 lambda _task, h=handle: self._release_waiter(h)
             )
@@ -178,8 +174,6 @@ class ChatTurnManager:
             task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await task
-        except asyncio.CancelledError:
-            raise
         except Exception:
             #旧轮次自身失败与本轮次无关
             self.log.warning("上下文 %s 的旧轮次异常退出", handle.key, exc_info=True)
@@ -195,7 +189,9 @@ class ChatTurnManager:
         try:
             await runner(handle)
         except TurnPreempted as e:
-            handle.incremental_messages = sanitize_tool_messages(e.response.messages, drop_partial_tail=True)
+            handle.incremental_messages = extract_inherited_messages(
+                e.response.messages if e.response else None
+            )
             self.log.info(
                 "上下文 %s 的轮次被抢占，%d 条增量消息交给下一轮",
                 handle.key,
@@ -207,29 +203,17 @@ class ChatTurnManager:
             raise
         except Exception:
             self.log.exception("上下文 %s 的轮次执行失败", handle.key)
-        finally:
-            self._release_waiter(handle)
 
-    async def wait_idle(
-        self,
-        handle: TurnHandle,
-        timeout: float | None = None,
-        uid: str | None = None,
-    ) -> None:
+    async def wait_idle(self, handle: TurnHandle, timeout: float | None = None) -> None:
         """等待轮次结束，即便该轮次被强制取消也不会抛 CancelledError"""
         if handle.done is None:
             return
-        label = f"[{uid}]" if uid else ""
         try:
             await asyncio.wait_for(asyncio.shield(handle.done), timeout)
         except asyncio.TimeoutError:
-            self.log.warning("%s等待上下文 %s 的轮次结束超时", label, handle.key)
-        except asyncio.CancelledError:
-            raise
+            self.log.warning("等待上下文 %s 的轮次结束超时", handle.key)
         except Exception:
-            self.log.warning(
-                "%s等待上下文 %s 的轮次结束时异常", label, handle.key, exc_info=True
-            )
+            self.log.warning("等待上下文 %s 的轮次结束时异常", handle.key, exc_info=True)
 
     async def shutdown(self) -> None:
         """退出时取消所有仍在执行的轮次"""

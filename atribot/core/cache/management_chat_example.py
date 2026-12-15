@@ -173,7 +173,7 @@ class ChatManager(ServiceBase):
     def context_key(self, *, group_id: int | None = None, user_id: int | None = None) -> str:
         """计算上下文 key:群聊独占上下文用 ``group:<gid>``，否则按用户
 
-        取用口径与 ``GroupChat._on_model_config_applied`` 一致：
+        取用口径与 ``GroupChat.get_chat_context`` 一致：
         ``user_global_context`` 为真时群聊复用私聊上下文,key 也就该按用户算。
         """
         if group_id and not self.user_global_context:
@@ -219,20 +219,13 @@ class ChatManager(ServiceBase):
         )(self._store_message_context)
 
         #群聊口径跟随 model.connect.user_global_context，决定上下文 key 的归属
-        self._refresh_user_global_context()
-        self._unsubscribe_model = config.on_change(
-            "model", self._on_model_config_changed_for_key
-        )
+        self._apply_user_global_context()
+        self._unsubscribe_model = config.on_change("model", self._apply_user_global_context)
 
-    def _refresh_user_global_context(self) -> None:
-        """按 model.connect.user_global_context 刷新上下文 key 口径"""
-        if self._config is None:
-            return
-        self.user_global_context = self._config.model.connect.user_global_context
-
-    def _on_model_config_changed_for_key(self, _value: Any) -> None:
-        """model 段变更时刷新上下文 key 口径"""
-        self._refresh_user_global_context()
+    def _apply_user_global_context(self, _value: Any = None) -> None:
+        """按 model.connect.user_global_context 刷新上下文 key 口径（同时充当变更回调）"""
+        if self._config is not None:
+            self.user_global_context = self._config.model.connect.user_global_context
 
     async def cleanup(self) -> None:
         """清理：注销上下文处理器,并对剩余上下文做最终落盘"""

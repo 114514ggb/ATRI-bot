@@ -538,17 +538,6 @@ class Context():
         """
         return count_estimate_tokens(self.get_messages())
 
-    def snapshot(self) -> Context:
-        """返回一个用于单轮请求的工作副本"""
-        return Context(
-            messages=list(self.messages),
-            user_max_record=self.user_max_record,
-            user_max_token=self.user_max_token,
-            play_role=self.play_role,
-            static_prompt=self.static_prompt,
-            total_tokens=self.total_tokens,
-        )
-
 
 @dataclass(slots=True)
 class ContextDeque:

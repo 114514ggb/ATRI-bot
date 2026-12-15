@@ -218,16 +218,12 @@ class ChatBasics(ABC):
             audio_sense=self.audio_sense,
             video_sense=self.video_sense,
         )
-        self._on_model_config_applied()
         self.log.info(f"聊天模型已就绪（{self._model_scope}: {supplier_name} / {model_name}）")
         return True
 
     def _on_model_config_changed(self, _value: Any) -> None:
         """`model` 配置段变更回调：热切换模型与请求模板"""
         self._apply_model_config()
-
-    def _on_model_config_applied(self) -> None:
-        """模型配置生效后的子类扩展钩子"""
 
     @abstractmethod
     async def step(self) -> None:
@@ -281,8 +277,8 @@ class ChatBasics(ABC):
             response: 本轮响应
             turn: 本轮句柄，被抢占的轮次不写回
         """
-        if not self._is_turn_current(turn):
-            self.log.info("本轮已被同上下文的新消息抢占，跳过写回上下文")
+        if not self.chat_manager.turns.is_current(turn):
+            #发送/收尾期间可能已被同上下文的新消息抢占，此时不写回
             return
         async with shared.async_lock:
             shared.add_user_message(user_message)
@@ -292,12 +288,56 @@ class ChatBasics(ABC):
                 if message.get("role") in ("assistant", "tool")
             ]))
 
+    async def _finish_turn(
+        self,
+        handle: TurnHandle,
+        *,
+        shared_context: Context,
+        response: GenerationResponse,
+        event: MessageEventEnvelope,
+        uid: str,
+        dispatch_state: _ActionDispatchState,
+        done_label: str,
+    ) -> None:
+        """轮次收尾：发送门校验 → 兜底分发 → 写回上下文 → 记账与总结
 
-    def _is_turn_current(self, handle: TurnHandle | None) -> bool:
-        """发送门：本轮是否仍是该上下文的有效轮次"""
-        if handle is None:
-            return True
-        return self.chat_manager.turns.is_current(handle)
+        Args:
+            handle: 本轮句柄
+            shared_context: 共享上下文
+            response: 本轮响应
+            event: 触发本轮的事件（记账用其 user_id/group_id）
+            uid: 本轮唯一标识
+            dispatch_state: 按步分发进度
+            done_label: 结束日志的文案
+        """
+        if not self.chat_manager.turns.is_current(handle):
+            self.log.info(f"[{uid}]轮次已被抢占，放弃本轮发送与写回")
+            return
+
+        await self._finalize_response_actions(response, event, uid, dispatch_state)
+        await self._commit_turn(
+            shared_context,
+            user_message=handle.user_message,
+            response=response,
+            turn=handle,
+        )
+
+        if response.reasoning_content:
+            self.log.info(f"[{uid}]推理内容:\n{''.join(response.reasoning_content)}")
+
+        self.log.info(f"[{uid}]{done_label}")
+
+        user_id = event.user_id
+        group_id = event.group_id
+        await self._after_turn_usage(
+            shared_context=shared_context,
+            response=response,
+            uid=uid,
+            user_id=user_id,
+            group_id=group_id,
+            user_label=f"user:{user_id}" if user_id else f"group:{group_id}",
+            turn=handle,
+        )
 
     async def _after_turn_usage(
         self,
@@ -337,7 +377,7 @@ class ChatBasics(ABC):
             except Exception as e:
                 self.log.error(f"[{uid}]记录token使用失败: {e}")
 
-        if not self._is_turn_current(turn):
+        if not self.chat_manager.turns.is_current(turn):
             #被抢占的轮次不更新共享上下文（不裁剪也不总结）
             return
 
@@ -515,12 +555,11 @@ class ChatBasics(ABC):
             return
 
         turn = dispatch_state.turn if dispatch_state is not None else None
-        if not self._is_turn_current(turn):
+        if not self.chat_manager.turns.is_current(turn):
             #发送门：本轮已被同上下文的新消息抢占，旧轮次的后续步骤不再对外发送
             self.log.info(f"[{uid}]第{summary.step_index}步属于被抢占的轮次，跳过发送")
             return
 
-        #发送门校验
         event.set_extra("chat_turn", turn)
 
         executed = False
@@ -544,13 +583,12 @@ class ChatBasics(ABC):
         dispatch_state: _ActionDispatchState | None = None,
     ) -> None:
         """没有任何一步解析出有效 action 时提示原文"""
-        if dispatch_state is not None and not self._is_turn_current(dispatch_state.turn):
-            # self.log.info(f"[{uid}]轮次已被抢占，跳过无法解析兜底消息")
+        if not self.chat_manager.turns.is_current(
+            dispatch_state.turn if dispatch_state else None
+        ):
             return
 
-        executed = dispatch_state.executed if dispatch_state else False
-
-        if not executed:
+        if not (dispatch_state and dispatch_state.executed):
             await self._send_unparseable_fallback(uid, event, "".join(response.reply_text))
 
     async def _send_unparseable_fallback(
@@ -1103,13 +1141,6 @@ class GroupChat(ChatBasics):
         self._tool_preset_name = "group_chat"
         self._tool_chat_type = "group"
 
-    def _on_model_config_applied(self) -> None:
-        """决定群聊取用的上下文与请求 user_id 维度"""
-        self._user_global_context: bool = bool(self.config.model.connect.user_global_context)
-        if self._user_global_context:
-            self.get_context = lambda group_id,user_id : self.chat_manager.get_private_context(user_id)
-        else:
-            self.get_context = lambda group_id,user_id : self.chat_manager.get_group_context(group_id)
 
     async def step(
         self,
@@ -1120,7 +1151,7 @@ class GroupChat(ChatBasics):
         """群聊天用的json处理版的加强版本,会携带消息中图片的位置信息
 
         同一上下文的新消息会抢占本轮：旧轮次在轮次边界退出并放弃提交，
-        已完成的工具结果通过 ``inherited_tools`` 交给后面接管的那一轮。
+        已完成的步骤通过 ``TurnHandle.incremental_messages`` 交给后面接管的那一轮。
         """
         user_id = event.user_id
         uid: str = uuid.uuid4().hex
@@ -1184,7 +1215,7 @@ class GroupChat(ChatBasics):
             messages=shared_context.get_messages(inject_text=self._build_static_system_prompt()),
             message_data=event,
             tool_json=round_toolset,
-            user_id=derive_chat_api_user_id(group_id, user_id, self._user_global_context),
+            user_id=derive_chat_api_user_id(group_id, user_id, self.chat_manager.user_global_context),
             preempt=handle.preempt,
         )
         
@@ -1207,32 +1238,14 @@ class GroupChat(ChatBasics):
 
         self.log.info(f"[{uid}]模型返回json_list:\n{"".join(response.reply_text)}")
 
-        if not self._is_turn_current(handle):
-            self.log.info(f"[{uid}]轮次已被抢占，放弃本轮发送与写回")
-            return
-
-        await self._finalize_response_actions(response, event, uid, dispatch_state)
-
-        await self._commit_turn(
-            shared_context,
-            user_message=handle.user_message,
-            response=response,
-            turn=handle,
-        )
-        
-        if response.reasoning_content:
-            self.log.info(f"[{uid}]推理内容:\n{"".join(response.reasoning_content)}")
-        
-        self.log.info(f"[{uid}]结束json处理!")
-        
-        await self._after_turn_usage(
+        await self._finish_turn(
+            handle,
             shared_context=shared_context,
             response=response,
+            event=event,
             uid=uid,
-            user_id=event.user_id,
-            group_id=event.group_id,
-            user_label=f"user:{user_id}",
-            turn=handle,
+            dispatch_state=dispatch_state,
+            done_label="结束json处理!",
         )
 
     async def trigger_internal_thought(
@@ -1332,7 +1345,7 @@ class GroupChat(ChatBasics):
             messages=shared_context.get_messages(inject_text=self._build_static_system_prompt()),
             message_data=event,
             tool_json=round_toolset,
-            user_id=derive_chat_api_user_id(group_id, user_id, self._user_global_context),
+            user_id=derive_chat_api_user_id(group_id, user_id, self.chat_manager.user_global_context),
             preempt=handle.preempt,
         )
         
@@ -1347,32 +1360,14 @@ class GroupChat(ChatBasics):
 
         self.log.info(f"[{uid}]模型返回json_list:\n{"".join(response.reply_text)}")
 
-        if not self._is_turn_current(handle):
-            self.log.info(f"[{uid}]轮次已被抢占，放弃本轮发送与写回")
-            return
-
-        await self._finalize_response_actions(response, event, uid, dispatch_state)
-
-        await self._commit_turn(
-            shared_context,
-            user_message=handle.user_message,
-            response=response,
-            turn=handle,
-        )
-        
-        if response.reasoning_content:
-            self.log.info(f"[{uid}]推理内容:\n{"".join(response.reasoning_content)}")
-        
-        self.log.info(f"[{uid}]结束json处理!")
-        
-        await self._after_turn_usage(
+        await self._finish_turn(
+            handle,
             shared_context=shared_context,
             response=response,
+            event=event,
             uid=uid,
-            user_id=user_id,
-            group_id=group_id,
-            user_label=f"user:{user_id}" if user_id else f"group:{group_id}",
-            turn=handle,
+            dispatch_state=dispatch_state,
+            done_label="结束json处理!",
         )
 
     
@@ -1441,7 +1436,7 @@ class GroupChat(ChatBasics):
             return
 
         #发送门：本轮已被同上下文的新消息抢占，旧轮次不再发言
-        if not self._is_turn_current(event.get_extra("chat_turn")):
+        if not self.chat_manager.turns.is_current(event.get_extra("chat_turn")):
             self.log.info("本轮已被同上下文的新消息抢占，跳过发送")
             return
 
@@ -1458,16 +1453,14 @@ class GroupChat(ChatBasics):
         )
 
     async def get_chat_context(self, group_id:int, user_id:int)->Context:
-        """获取需要的聊天
+        """获取群聊场景应使用的共享上下文
 
-        Args:
-            group_id (int): 群号
-            user_id (int): 用户id
-
-        Returns:
-            Context: 上下文
+        与 ``ChatManager.context_key`` 同口径：``user_global_context`` 为真时
+        群聊复用该用户的私聊上下文，否则用群聊独占上下文。
         """
-        return (await self.get_context(group_id,user_id)).chat_context
+        if self.chat_manager.user_global_context:
+            return (await self.chat_manager.get_private_context(user_id)).chat_context
+        return (await self.chat_manager.get_group_context(group_id)).chat_context
     
     async def send_reply_message_separator(
         self,
@@ -1558,7 +1551,7 @@ class PrivateChat(ChatBasics):
         """私聊 LLM 处理全流程
 
         同一用户的新消息会抢占本轮：旧轮次在轮次边界退出并放弃提交，
-        已完成的工具结果通过 ``inherited_tools`` 交给后面接管的那一轮。
+        已完成的步骤通过 ``TurnHandle.incremental_messages`` 交给后面接管的那一轮。
 
         Args:
             events: 聚合窗口输出的一批私聊消息(同一用户,按时间升序)
@@ -1658,32 +1651,14 @@ class PrivateChat(ChatBasics):
 
         self.log.info(f"[{uid}]私聊模型返回json_list:\n{''.join(response.reply_text)}")
 
-        if not self._is_turn_current(handle):
-            self.log.info(f"[{uid}]轮次已被抢占，放弃本轮发送与写回")
-            return
-
-        await self._finalize_response_actions(response, latest, uid, dispatch_state)
-
-        await self._commit_turn(
-            shared_context,
-            user_message=handle.user_message,
-            response=response,
-            turn=handle,
-        )
-
-        if response.reasoning_content:
-            self.log.info(f"[{uid}]推理内容:\n{''.join(response.reasoning_content)}")
-
-        self.log.info(f"[{uid}]私聊json处理结束!")
-
-        await self._after_turn_usage(
+        await self._finish_turn(
+            handle,
             shared_context=shared_context,
             response=response,
+            event=latest,
             uid=uid,
-            user_id=latest.user_id,
-            group_id=latest.group_id,
-            user_label=f"user:{user_id}",
-            turn=handle,
+            dispatch_state=dispatch_state,
+            done_label="私聊json处理结束!",
         )
 
     @staticmethod
@@ -1784,32 +1759,14 @@ class PrivateChat(ChatBasics):
 
         self.log.info(f"[{uid}]私聊内部触发模型返回json_list:\n{''.join(response.reply_text)}")
 
-        if not self._is_turn_current(handle):
-            self.log.info(f"[{uid}]轮次已被抢占，放弃本轮发送与写回")
-            return
-
-        await self._finalize_response_actions(response, event, uid, dispatch_state)
-
-        await self._commit_turn(
-            shared_context,
-            user_message=handle.user_message,
-            response=response,
-            turn=handle,
-        )
-
-        if response.reasoning_content:
-            self.log.info(f"[{uid}]推理内容:\n{''.join(response.reasoning_content)}")
-
-        self.log.info(f"[{uid}]私聊内部触发思考结束!")
-
-        await self._after_turn_usage(
+        await self._finish_turn(
+            handle,
             shared_context=shared_context,
             response=response,
+            event=event,
             uid=uid,
-            user_id=user_id,
-            group_id=event.group_id,
-            user_label=f"user:{user_id}",
-            turn=handle,
+            dispatch_state=dispatch_state,
+            done_label="私聊内部触发思考结束!",
         )
 
     async def prompt_structure(
@@ -1898,7 +1855,7 @@ class PrivateChat(ChatBasics):
         """发送消息决定"""
         self.log.info(f"私聊LLM决定回复 理由:{response_json.get('reason')}")
 
-        if not self._is_turn_current(event.get_extra("chat_turn")):
+        if not self.chat_manager.turns.is_current(event.get_extra("chat_turn")):
             # self.log.info("本轮已被同一用户的新消息抢占，跳过发送")
             return
 

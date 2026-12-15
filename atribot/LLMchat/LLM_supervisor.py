@@ -357,10 +357,8 @@ class LLMCoordinator():
         try:
             async for event in self._run_rounds(state):
                 yield event
-        except TurnPreempted:
-            #触发抢占
-            raise
-        except LLMSRequestFailed:
+        except (TurnPreempted, LLMSRequestFailed):
+            #抢占与请求失败都带上已产出的部分结果，交由上层决定是否续接
             raise
         except Exception as e:
             await fire_hooks(request.hooks, self.log, "on_error", request, e)

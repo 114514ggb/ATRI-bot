@@ -9,7 +9,6 @@ LLM 的 tool call 消息有严格配对要求：一条 ``assistant(tool_calls)``
 """
 
 from logging import Logger
-from typing import Any
 
 from atribot.core.type.llm_message_types import ChatMessages
 
@@ -40,23 +39,12 @@ def has_completed_steps(messages: ChatMessages) -> bool:
     return any(message.get("role") == "assistant" for message in messages)
 
 
-def merge_user_content(base: Any, extra: Any) -> Any:
-    """把 ``extra`` 的内容片段追加到 ``base`` 后面（纯文本用空行连接）
-
-    多模态片段原样保留，只在原有片段之后追加，不做替换或降级。
-    """
-    if isinstance(base, str) and isinstance(extra, str):
-        return f"{base}\n\n{extra}" if base else extra
-    base_parts = base if isinstance(base, list) else [{"type": "text", "text": str(base or "")}]
-    extra_parts = extra if isinstance(extra, list) else [{"type": "text", "text": str(extra or "")}]
-    return [*base_parts, *extra_parts]
-
-
 def merge_boundary_user_turns(base: ChatMessages, extra: ChatMessages) -> ChatMessages:
     """只合并 ``base`` 末尾与 ``extra`` 开头相接的两条 ``user`` 消息
 
     拼接继承的增量上下文与本轮提示时，被抢占轮次留下的 ``user`` turn 会紧挨着
-    本轮 ``user`` 提示，这里把它们合成一条（内容前后相接），其它位置保持原样。
+    本轮 ``user`` 提示，这里把它们合成一条（内容前后相接，多模态片段原样追加、
+    不做替换或降级），其它位置保持原样。
 
     Args:
         base: 前段消息（继承的增量上下文）
@@ -65,14 +53,24 @@ def merge_boundary_user_turns(base: ChatMessages, extra: ChatMessages) -> ChatMe
     Returns:
         ChatMessages: 拼接后的列表
     """
-    if not base or not extra:
+    if (
+        not base
+        or not extra
+        or base[-1].get("role") != "user"
+        or extra[0].get("role") != "user"
+    ):
         return [*base, *extra]
-    if base[-1].get("role") != "user" or extra[0].get("role") != "user":
-        return [*base, *extra]
-    merged = {
-        **base[-1],
-        "content": merge_user_content(base[-1].get("content"), extra[0].get("content")),
-    }
+
+    head = base[-1].get("content")
+    tail = extra[0].get("content")
+    if isinstance(head, str) and isinstance(tail, str):
+        content = f"{head}\n\n{tail}" if head else tail
+    else:
+        head_parts = head if isinstance(head, list) else [{"type": "text", "text": str(head or "")}]
+        tail_parts = tail if isinstance(tail, list) else [{"type": "text", "text": str(tail or "")}]
+        content = [*head_parts, *tail_parts]
+
+    merged = {**base[-1], "content": content}
     return [*base[:-1], merged, *extra[1:]]
 
 
