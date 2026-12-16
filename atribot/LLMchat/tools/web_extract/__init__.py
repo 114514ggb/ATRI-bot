@@ -47,7 +47,8 @@ tool_json = {
             "description": "The output format of the extracted content. Markdown is recommended for LLMs",
             "default": "markdown"
         }
-    }
+    },
+    "required": ["urls"],
 }
 
 

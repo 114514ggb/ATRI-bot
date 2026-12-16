@@ -13,7 +13,8 @@ tool_json = {
             "type": "integer",
             "description": "禁言时间单位秒,取值范围0~2591999,0就是解禁",
         },
-    }
+    },
+    "required": ["user_id", "duration"],
 }
 
 

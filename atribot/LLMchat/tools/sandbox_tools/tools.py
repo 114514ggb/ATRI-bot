@@ -210,10 +210,10 @@ async def read_multimodal_content(path: str, message_data: atriMessageEvent) -> 
 
 
 SANDBOX_TOOL_SPECS: list[tuple[str, Any, dict, dict]] = [
-    ("run_python_code", run_python_code, _RUN_PYTHON_CODE_PROPERTIES, {}),
+    ("run_python_code", run_python_code, _RUN_PYTHON_CODE_PROPERTIES, {"required": ["code"]}),
     ("run_command", run_command, _RUN_COMMAND_PROPERTIES, {"required": ["command"]}),
-    ("send_file", send_file, _SEND_FILE_PROPERTIES, {}),
-    ("add_file", add_file, _ADD_FILE_PROPERTIES, {}),
+    ("send_file", send_file, _SEND_FILE_PROPERTIES, {"required": ["path"]}),
+    ("add_file", add_file, _ADD_FILE_PROPERTIES, {"required": ["file_name"]}),
     (
         "read_multimodal_content",
         read_multimodal_content,

@@ -111,6 +111,7 @@ async def main(url: str, message_data: atriMessageEvent) -> str:
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
+| `required` | 无 | 必填参数名列表（如 `["query"]`），会写入 `parameters.required` |
 | `chat_scope` | `"both"` | `"group"` / `"private"` / `"both"`，按会话类型过滤可见性 |
 | `active` | `True` | 设为 `False` 则不进入 schema，模型看不到 |
 | `concurrent` | `False` | 标记可并行执行（批量执行引擎用） |

@@ -10,7 +10,8 @@ tool_json = {
             "type": "string",
             "description": "qq_id,QQ号",
         }
-    }
+    },
+    "required": ["qq_id"],
 }
 
 

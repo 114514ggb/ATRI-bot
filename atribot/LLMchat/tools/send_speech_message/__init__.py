@@ -26,7 +26,8 @@ tool_json = {
             "description": "语速,取值范围0.6~1.65",
             "default": 0.9
         }
-    }
+    },
+    "required": ["text"],
 }
 
 async def main(text: str, message_data: atriMessageEvent, emotion: str = _DEFAULT_EMOTION, speed: float | str = 0.9) -> str:
