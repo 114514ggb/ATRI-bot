@@ -821,7 +821,7 @@ async def _measure_basic_ops(
         counter[0] += 1
         async with db:
             return await db.execute_with_pool(
-                "INSERT INTO token_statistics (group_id, model, prompt_tokens, completion_tokens, total_tokens) "
+                "INSERT INTO token_statistics (group_id, model, prompt_tokens, completion_tokens, cache_hit_tokens) "
                 "VALUES ($1, $2, $3, $4, $5)",
                 (group_id, "bench-model", 100, 50, 150),
             )

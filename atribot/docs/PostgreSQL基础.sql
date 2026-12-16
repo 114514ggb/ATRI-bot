@@ -25,9 +25,8 @@
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pgroonga;
 
--- 向量索引配置
-ALTER SYSTEM SET hnsw.ef_search = 100;
--- SELECT pg_reload_conf();
+ALTER DATABASE atri SET random_page_cost = 1.1; -- SSD 代价模型，机械硬盘用默认的4.0即可
+ALTER DATABASE atri SET hnsw.ef_search = 40; 
 
 /* ==========================================================================
    1. 清理与枚举定义
@@ -190,7 +189,7 @@ CREATE TABLE IF NOT EXISTS token_statistics (
     model VARCHAR(255),
     prompt_tokens INT DEFAULT 0,
     completion_tokens INT DEFAULT 0,
-    total_tokens INT DEFAULT 0,
+    cache_hit_tokens INT DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (user_id) REFERENCES users(user_id)
         ON DELETE CASCADE ON UPDATE CASCADE,

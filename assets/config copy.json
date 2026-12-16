@@ -182,6 +182,7 @@
                 "set_group_ban",
                 "send_file",
                 "add_file",
+                "read_multimodal_content",
                 "send_image_message",
                 "send_speech_message",
                 "schedule_self_trigger"
@@ -198,6 +199,7 @@
             "run_command",
             "send_file",
             "add_file",
+            "read_multimodal_content",
             "get_user_info",
             "memory_search",
             "web_search",
@@ -217,6 +219,7 @@
                 "memory_storage",
                 "send_file",
                 "add_file",
+                "read_multimodal_content",
                 "send_image_message",
                 "send_speech_message",
                 "sub_agent",

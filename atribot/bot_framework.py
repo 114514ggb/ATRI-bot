@@ -35,7 +35,7 @@ from atribot.LLMchat.model_api.ai_connection_manager import LLMConnectionManager
 from atribot.LLMchat.private_chat_trigger import privateChatTrigger
 from atribot.LLMchat.sandbox.factory import create_sandbox, resolve_sandbox_config
 from atribot.LLMchat.skills.skills_manager import SkillsManager
-from atribot.LLMchat.token_manage import TokenManager
+from atribot.LLMchat.token.token_manage import TokenManager
 from atribot.plugins.manager import PluginManager
 
 

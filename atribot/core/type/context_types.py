@@ -1,4 +1,5 @@
 import asyncio
+import copy
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Deque, Iterable
@@ -342,7 +343,7 @@ class Context():
     """原始的上下文"""
     user_max_record: int = 20
     """user最多消息条数限制"""
-    user_max_token: int = 40000 #一般模型的上下文是128K的token
+    user_max_token: int = 50000 #一般模型的上下文是128K的token
     """user消息token限制"""
     play_role:str = ""
     """模型人物提示词"""
@@ -484,7 +485,7 @@ class Context():
         """添加工具消息"""
         self.messages.append({
             "role": "tool",
-            "name": name,
+            # "name": name, #暂时不需要这个参数了,有一家的模型不要这个参数
             "tool_call_id": tool_call_id,
             "content": content#纯文本(str)或多模态内容列表(list)
         })
@@ -520,7 +521,6 @@ class Context():
             if last_user_index != -1:
                 kept_messages = kept_messages[last_user_index:]
             else:
-                import copy
                 removed_messages = copy.copy(self.messages)
                 self.messages.clear()
                 return removed_messages

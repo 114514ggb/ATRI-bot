@@ -8,7 +8,8 @@ tool_json = {
             "type": "string",
             "description": "url链接",
         }
-    }
+    },
+    "required": ["url"],
 }
 
 async def main(url: str, message_data: atriMessageEvent) -> str:

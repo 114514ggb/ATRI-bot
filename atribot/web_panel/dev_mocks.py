@@ -61,7 +61,7 @@ class MockDatabase:
         "message": [("sole_id", "bigserial", "NO", "nextval('message_sole_id_seq'::regclass)"), ("message_id", "int8", "NO", None), ("user_id", "int8", "NO", None), ("group_id", "int8", "YES", None), ("time", "int8", "NO", None), ("message_content", "text", "YES", None)],
         "atri_memory": [("memory_id", "bigserial", "NO", "nextval('atri_memory_memory_id_seq'::regclass)"), ("user_id", "int8", "YES", None), ("group_id", "int8", "YES", None), ("event_time", "timestamp", "NO", None), ("event", "text", "NO", None), ("event_vector", "vector", "YES", None), ("category", "memory_category", "NO", None), ("importance", "int4", "NO", None), ("credibility", "int4", "NO", None), ("access_count", "int4", "YES", "0"), ("last_accessed", "timestamp", "YES", None)],
         "chat_context": [("context_id", "bigserial", "NO", "nextval('chat_context_context_id_seq'::regclass)"), ("user_id", "int8", "YES", None), ("group_id", "int8", "YES", None), ("context_data", "jsonb", "YES", None), ("total_tokens", "int4", "YES", None), ("play_role", "varchar", "YES", None), ("last_updated", "timestamp", "YES", None)],
-        "token_statistics": [("id", "bigserial", "NO", "nextval('token_statistics_id_seq'::regclass)"), ("user_id", "int8", "YES", None), ("group_id", "int8", "YES", None), ("model", "varchar", "YES", None), ("prompt_tokens", "int4", "YES", None), ("completion_tokens", "int4", "YES", None), ("total_tokens", "int4", "YES", None), ("created_at", "timestamp", "YES", "CURRENT_TIMESTAMP")],
+        "token_statistics": [("id", "bigserial", "NO", "nextval('token_statistics_id_seq'::regclass)"), ("user_id", "int8", "YES", None), ("group_id", "int8", "YES", None), ("model", "varchar", "YES", None), ("prompt_tokens", "int4", "YES", None), ("completion_tokens", "int4", "YES", None), ("cache_hit_tokens", "int4", "YES", None), ("created_at", "timestamp", "YES", "CURRENT_TIMESTAMP")],
     }
     _CONSTRAINTS = {
         "users": [("users_pkey", "p", "PRIMARY KEY (user_id)")],
@@ -127,7 +127,7 @@ class MockDatabase:
         table = next((t for t in ("user_group", "users", "message", "atri_memory") if f"from {t}" in s), None)
         if table is None and "token_statistics" in s:
             if "group by" in s:  # 按天明细
-                return [{"date": f"09-{7 + i}", "daily_total": 52800 - i * 6100} for i in range(7)]
+                return [{"date": f"09-{7 + i}", "total": 52800 - i * 6100} for i in range(7)]
             return [{"c": 52800}]  # 今日汇总
         if table is None:
             return []
@@ -550,7 +550,7 @@ class _MockStreamingApi:
                 {"index": 0, "id": "call_dev_1", "type": "function",
                  "function": {"name": "web_search", "arguments": "{\"query\": \"ATRI webui \u6f14\u793a\"}"}}
             ]}}]}
-            yield {"choices": [{"delta": {}}], "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}}
+            yield {"choices": [{"delta": {}}], "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150, "prompt_tokens_details": {"cached_tokens": 60}}}
         else:
             for piece in [
                 "这是**开发模式**的模拟回复。\n\n",
@@ -561,7 +561,7 @@ class _MockStreamingApi:
             ]:
                 yield {"choices": [{"delta": {"content": piece}}]}
                 await asyncio.sleep(0.12)
-            yield {"choices": [{"delta": {}}], "usage": {"prompt_tokens": 200, "completion_tokens": 80, "total_tokens": 280}}
+            yield {"choices": [{"delta": {}}], "usage": {"prompt_tokens": 200, "completion_tokens": 80, "total_tokens": 280, "prompt_tokens_details": {"cached_tokens": 90}}}
 
 
 def make_llm_supplier_mock():

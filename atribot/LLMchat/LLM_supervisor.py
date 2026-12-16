@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from dataclasses import dataclass, field
@@ -27,29 +28,30 @@ from atribot.LLMchat.agent.runners.response import (
     tool_call_result,
 )
 from atribot.LLMchat.agent.runners.stream_events import StreamAccumulator
+from atribot.LLMchat.context_hygiene import has_completed_steps, sanitize_tool_messages
 from atribot.LLMchat.hooks import BaseLLMHooks, fire_hooks
 from atribot.LLMchat.MCP.tool_calls import ToolCalls
 from atribot.LLMchat.MCP.tool_model import ToolSet
 from atribot.LLMchat.MCP.tool_repeat_guard import ToolRepeatGuard, append_hint_to_output
+from atribot.LLMchat.media_context import summarize_tool_result
 from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.model_api.ai_connection_manager import LLMConnectionManager
-from atribot.LLMchat.model_api.llm_types import ChatCompletion
+from atribot.LLMchat.model_api.llm_types import ChatCompletion, Usage
 from atribot.LLMchat.model_api.model_api_basics import model_api_basics
+from atribot.LLMchat.token.usage_utils import accumulate_usage, normalize_usage
+from atribot.LLMchat.turn_manager import TurnPreempted
 
-_MAX_TOOL_ROUNDS = 10
+_MAX_TOOL_ROUNDS = 15
 """工具调用最大轮数，防止无限循环"""
 
-_MAX_EMPTY_RETRIES = 5
+_MAX_EMPTY_RETRIES = 3
 """空响应重试上限"""
 
-_MAX_STREAM_RESUMES = 5
-"""流式中断后的续写上限"""
+_MAX_STREAM_RESUMES = 3
+"""流式中断后整轮重试的上限"""
 
 _TOOL_OUTPUT_LIMIT = 20000
 """工具返回结果的截断长度"""
-
-_CONTINUE_PROMPT = "上一条回复在传输中断处被截断，请紧接着继续输出剩余部分，不要重复已输出的内容"
-"""流式中断续写时追加的指令"""
 
 
 @dataclass(slots=True)
@@ -64,17 +66,10 @@ class GenerationResponse():
     """未合并模型回复的文本"""
     reasoning_content: list[str] = field(default_factory=list)
     """未合并的推理模型的思考过程"""
-    metadata: dict[str, Any] = field(default_factory=dict)
-    """可选的额外数据,如果有值可能包含:
-        {
-            'prompt_tokens': 358,
-            'completion_tokens': 78,
-            'total_tokens': 436,
-            'prompt_tokens_details': {'cached_tokens': 320},
-            'prompt_cache_hit_tokens': 320,
-            'prompt_cache_miss_tokens': 38
-        }
-    """
+    metadata: Usage = field(default_factory=dict)
+    """最近一轮的用量信息（兼容字段）"""
+    total_usage: dict[str, Any] = field(default_factory=dict)
+    """本次生成内所有已完成轮次的累计用量"""
     
     
 @dataclass(slots=True)
@@ -119,6 +114,8 @@ class GenerationRequest():
     """请求体中的 user_id,用于供应商侧的内容安全 / KVCache / 调度隔离"""
     hooks: list[BaseLLMHooks] = field(default_factory=list)
     """生命周期钩子(见 atribot.LLMchat.hooks.BaseLLMHooks)"""
+    preempt: asyncio.Event | None = None
+    """抢占标志：置位后本轮在下一个轮次边界退出"""
 
 @dataclass(slots=True)
 class GenerationRequestSimplify():
@@ -156,6 +153,8 @@ class GenerationRequestSimplify():
     """请求体中的 user_id,用于供应商侧的内容安全 / KVCache / 调度隔离"""
     hooks: list[BaseLLMHooks] = field(default_factory=list)
     """生命周期钩子(见 atribot.LLMchat.hooks.BaseLLMHooks)"""
+    preempt: asyncio.Event | None = None
+    """抢占标志：置位后本轮在下一个轮次边界退出"""
 
 class LLMSRequestFailed(Exception):
     """LLM请求失败异常
@@ -211,13 +210,21 @@ class _RunState:
     def __init__(self, request: GenerationRequest | GenerationRequestSimplify) -> None:
         self.request = request
         self.history: Context = Context(messages=list(request.increment_messages or []))
-        """本轮新增的上下文(increment + assistant/tool)"""
+        """新增的上下文"""
         self.reply_text: list[str] = []
         """每轮一段的回复文本"""
         self.reasoning_content: list[str] = []
         """每轮一段的思考过程"""
         self.metadata: dict[str, Any] = {}
         """最近一次用量信息"""
+        self.total_usage: dict[str, Any] = {}
+        """所有已完成轮次的累计用量"""
+        if self.request.generation_response is not None:
+            inherited = (
+                self.request.generation_response.total_usage
+                or self.request.generation_response.metadata
+            )
+            self.total_usage = normalize_usage(inherited)
         self.model_api: model_api_basics | None = None
         self.step_index: int = 0
         self.repeat_guard: ToolRepeatGuard = ToolRepeatGuard()
@@ -240,18 +247,7 @@ class _RunState:
             self.reply_text.append(content)
         if self.round_usage:
             self.metadata = self.round_usage
-
-    def absorb(self, accumulator: StreamAccumulator) -> None:
-        """把流式中断前已产出的内容并入结果，作为上层续写的起点"""
-        if not accumulator.content:
-            return
-        self.reply_text.append(accumulator.content)
-        if accumulator.reasoning_content:
-            self.reasoning_content.append(accumulator.reasoning_content)
-        self.history.add_assistant_message(
-            accumulator.content,
-            reasoning_content=accumulator.reasoning_content or None,
-        )
+            self.total_usage = accumulate_usage(self.total_usage, self.round_usage)
 
     def build_response(self) -> GenerationResponse:
         """构建最终响应"""
@@ -261,6 +257,7 @@ class _RunState:
             reply_text=self.reply_text,
             reasoning_content=self.reasoning_content,
             metadata=self.metadata,
+            total_usage=self.total_usage,
         )
 
     def snapshot(self, accumulator: StreamAccumulator | None = None) -> GenerationResponse:
@@ -281,6 +278,7 @@ class _RunState:
             reply_text=reply_text,
             reasoning_content=reasoning_content,
             metadata=self.metadata,
+            total_usage=self.total_usage,
         )
 
 
@@ -292,10 +290,6 @@ class LLMCoordinator():
         self.tool_management: ToolCalls = container.get_by_type(ToolCalls)
         self.log: Logger = container.get_by_type(Logger).getChild("LLMCoord")
         self._media_processor: MediaProcessor = container.get_by_type(MediaProcessor)
-        
-    # ------------------------------------------------------------------
-    # 公共入口
-    # ------------------------------------------------------------------
 
     async def step(self, request: GenerationRequest) -> GenerationResponse:
         """``GenerationRequest`` 的兼容入口(非流式，返回完整响应)
@@ -377,7 +371,8 @@ class LLMCoordinator():
         try:
             async for event in self._run_rounds(state):
                 yield event
-        except LLMSRequestFailed:
+        except (TurnPreempted, LLMSRequestFailed):
+            #抢占与请求失败都带上已产出的部分结果，交由上层决定是否续接
             raise
         except Exception as e:
             await fire_hooks(request.hooks, self.log, "on_error", request, e)
@@ -387,8 +382,18 @@ class LLMCoordinator():
         await fire_hooks(request.hooks, self.log, "after_run", request, response)
         yield generation_completed(response)
 
+    def _check_preempt(self, state: _RunState) -> None:
+        """在轮次边界检查抢占标志
+
+        Raises:
+            TurnPreempted: 已被同一上下文的新轮次抢占，携带已产出的响应
+        """
+        preempt = state.request.preempt
+        if preempt is not None and preempt.is_set():
+            raise TurnPreempted(state.build_response())
+
     async def _run_rounds(
-        self, state: "_RunState"
+        self, state: _RunState
     ) -> AsyncGenerator[AgentEvent, None]:
         """按轮次推进：请求 -> 工具调用 -> 下一轮，直到模型不再调用工具"""
         request = state.request
@@ -396,6 +401,11 @@ class LLMCoordinator():
         self._restore_resume(state)
 
         for round_index in range(_MAX_TOOL_ROUNDS):
+
+            state.step_index = round_index
+            
+            self._check_preempt(state)
+
             await fire_hooks(
                 request.hooks,
                 self.log,
@@ -405,7 +415,7 @@ class LLMCoordinator():
                 state.payload_messages(),
             )
 
-            async for event in self._request_round(state, round_index):
+            async for event in self._request_round(state):
                 yield event
 
             assistant_message = state.round_assistant_message
@@ -429,6 +439,7 @@ class LLMCoordinator():
             )
 
             if not tool_calls:
+                self._check_preempt(state)
                 state.history.add_assistant_message(
                     content=assistant_message.get("content") or "",
                     reasoning_content=assistant_message.get("reasoning_content"),
@@ -445,36 +456,40 @@ class LLMCoordinator():
             async for event in self._execute_tools(state, tool_calls):
                 yield event
 
+            self._check_preempt(state)
+
         self.log.warning(f"工具调用达到上限 {_MAX_TOOL_ROUNDS} 轮,强制结束")
 
     async def _request_round(
-        self, state: _RunState, round_index: int
+        self, state: _RunState
     ) -> AsyncGenerator[AgentEvent, None]:
         """发起一轮请求，流式/非流式自动分发"""
         if (state.request.parameter or {}).get("stream"):
-            async for event in self._stream_round(state, round_index):
+            async for event in self._stream_round(state):
                 yield event
             return
 
-        api_reply = await self._nonstream_round(state, round_index)
+        api_reply = await self._nonstream_round(state)
         choice = api_reply["choices"][0]
         state.round_assistant_message = choice["message"]
         state.round_usage = api_reply.get("usage") or {}
         state.round_finish_reason = choice.get("finish_reason")
 
     async def _stream_round(
-        self, state: "_RunState", round_index: int
+        self, state: _RunState
     ) -> AsyncGenerator[AgentEvent, None]:
-        """流式请求一轮，中断时按已输出内容续写"""
+        """流式请求一轮，中断时丢弃半截输出并整轮重试
+
+        中断时已流出的正文不保留、不作为下一轮的 assistant 前缀，
+        否则残缺内容会留在本轮临时上下文里，后续新消息复用时会接在
+        半截文本后面变成脏数据。
+        """
         request = state.request
         accumulator = StreamAccumulator(step_index=state.step_index)
-        extra_messages: list[dict[str, Any]] = []
         resume_count = 0
 
         while True:
-            payload = self._build_payload(
-                request, state.payload_messages(), extra_messages
-            )
+            payload = self._build_payload(request, state.payload_messages())
             payload["stream"] = True
             payload["model"] = request.model
 
@@ -485,10 +500,14 @@ class LLMCoordinator():
                 break
 
             except Exception as e:
-                dropped = accumulator.drop_incomplete_tool_calls()
-                if dropped:
+                if dropped := accumulator.drop_incomplete_tool_calls():
                     self.log.warning(
                         f"流式中断,丢弃 {len(dropped)} 个未完成的工具调用(不执行也不重试)"
+                    )
+
+                if accumulator.content:
+                    self.log.warning(
+                        f"流式中断,丢弃已输出的 {len(accumulator.content)} 字半截正文"
                     )
 
                 partial = state.snapshot(accumulator)
@@ -497,7 +516,6 @@ class LLMCoordinator():
                 )
 
                 if resume_count >= _MAX_STREAM_RESUMES:
-                    state.absorb(accumulator)
                     raise
 
                 resume_count += 1
@@ -505,26 +523,9 @@ class LLMCoordinator():
                     request.hooks, self.log, "on_retry", request, resume_count, e, partial
                 )
 
-                if not accumulator.has_output and not accumulator.tool_calls:
-                    #还没有任何可见输出，整轮重来
-                    self.log.warning(f"流式请求失败,重新请求(第 {resume_count} 次): {e}")
-                    accumulator = StreamAccumulator(step_index=state.step_index)
-                    extra_messages = []
-                    continue
-
-                #已有输出：把已输出内容作为助手前缀，让模型接着写
-                self.log.warning(
-                    f"流式中断,按已输出内容续写(第 {resume_count} 次): {e}"
-                )
-                prefix_content = accumulator.content
-                prefix_reasoning = accumulator.reasoning_content
-                extra_messages = []
-                if prefix := accumulator.prefix_message():
-                    extra_messages.append(prefix)
-                extra_messages.append({"role": "user", "content": _CONTINUE_PROMPT})
-
+                self.log.warning(f"流式请求失败,丢弃半截输出重新请求该轮(第 {resume_count} 次): {e}")
                 accumulator = StreamAccumulator(step_index=state.step_index)
-                accumulator.seed(prefix_content, prefix_reasoning)
+                continue
 
         if not accumulator.content and not accumulator.tool_calls:
             raise LLMSRequestFailed(
@@ -537,7 +538,7 @@ class LLMCoordinator():
         state.round_finish_reason = accumulator.finish_reason
 
     async def _nonstream_round(
-        self, state: "_RunState", round_index: int
+        self, state: _RunState
     ) -> ChatCompletion:
         """非流式请求一轮(含空响应 / 请求异常重试)"""
         request = state.request
@@ -591,9 +592,14 @@ class LLMCoordinator():
         )
 
     async def _execute_tools(
-        self, state: "_RunState", tool_calls: list[ToolCallDict]
+        self, state: _RunState, tool_calls: list[ToolCallDict]
     ) -> AsyncGenerator[AgentEvent, None]:
-        """执行一批工具调用，产出结果事件并把工具消息写入上下文"""
+        """执行一批工具调用，产出结果事件并把工具消息写入上下文
+
+        写入 history 是一次性完成的（整批工具消息先落地再逐条 yield 事件），
+        保证中断 / 取消时 history 里不会出现"assistant(tool_calls) 但只回了部分 tool"
+        这种非法结构
+        """
         request = state.request
 
         for tool_call in tool_calls:
@@ -624,6 +630,8 @@ class LLMCoordinator():
         }
         results.sort(key=lambda item: order.get(item.tool_call_id, len(order)))
 
+        outputs: list[tuple[str, str, CallToolResult | Any, bool]] = []
+
         for result in results:
             tool_name = result.tool_name
             tool_call_id = result.tool_call_id
@@ -634,32 +642,40 @@ class LLMCoordinator():
                 )
             elif isinstance(result.result, CallToolResult):
                 tool_output = await self._format_mcp_result_rich(
-                    result.result, request.visual_sense, request.audio_sense
+                    result.result,
+                    request.visual_sense,
+                    request.audio_sense,
+                    request.video_sense,
                 )
             else:
                 tool_output = str(result.result)
 
             tool_output = self._truncate_tool_output(tool_output)
 
-            # 命中重复调用提示时直接追加到工具结果尾部,不额外插入消息
+            # 命中重复调用提示时直接追加到工具结果尾部
             if tool_name and (hint := state.repeat_guard.observe(tool_name)):
                 tool_output = append_hint_to_output(tool_output, hint)
                 self.log.info(f"检测到连续重复工具调用: {tool_name}")
 
-            self.log.debug(f"工具调用输出:{tool_output}")
+            self.log.debug(f"工具调用输出:{summarize_tool_result(tool_output)}")
             await fire_hooks(
                 request.hooks, self.log, "on_tool_return", request, tool_name, tool_output
             )
 
+            outputs.append((tool_name, tool_call_id, tool_output, result.is_error))
+
+        #整批写入 history：与本轮的 assistant(tool_calls) 必定成对
+        for tool_name, tool_call_id, tool_output, _ in outputs:
+            state.history.add_tool_message(tool_name, tool_call_id, tool_output)
+
+        for tool_name, tool_call_id, tool_output, is_error in outputs:
             yield tool_call_result(
                 tool_name=tool_name,
                 tool_call_id=tool_call_id,
                 result=tool_output,
-                is_error=result.is_error,
+                is_error=is_error,
                 step_index=state.step_index,
             )
-
-            state.history.add_tool_message(tool_name, tool_call_id, tool_output)
 
     @staticmethod
     def _truncate_tool_output(tool_output: CallToolResult | Any) -> CallToolResult | Any:
@@ -672,20 +688,40 @@ class LLMCoordinator():
                     part["text"] = part["text"][:_TOOL_OUTPUT_LIMIT]
         return tool_output
 
-    def _restore_resume(self, state: "_RunState") -> None:
-        """把上次中断留下的上下文恢复到本轮"""
+    def _restore_resume(self, state: _RunState) -> None:
+        """把上次中断留下的消息整段恢复到本轮
+
+        直接复用 ``generation_response.messages``——上一轮实际发出请求时的
+        user turn 加上已完成的 assistant/tool 步骤，中间不做任何挑选或重建，
+        只做一次结构清洗（``sanitize_tool_messages``）：
+
+        - 残缺的工具调用步骤整步丢弃（缺 ``tool`` 回执）
+        - 末尾未完成的半截正文整条丢弃
+        - ``user`` turn 原样保留
+
+        因此不会另外拼一条 user 消息，也就不会出现连续两个 user，或
+        "继承来的回答所针对的提问"与"本轮提问"对不上的情况。
+        一个已完成步骤都没有时按全新请求处理。
+        """
         generation_response = state.request.generation_response
         if generation_response is None:
             return
 
-        self.log.debug("从中断继续请求!")
-        for msg in generation_response.messages:
-            if msg.get("role") in ("assistant", "tool"):
-                state.history.messages.append(msg)
+        restored = sanitize_tool_messages(
+            list(generation_response.messages),
+            self.log,
+            drop_partial_tail=True,
+        )
+        if not has_completed_steps(restored):
+            #没有可继承的步骤：按全新请求走完整提示
+            return
 
-        # 中断点是纯文本时追加续写指令(工具调用中断则最后一条是 tool，无需指令)
-        if state.history.messages and state.history.messages[-1].get("role") == "assistant":
-            state.history.messages.append({"role": "user", "content": _CONTINUE_PROMPT})
+        if not any(message.get("role") == "user" for message in restored):
+            #兜底：保证消息列表不以 assistant 开头
+            restored = [*(state.request.increment_messages or []), *restored]
+
+        self.log.debug(f"从中断继续请求: 继承 {len(restored)} 条消息")
+        state.history.messages = list(restored)
 
     def _resolve_model_api(
         self, request: GenerationRequest | GenerationRequestSimplify
@@ -802,6 +838,7 @@ class LLMCoordinator():
         result: CallToolResult,
         visual_sense: bool,
         audio_sense: bool = False,
+        video_sense: bool = False,
     ) -> ChatContent:
         """将 MCP 工具执行结果格式化，支持全类型 ContentBlock 多模态处理
 
@@ -809,27 +846,28 @@ class LLMCoordinator():
             result: MCP 工具返回值
             visual_sense: 当前模型是否支持图像输入
             audio_sense: 当前模型是否支持音频输入
+            video_sense: 当前模型是否支持视频输入
 
         Returns:
             纯文本(str) 或 多模态内容列表(list)
         """
         builder = MessageBuilder("tool")
-        builder.add_text(f"[{'ERROR' if result.isError else 'SUCCESS'}]")
+        builder.add_text(f"[{'ERROR' if result.is_error else 'SUCCESS'}]")
 
         for block in result.content: 
             if block.type == "text":#TextContent
                 builder.add_text(block.text)
 
             elif block.type == "image":#ImageContent
-                await self._handle_image_block(block.data, block.mimeType, visual_sense, builder)
+                await self._handle_image_block(block.data, block.mime_type, visual_sense, builder)
 
             elif block.type == "audio":#AudioContent
-                await self._handle_audio_block(block.data, block.mimeType, audio_sense, builder)
+                await self._handle_audio_block(block.data, block.mime_type, audio_sense, builder)
 
             elif block.type == "resource":  # EmbeddedResource
                 res = block.resource
                 uri = str(getattr(res, "uri", "unknown"))
-                mime = str(getattr(res, "mimeType", "") or "")
+                mime = str(getattr(res, "mime_type", "") or "")
                 if isinstance(res, TextResourceContents) and res.text:
                     header = f"[Resource: {uri}]" + (f" ({mime})" if mime else "")
                     builder.add_text(f"{header}\n{res.text}")
@@ -842,6 +880,8 @@ class LLMCoordinator():
                         await self._handle_image_block(blob, mime, visual_sense, builder, label=f"Resource({uri})")
                     elif blob and mime.startswith("audio/"):
                         await self._handle_audio_block(blob, mime, audio_sense, builder, label=f"Resource({uri})")
+                    elif blob and mime.startswith("video/"):
+                        await self._handle_video_block(blob, mime, video_sense, builder, label=f"Resource({uri})")
                     else:
                         builder.add_text(f"[Resource: {uri} - {mime}]")
 
@@ -849,7 +889,7 @@ class LLMCoordinator():
                 uri = str(getattr(block, "uri", "unknown"))
                 name = str(getattr(block, "name", "") or "")
                 description = str(getattr(block, "description", "") or "")
-                mime = str(getattr(block, "mimeType", "") or "")
+                mime = str(getattr(block, "mime_type", "") or "")
                 display = name or uri
                 lines = [f"[ResourceLink:{display}]"]
                 if name and uri != name:
@@ -903,6 +943,26 @@ class LLMCoordinator():
                 self.log.warning(f"工具返回{tag}降级转文字失败:{e}")
                 builder.add_text(f"[{tag}:{mime}]")
 
+    async def _handle_video_block(
+        self,
+        data: str,
+        mime: str,
+        video_sense: bool,
+        builder: MessageBuilder,
+        label: str = "",
+    ) -> None:
+        """处理一块视频数据：支持时直传，否则调用配置的视频识别模型转文本。"""
+        if video_sense:
+            builder.add_video_base64(data, mime)
+        else:
+            tag = f"视频{f'({label})' if label else ''}"
+            try:
+                desc = await self._media_processor.video_to_text(f"data:{mime};base64,{data}")
+                builder.add_text(f"[{tag}转文字:{desc}]")
+            except Exception as e:
+                self.log.warning(f"工具返回{tag}降级转文字失败:{e}")
+                builder.add_text(f"[{tag}:{mime}]")
+
     @staticmethod
     def format_mcp_result(result: CallToolResult) -> str:
         """将 MCP 工具执行结果格式化为纯文本字符串（文本降级版本）
@@ -913,14 +973,14 @@ class LLMCoordinator():
         Returns:
             包含格式化状态和内容的字符串
         """
-        parts = [f"[{'ERROR' if result.isError else 'SUCCESS'}]"]
+        parts = [f"[{'ERROR' if result.is_error else 'SUCCESS'}]"]
 
         for block in result.content:
             if block.type == "text":
                 parts.append(block.text)
 
             elif block.type in ("image", "audio"):
-                parts.append(f"[{block.type.capitalize()}: {block.mimeType}]")
+                parts.append(f"[{block.type.capitalize()}: {block.mime_type}]")
 
             elif block.type == "resource":
                 res = block.resource
@@ -928,7 +988,7 @@ class LLMCoordinator():
                 if hasattr(res, "text") and res.text:
                     parts.append(f"[Resource: {uri}]\n{res.text}")
                 else:
-                    mime = getattr(res, "mimeType", "application/octet-stream")
+                    mime = getattr(res, "mime_type", "application/octet-stream")
                     parts.append(f"[Resource: {uri} - {mime}]")
 
             elif block.type == "resource_link":

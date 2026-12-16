@@ -47,6 +47,7 @@ tool_json = {
             "description": "详细描述要要执行事情的情况",
         },
     },
+    "required": ["note"],
 }
 
 

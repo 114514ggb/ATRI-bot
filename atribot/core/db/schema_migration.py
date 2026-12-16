@@ -55,6 +55,55 @@ MIGRATIONS: tuple[Migration, ...] = (
             "ON atri_memory (created_at DESC)"
         ),
     ),
+    Migration(
+        version="003",
+        description="设置 random_page_cost=1.1 与 hnsw.ef_search=40,让向量查询真正走 HNSW 索引",
+        check_sql=(
+            "SELECT 1 FROM pg_db_role_setting s "
+            "JOIN pg_database d ON d.oid = s.setdatabase "
+            "WHERE d.datname = current_database() AND s.setrole = 0 "
+            "AND EXISTS (SELECT 1 FROM unnest(s.setconfig) c WHERE c = 'random_page_cost=1.1') "
+            "AND EXISTS (SELECT 1 FROM unnest(s.setconfig) c WHERE c = 'hnsw.ef_search=40')"
+        ),
+        apply_sql=(
+            "DO $$ "
+            "DECLARE dbname text := current_database(); "
+            "BEGIN "
+            "EXECUTE format('ALTER DATABASE %I SET random_page_cost = 1.1', dbname); "
+            "EXECUTE format('ALTER DATABASE %I SET hnsw.ef_search = 40', dbname); "
+            "END $$"
+        ),
+    ),
+    Migration(
+        version="004",
+        description="token_statistics 表 total_tokens 列重命名为 cache_hit_tokens 并清空旧数据",
+        check_sql=(
+            "SELECT 1 WHERE EXISTS ("
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'token_statistics' AND column_name = 'cache_hit_tokens'"
+            ") AND NOT EXISTS ("
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'token_statistics' AND column_name = 'total_tokens'"
+            ")"
+        ),
+        apply_sql=(
+            "DO $$ BEGIN "
+            "IF EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'token_statistics' AND column_name = 'total_tokens') "
+            "AND NOT EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'token_statistics' AND column_name = 'cache_hit_tokens') THEN "
+            "ALTER TABLE token_statistics RENAME COLUMN total_tokens TO cache_hit_tokens; "
+            "ELSIF NOT EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'token_statistics' AND column_name = 'cache_hit_tokens') THEN "
+            "ALTER TABLE token_statistics ADD COLUMN cache_hit_tokens INT DEFAULT 0; "
+            "ELSIF EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'token_statistics' AND column_name = 'total_tokens') THEN "
+            "ALTER TABLE token_statistics DROP COLUMN total_tokens; "
+            "END IF; "
+            "UPDATE token_statistics SET cache_hit_tokens = 0; "
+            "END $$"
+        ),
+    ),
 )
 
 

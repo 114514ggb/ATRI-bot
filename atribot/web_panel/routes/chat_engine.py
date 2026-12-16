@@ -41,6 +41,7 @@ from atribot.LLMchat.agent.message import (
     UserMessage,
     VideoBase64Segment,
 )
+from atribot.LLMchat.media_context import collapse_agent_context_media
 
 WEBUI_ID_MAX = 9999
 """WebUI 会话 user_id 保留区间上限（真实 QQ 号从 1 万起步，不会冲突）"""
@@ -1231,6 +1232,7 @@ async def _run_agent(session: ChatSession, settings: Dict[str, Any]) -> None:
                 "ts": time.time(),
             })
             session.pending_files.clear()
+            collapse_agent_context_media(session.context.messages)
             try:
                 await _finish(session, "stopped", round(time.monotonic() - turn_started, 1))
             except asyncio.CancelledError:
@@ -1253,6 +1255,7 @@ async def _run_agent(session: ChatSession, settings: Dict[str, Any]) -> None:
             "ts": time.time(),
         })
         session.pending_files.clear()
+        collapse_agent_context_media(session.context.messages)
         await _finish(session, finish_reason, duration)
     except Exception as e:
         # 兜底：循环之外的未预期异常（AgentData 构造等）也通知前端并正常收尾；

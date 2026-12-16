@@ -27,10 +27,11 @@ async def test_group_at_message_runs_group_chat(bot: BotEnv) -> None:
 
     token_params = bot.db.params_of("INSERT INTO token_statistics")
     assert token_params, "token 用量未落库"
-    user_id, group_id, _model, prompt_tokens, completion_tokens, total_tokens = token_params[0]
+    user_id, group_id, _model, prompt_tokens, completion_tokens, cache_hit_tokens = token_params[0]
     assert user_id == 5001
     assert group_id == 1001
-    assert (prompt_tokens, completion_tokens, total_tokens) == (11, 7, 18)
+    assert (prompt_tokens, completion_tokens) == (11, 7)
+    assert cache_hit_tokens == 0
 
     # 上下文被更新（ChatManager 中间件 + GroupChat 写回）
     group_context = bot.chat_manager.group_dict[1001]

@@ -9,7 +9,8 @@ tool_json = {
             "type": "number",
             "description": "用户的唯一标识",
         }
-    }
+    },
+    "required": ["user_id"],
 }
 
 user_system:UserSystem = container.get("UserSystem")

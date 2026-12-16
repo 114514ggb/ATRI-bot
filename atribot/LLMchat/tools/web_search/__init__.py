@@ -91,7 +91,8 @@ tool_json = {
             "description": "List of domains to specifically exclude, if the user asks to exclude a domain set this to the domain of the site",
             "default": []
         }
-    }
+    },
+    "required": ["query"],
 }
 
 

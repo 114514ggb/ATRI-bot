@@ -20,6 +20,7 @@ tool_json = {
             "minimum": 1,
         },
     },
+    "required": ["query"],
 }
 
 

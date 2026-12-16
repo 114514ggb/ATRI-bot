@@ -96,10 +96,14 @@ def test_request_snapshot_is_complete(snapshot: RequestSnapshot) -> None:
     assert snapshot.bot_id == 168238719
 
     calls = snapshot.tool_call_message["tool_calls"]
-    assert [call["function"]["name"] for call in calls] == ["web_search", "web_search"]
+    assert [call["function"]["name"] for call in calls] == ["mock_web_search", "mock_web_search"]
     assert {message["tool_call_id"] for message in snapshot.tool_messages} == {
         call["id"] for call in calls
     }
+    assert [message["name"] for message in snapshot.tool_messages] == [
+        "mock_web_search",
+        "mock_web_search",
+    ]
     assert snapshot.final_action_message["role"] == "assistant"
     assert '"actions"' in snapshot.final_action_message["content"]
 
@@ -155,7 +159,7 @@ async def test_full_snapshot_is_sent_verbatim(
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["nonstream", "stream"])
-async def test_two_web_search_calls_are_executed_and_fed_back(
+async def test_two_mock_web_search_calls_are_executed_and_fed_back(
     bot: BotEnv,
     snapshot: RequestSnapshot,
     stream: bool,
@@ -218,7 +222,7 @@ async def test_two_web_search_calls_are_executed_and_fed_back(
 
     if stream:
         starts = [event for event in events if isinstance(event, ToolCallStartChunk)]
-        assert [event.tool_name for event in starts] == ["web_search", "web_search"]
+        assert [event.tool_name for event in starts] == ["mock_web_search", "mock_web_search"]
     else:
         assert not any(isinstance(event, ToolCallStartChunk) for event in events)
 

@@ -33,7 +33,7 @@ _EXPECTED_TOOL_NAMES = (
     "memory_search",
     "memory_storage",
     "tool_search",
-    "web_search",
+    "mock_web_search",
     "sub_agent",
 )
 
@@ -122,14 +122,14 @@ class RequestSnapshot:
 
     @property
     def tool_call_message(self) -> dict[str, Any]:
-        """历史中发起两次 ``web_search`` 的 assistant 消息。"""
+        """历史中发起两次 ``mock_web_search`` 的 assistant 消息。"""
         for message in self.messages:
             calls = message.get("tool_calls") or []
             if message.get("role") == "assistant" and any(
-                call.get("function", {}).get("name") == "web_search" for call in calls
+                call.get("function", {}).get("name") == "mock_web_search" for call in calls
             ):
                 return message
-        raise ValueError("真实请求中未找到 web_search tool call")
+        raise ValueError("真实请求中未找到 mock_web_search tool call")
 
     @property
     def tool_messages(self) -> list[dict[str, Any]]:
@@ -231,7 +231,7 @@ class RequestSnapshot:
         """按历史搜索查询返回对应的真实工具结果。"""
         for call in self.tool_call_message.get("tool_calls", []):
             function = call.get("function") or {}
-            if function.get("name") != "web_search":
+            if function.get("name") != "mock_web_search":
                 continue
             arguments = json.loads(function.get("arguments") or "{}")
             if arguments.get("query") != query:
@@ -256,10 +256,10 @@ class RequestJsonToolCalls(FakeToolCalls):
         self.snapshot = snapshot
         self.search_calls: list[dict[str, Any]] = []
         web_schema = next(
-            tool for tool in snapshot.tools if tool.get("function", {}).get("name") == "web_search"
+            tool for tool in snapshot.tools if tool.get("function", {}).get("name") == "mock_web_search"
         )
         self._web_search = LocalTool(
-            name="web_search",
+            name="mock_web_search",
             description=web_schema["function"].get("description", ""),
             parameters=web_schema["function"].get("parameters"),
             handler=self._run_web_search,
@@ -282,7 +282,7 @@ class RequestJsonToolCalls(FakeToolCalls):
         return self.snapshot.tool_result_for_query(query)
 
     def get_func(self, name: str) -> Any:
-        return self._web_search if name == "web_search" else None
+        return self._web_search if name == "mock_web_search" else None
 
     def resolve_toolset(self, preset: str | None = None, chat_type: str | None = None) -> ToolSet:
         self.calls.append(f"resolve_toolset:{preset}")

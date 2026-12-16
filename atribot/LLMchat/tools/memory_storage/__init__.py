@@ -38,7 +38,8 @@ tool_json = {
             "maximum": 10,
             "default": 5
         }
-    }
+    },
+    "required": ["content_text"],
 }
 
 memory_system: MemorySystem = container.get("MemorySystem")

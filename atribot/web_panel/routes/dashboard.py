@@ -82,7 +82,7 @@ async def api_stats(_: None = Depends(_auth)) -> Dict[str, Any]:
         "SELECT COUNT(*) AS c FROM chat_context WHERE last_updated >= NOW() - interval '24 hours'"
     )
     today_tokens = await _safe_count(
-        "SELECT COALESCE(SUM(total_tokens), 0) AS c FROM token_statistics WHERE created_at >= CURRENT_DATE"
+        "SELECT COALESCE(SUM(cache_hit_tokens), 0) AS c FROM token_statistics WHERE created_at >= CURRENT_DATE"
     )
     return {
         "groups": groups,
@@ -102,7 +102,7 @@ async def api_stats_tokens(days: int = 7, _: None = Depends(_auth)) -> Dict[str,
         rows = await _db().execute_SQL(
             """
             SELECT to_char(DATE(created_at), 'MM-DD') AS date,
-                   COALESCE(SUM(total_tokens), 0) AS total
+                   COALESCE(SUM(cache_hit_tokens), 0) AS total
             FROM token_statistics
             WHERE created_at >= CURRENT_DATE - $1 * interval '1 day'
             GROUP BY DATE(created_at)

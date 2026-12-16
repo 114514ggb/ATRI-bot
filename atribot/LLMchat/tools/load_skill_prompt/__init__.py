@@ -15,7 +15,8 @@ tool_json = {
             "type": "string",
             "description": "可选。要读取的技能目录下相对文件路径,例如`docs/readme.md`或`scripts/example.py`不填时默认读取该技能的skill.md提示词"
         }
-    }
+    },
+    "required": ["skill_name"],
 }
 
 skills_manager: SkillsManager = container.get("SkillsManager")

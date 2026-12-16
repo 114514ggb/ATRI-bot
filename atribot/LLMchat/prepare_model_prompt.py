@@ -292,12 +292,18 @@ class build_prompt:
         ) 
 
     @staticmethod
-    def json_output_reminder() -> str:
+    def json_output_reminder(concise: bool = False) -> str:
         """JSON 输出提醒段
 
         静态规则位于 system 缓存前缀中,模型容易忽略;该段随最新消息每轮下发,
         既不影响缓存前缀,又能再次强调以 actions JSON 结尾
+
+        Args:
+            concise: 继承上一轮增量上下文时为 True,上一轮已给过完整示例,
+                这里只保留最简提醒避免重复冗余
         """
+        if concise:
+            return "请给出你的actions JSON:"
         return (
             "\n输出内容要符合要求且合法的JSON\n"
             "JSON里要求是包含\"actions\"键及其对应的JSON列表,JSON列表actions对应值list里可以使用同一个decision或不同decision。\n"
@@ -320,8 +326,19 @@ class build_prompt:
             "请根据情况灵活的进行工具调用完成任务最后给出你的actions的JSON"
         )
 
-    def group_environment_block(self, group_id: int) -> str:
-        """群聊环境说明(含群号,动态内容,放在历史之后)"""
+    def group_environment_block(self, group_id: int, concise: bool = False) -> str:
+        """群聊环境说明(含群号,动态内容,放在历史之后)
+
+        Args:
+            concise: 继承上一轮增量上下文时为 True,上一轮已包含完整环境说明
+        """
+        if concise:
+            return (
+                "<environment>"
+                f"你在一个qq群聊中,群号是{group_id},{self.bot_identity_hint},"
+                "注意区分你自己的发言与格式化后的消息"
+                "</environment>"
+            )
         return (
             "<environment>"
             f"你在一个qq群聊中,群号是{group_id},{self.bot_identity_hint}请注意哪些是你自己的发言,一些特殊消息被格式化成[cq]文本了"
@@ -377,8 +394,19 @@ JSON里要求是包含"actions"键及其对应的JSON列表,JSON列表actions对
             "</output_requirement>"
         )
 
-    def private_environment_block(self, user_id: int) -> str:
-        """私聊环境说明"""
+    def private_environment_block(self, user_id: int, concise: bool = False) -> str:
+        """私聊环境说明
+
+        Args:
+            concise: 继承上一轮增量上下文时为 True,上一轮已包含完整环境说明
+        """
+        if concise:
+            return (
+                "<environment>"
+                f"你正在与用户进行一对一的私聊对话,对方的QQ号是:{user_id},{self.bot_identity_hint}。"
+                "你输出的内容将直接作为私聊消息发送给对方。"
+                "</environment>"
+            )
         return (
             "<environment>"
             f"你正在与用户进行一对一的私聊对话,对方的QQ号是:{user_id},{self.bot_identity_hint}。"

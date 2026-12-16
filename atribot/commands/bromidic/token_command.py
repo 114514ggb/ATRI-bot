@@ -4,7 +4,7 @@ from logging import Logger
 from atribot.core.command.command_parsing import CommandSystem
 from atribot.core.service_container import container
 from atribot.core.type.bot_types import MessageEventEnvelope
-from atribot.LLMchat.token_manage import TokenManager
+from atribot.LLMchat.token.token_manage import TokenManager
 
 cmd_system: CommandSystem = container.get("CommandSystem")
 log: Logger = container.get_by_type(Logger).getChild("TokenCmd")
@@ -55,8 +55,7 @@ async def main(message_data: MessageEventEnvelope, group: int | None, user: int 
             days=MODEL_BREAKDOWN_DAYS,
         )
 
-        period_total = period_stats.get('total_tokens', 0)
-        model_total = sum(row['model_total'] or 0 for row in model_stats)
+        model_total = sum(row['model_hit'] or 0 for row in model_stats)
 
         reply_lines = [
             "📊 Token 消耗统计",
@@ -65,14 +64,14 @@ async def main(message_data: MessageEventEnvelope, group: int | None, user: int 
             f"[最近 {PERIOD_DAYS} 天汇总]",
             f"输入：{format_token_count(period_stats.get('prompt_tokens', 0))} Tokens",
             f"输出：{format_token_count(period_stats.get('completion_tokens', 0))} Tokens",
-            f"合计：{format_token_count(period_total)} Tokens",
+            f"命中：{format_token_count(period_stats.get('cache_hit_tokens', 0))} Tokens",
             "",
             f"[最近 {MODEL_BREAKDOWN_DAYS} 天模型分布]",
         ]
 
         if model_stats:
             for row in model_stats[:MAX_MODEL_ROWS]:
-                row_total = row['model_total'] or 0
+                row_total = row['model_hit'] or 0
                 percent = row_total / model_total * 100 if model_total else 0
                 reply_lines.append(
                     f"- {row['model']}:{format_token_count(row_total)} Tokens({percent:.1f}%)"

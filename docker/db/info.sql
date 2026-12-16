@@ -117,7 +117,7 @@ CREATE TABLE token_statistics (
     model VARCHAR(255),
     prompt_tokens INT DEFAULT 0,
     completion_tokens INT DEFAULT 0,
-    total_tokens INT DEFAULT 0,
+    cache_hit_tokens INT DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (user_id) REFERENCES users(user_id)
         ON DELETE CASCADE ON UPDATE CASCADE,
@@ -174,7 +174,9 @@ CREATE TRIGGER trg_chat_context_update_timestamp
     FOR EACH ROW
     EXECUTE FUNCTION update_timestamp_func();
 
-ALTER DATABASE atri SET hnsw.ef_search = 100;
+-- 向量检索性能参数：必须设置 random_page_cost，否则 HNSW 索引会退化为全表扫描
+ALTER DATABASE atri SET random_page_cost = 1.1;
+ALTER DATABASE atri SET hnsw.ef_search = 40;
 
 COMMENT ON TABLE user_group IS '群组表,存了bot接收过消息的群';
 COMMENT ON TABLE users IS '用户表,存储了接收过消息的user';

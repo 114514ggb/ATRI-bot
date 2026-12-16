@@ -109,15 +109,15 @@ SELECT
     COUNT(*) AS "调用次数",
     SUM(t.prompt_tokens) AS "输入token",
     SUM(t.completion_tokens) AS "输出token",
-    SUM(t.total_tokens) AS "总消耗token",
-    DENSE_RANK() OVER (ORDER BY SUM(t.total_tokens) DESC) AS "名次"
+    SUM(t.cache_hit_tokens) AS "命中缓存token",
+    DENSE_RANK() OVER (ORDER BY SUM(t.cache_hit_tokens) DESC) AS "名次"
 FROM token_statistics t
 LEFT JOIN users u ON u.user_id = t.user_id
 GROUP BY
     t.group_id,
     t.user_id,
     u.nickname
-ORDER BY "总消耗token" DESC;
+ORDER BY "命中缓存token" DESC;
 
 SELECT
     t.user_id AS "qq号",
@@ -125,14 +125,14 @@ SELECT
     COUNT(*) AS "调用次数",
     SUM(t.prompt_tokens) AS "输入token",
     SUM(t.completion_tokens) AS "输出token",
-    SUM(t.total_tokens) AS "总消耗token",
-    DENSE_RANK() OVER (ORDER BY SUM(t.total_tokens) DESC) AS "名次"
+    SUM(t.cache_hit_tokens) AS "命中缓存token",
+    DENSE_RANK() OVER (ORDER BY SUM(t.cache_hit_tokens) DESC) AS "名次"
 FROM token_statistics t
 LEFT JOIN users u ON u.user_id = t.user_id
 GROUP BY
     t.user_id,
     u.nickname
-ORDER BY "总消耗token" DESC;
+ORDER BY "命中缓存token" DESC;
 
 
 SELECT schemaname,

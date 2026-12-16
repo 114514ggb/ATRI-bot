@@ -90,6 +90,7 @@ class ToolRegistry:
         active: bool = True,
         chat_scope: str = "both",
         handler_module_path: str | None = None,
+        required: List[str] | None = None,
     ) -> None:
         """添加本地函数调用工具
 
@@ -103,6 +104,7 @@ class ToolRegistry:
             active: 是否启用
             chat_scope: 适用会话场景,"group"/"private"/"both"
             handler_module_path: handler 所在模块路径
+            required: 必填参数名列表，写入 parameters.required
         """
         self.remove_func(name)
 
@@ -110,6 +112,8 @@ class ToolRegistry:
             "type": "object",
             "properties": func_args,
         }
+        if required:
+            params["required"] = required
         _func = LocalTool(
             name=name,
             parameters=params,
@@ -229,6 +233,7 @@ class ToolRegistry:
                 active=tool_json.get("active", True),
                 chat_scope=tool_json.get("chat_scope", "both"),
                 handler_module_path=spec.origin,
+                required=tool_json.get("required"),
             )
 
     def _load_registered_tools(self) -> None:
@@ -245,6 +250,7 @@ class ToolRegistry:
                 background=tool_json.get("background", False),
                 active=tool_json.get("active", True),
                 chat_scope=tool_json.get("chat_scope", "both"),
+                required=tool_json.get("required"),
             )
 
     @classmethod
@@ -287,6 +293,7 @@ class ToolRegistry:
         background: bool = False,
         active: bool = True,
         chat_scope: str = "both",
+        required: List[str] | None = None,
     ):
         """工具注册装饰器（便捷版）
 
@@ -311,6 +318,8 @@ class ToolRegistry:
             "active": active,
             "chat_scope": chat_scope,
         }
+        if required:
+            tool_json["required"] = required
 
         def decorator(func: Any) -> Any:
             cls._store(tool_json, func)
@@ -752,6 +761,7 @@ class ToolCalls(ServiceBase):
         background: bool = False,
         active: bool = True,
         chat_scope: str = "both",
+        required: List[str] | None = None,
     ):
         """工具注册装饰器（便捷版）
 
@@ -762,6 +772,7 @@ class ToolCalls(ServiceBase):
             concurrent: 是否允许并发执行，默认为 False
             background: 是否为后台任务，默认为 False
             active: 是否启用，默认为 True
+            required: 必填参数名列表，默认为 None
 
         Usage::
 
@@ -781,6 +792,7 @@ class ToolCalls(ServiceBase):
             background=background,
             active=active,
             chat_scope=chat_scope,
+            required=required,
         )
 
 
@@ -1036,6 +1048,7 @@ class ToolCalls(ServiceBase):
                 handler=handler,
                 active=tool_json.get("active", True),
                 chat_scope=tool_json.get("chat_scope", "both"),
+                required=tool_json.get("required"),
             )
 
     def reload_local_tools(self) -> List[str]:
