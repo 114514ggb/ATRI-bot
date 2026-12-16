@@ -85,7 +85,7 @@ async def test_incremental_messages_are_handed_to_next_turn():
                 ]
             })())
 
-    first = await manager.submit("user:2", with_tools)
+    await manager.submit("user:2", with_tools)
     await started.wait()
 
     captured: dict[str, list] = {}
@@ -442,7 +442,7 @@ async def test_requesting_turn_preemption_keeps_full_incremental_messages_as_is(
         if handle.preempted:
             raise TurnPreempted(type("R", (), {"messages": inherited_payload})())
 
-    first = await manager.submit("user:6", requesting_turn)
+    await manager.submit("user:6", requesting_turn)
     await started.wait()
 
     captured: dict[str, object] = {}

@@ -61,7 +61,7 @@ async def test_preempt_finishes_after_tools_complete():
                 ]
             })())
 
-    first = await manager.submit("user:9", patient)
+    await manager.submit("user:9", patient)
 
     captured: dict[str, list] = {}
 
