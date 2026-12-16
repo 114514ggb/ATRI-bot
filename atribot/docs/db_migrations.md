@@ -62,3 +62,39 @@ END $$;
   - 数据库级参数对**新建连接**生效；迁移执行时连接池可能已建立旧连接，Bot 重启（或重连）后生效。
   - 同步更新了新建库脚本：`docker/db/info.sql`、`docker/db/init/01-init.sh`、`atribot/docs/PostgreSQL基础.sql`。
   - 校验（重连后）：`SHOW random_page_cost;` 返回 `1.1`，`SELECT current_setting('hnsw.ef_search', true);` 返回 `40`；`EXPLAIN` 向量查询应出现 `Index Scan using idx_atri_memory_vector`。
+
+---
+
+## 004 - token_statistics 表 total_tokens 改为 cache_hit_tokens
+
+- **日期**：2026-12-16
+- **目的**：token 统计不再存储“输入+输出总和”，改为记录提示词缓存命中的 token 数；输入与输出仍由 `prompt_tokens` / `completion_tokens` 保存。
+- **改动**：
+  - 将 `token_statistics.total_tokens` 列重命名为 `cache_hit_tokens`（`INT DEFAULT 0`）。
+  - 清空历史数据中的旧总和值：`UPDATE token_statistics SET cache_hit_tokens = 0`。
+  - 若表中缺少新列则补建；若极端情况下同时存在新旧列则删除旧列并清零新列。
+- **SQL**：
+
+```sql
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+               WHERE table_name = 'token_statistics' AND column_name = 'total_tokens')
+    AND NOT EXISTS (SELECT 1 FROM information_schema.columns
+                    WHERE table_name = 'token_statistics' AND column_name = 'cache_hit_tokens') THEN
+        ALTER TABLE token_statistics RENAME COLUMN total_tokens TO cache_hit_tokens;
+    ELSIF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                      WHERE table_name = 'token_statistics' AND column_name = 'cache_hit_tokens') THEN
+        ALTER TABLE token_statistics ADD COLUMN cache_hit_tokens INT DEFAULT 0;
+    ELSIF EXISTS (SELECT 1 FROM information_schema.columns
+                  WHERE table_name = 'token_statistics' AND column_name = 'total_tokens') THEN
+        ALTER TABLE token_statistics DROP COLUMN total_tokens;
+    END IF;
+    UPDATE token_statistics SET cache_hit_tokens = 0;
+END $$;
+```
+
+- **说明**：
+  - 旧 `total_tokens` 的历史总和数据会被**直接清零且不可恢复**，只统计升级之后新产生的缓存命中数据。
+  - 迁移通过 `information_schema.columns` 检查（幂等，可重复执行）；已执行过该迁移后，`check_sql` 为真会跳过，不会再次清零。
+  - 同步更新了新建库脚本：`docker/db/info.sql`、`docker/db/init/01-init.sh`、`atribot/docs/PostgreSQL基础.sql`。
+  - 一轮对话内多次模型调用（工具调用轮次、备用模型继承的已完成轮次）会在 Python 侧先累加后写入一行 `token_statistics`；`/token` 命令与 Web 仪表盘展示“输入 / 输出 / 命中”。

@@ -118,6 +118,10 @@ async def test_request_json_runs_full_group_chat_flow(
             "tool",
         ]
         assert bot.db.params_of("INSERT INTO token_statistics")
+        token_params = bot.db.params_of("INSERT INTO token_statistics")
+        assert token_params, "token 用量未落库"
+        _user, _group, _model, prompt_tokens, completion_tokens, cache_hit_tokens = token_params[0]
+        assert (prompt_tokens, completion_tokens, cache_hit_tokens) == (22, 14, 0)
     finally:
         log_shared_contexts(bot)
         await bot.shutdown()

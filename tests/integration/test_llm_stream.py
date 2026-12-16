@@ -121,8 +121,26 @@ async def test_nonstream_emits_step_summary_per_tool_round(bot: BotEnv) -> None:
                     }],
                 },
             }],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 4,
+                "total_tokens": 14,
+                "prompt_tokens_details": {"cached_tokens": 3},
+            },
         },
-        _completion("第二轮"),
+        {
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "第二轮"},
+            }],
+            "usage": {
+                "prompt_tokens": 20,
+                "completion_tokens": 6,
+                "total_tokens": 26,
+                "prompt_cache_hit_tokens": 8,
+            },
+        },
     ]
 
     events = await _collect_events(_coordinator(), _make_request(stream=False))
@@ -132,6 +150,15 @@ async def test_nonstream_emits_step_summary_per_tool_round(bot: BotEnv) -> None:
     assert steps[0].is_final is False
     assert steps[1].is_final is True
     assert steps[1].finish_reason == "stop"
+
+    response = events[-1].response
+    assert response.metadata["total_tokens"] == 26
+    assert response.total_usage == {
+        "prompt_tokens": 30,
+        "completion_tokens": 10,
+        "total_tokens": 40,
+        "cache_hit_tokens": 11,
+    }
 
 
 async def test_nonstream_retries_failed_round(bot: BotEnv) -> None:

@@ -38,6 +38,7 @@ from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.model_api.ai_connection_manager import LLMConnectionManager
 from atribot.LLMchat.model_api.llm_types import ChatCompletion, Usage
 from atribot.LLMchat.model_api.model_api_basics import model_api_basics
+from atribot.LLMchat.token.usage_utils import accumulate_usage, normalize_usage
 from atribot.LLMchat.turn_manager import TurnPreempted
 
 _MAX_TOOL_ROUNDS = 15
@@ -66,7 +67,9 @@ class GenerationResponse():
     reasoning_content: list[str] = field(default_factory=list)
     """未合并的推理模型的思考过程"""
     metadata: Usage = field(default_factory=dict)
-    """可选的额外数据,一般会有缓存命中相关信息"""
+    """最近一轮的用量信息（兼容字段）"""
+    total_usage: dict[str, Any] = field(default_factory=dict)
+    """本次生成内所有已完成轮次的累计用量"""
     
     
 @dataclass(slots=True)
@@ -214,6 +217,14 @@ class _RunState:
         """每轮一段的思考过程"""
         self.metadata: dict[str, Any] = {}
         """最近一次用量信息"""
+        self.total_usage: dict[str, Any] = {}
+        """所有已完成轮次的累计用量"""
+        if self.request.generation_response is not None:
+            inherited = (
+                self.request.generation_response.total_usage
+                or self.request.generation_response.metadata
+            )
+            self.total_usage = normalize_usage(inherited)
         self.model_api: model_api_basics | None = None
         self.step_index: int = 0
         self.repeat_guard: ToolRepeatGuard = ToolRepeatGuard()
@@ -236,6 +247,7 @@ class _RunState:
             self.reply_text.append(content)
         if self.round_usage:
             self.metadata = self.round_usage
+            self.total_usage = accumulate_usage(self.total_usage, self.round_usage)
 
     def build_response(self) -> GenerationResponse:
         """构建最终响应"""
@@ -245,6 +257,7 @@ class _RunState:
             reply_text=self.reply_text,
             reasoning_content=self.reasoning_content,
             metadata=self.metadata,
+            total_usage=self.total_usage,
         )
 
     def snapshot(self, accumulator: StreamAccumulator | None = None) -> GenerationResponse:
@@ -265,6 +278,7 @@ class _RunState:
             reply_text=reply_text,
             reasoning_content=reasoning_content,
             metadata=self.metadata,
+            total_usage=self.total_usage,
         )
 
 

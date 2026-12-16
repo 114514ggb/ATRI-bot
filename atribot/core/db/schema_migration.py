@@ -74,6 +74,36 @@ MIGRATIONS: tuple[Migration, ...] = (
             "END $$"
         ),
     ),
+    Migration(
+        version="004",
+        description="token_statistics 表 total_tokens 列重命名为 cache_hit_tokens 并清空旧数据",
+        check_sql=(
+            "SELECT 1 WHERE EXISTS ("
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'token_statistics' AND column_name = 'cache_hit_tokens'"
+            ") AND NOT EXISTS ("
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'token_statistics' AND column_name = 'total_tokens'"
+            ")"
+        ),
+        apply_sql=(
+            "DO $$ BEGIN "
+            "IF EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'token_statistics' AND column_name = 'total_tokens') "
+            "AND NOT EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'token_statistics' AND column_name = 'cache_hit_tokens') THEN "
+            "ALTER TABLE token_statistics RENAME COLUMN total_tokens TO cache_hit_tokens; "
+            "ELSIF NOT EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'token_statistics' AND column_name = 'cache_hit_tokens') THEN "
+            "ALTER TABLE token_statistics ADD COLUMN cache_hit_tokens INT DEFAULT 0; "
+            "ELSIF EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'token_statistics' AND column_name = 'total_tokens') THEN "
+            "ALTER TABLE token_statistics DROP COLUMN total_tokens; "
+            "END IF; "
+            "UPDATE token_statistics SET cache_hit_tokens = 0; "
+            "END $$"
+        ),
+    ),
 )
 
 

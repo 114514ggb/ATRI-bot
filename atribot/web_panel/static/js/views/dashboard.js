@@ -11,7 +11,7 @@ const STAT_DEFS = [
   { key: 'messages', label: '消息总数', icon: 'message', tint: 'tint-purple' },
   { key: 'memories', label: '记忆条数', icon: 'memory', tint: 'tint-orange' },
   { key: 'today_messages', label: '今日消息', icon: 'activity', tint: 'tint-green' },
-  { key: 'today_tokens', label: '今日 Token', icon: 'coins', tint: 'tint-blue', fmt: fmtTokens },
+  { key: 'today_tokens', label: '今日缓存命中', icon: 'coins', tint: 'tint-blue', fmt: fmtTokens },
   { key: 'active_contexts', label: '活跃会话', icon: 'clock', tint: 'tint-teal' },
 ];
 
@@ -43,7 +43,7 @@ async function init(section) {
     </div>`;
   }).join('');
 
-  /* 7 天 token 柱状图 */
+  /* 7 天缓存命中柱状图 */
   const chartHtml = renderChart(tokenStats.items || []);
 
   /* 系统状态 */
@@ -60,8 +60,8 @@ async function init(section) {
     <div class="stat-cards">${cards}</div>
     <div class="grid cols-2" style="align-items:start">
       <div class="card hoverable" style="animation:fade-slide-in .45s var(--ease-out) .1s backwards">
-        <h3 class="card-title">近 7 天 Token 用量</h3>
-        <p class="card-sub">按天统计的模型调用消耗</p>
+        <h3 class="card-title">近 7 天缓存命中 Token</h3>
+        <p class="card-sub">按天统计的提示词缓存命中量</p>
         ${chartHtml}
       </div>
       <div class="card" style="animation:fade-slide-in .45s var(--ease-out) .18s backwards">
@@ -103,7 +103,7 @@ async function init(section) {
 
 function renderChart(items) {
   if (!items.length) {
-    return `<div style="height:150px;display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:13px">暂无 token 消耗记录</div>`;
+    return `<div style="height:150px;display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:13px">暂无缓存命中记录</div>`;
   }
   const max = Math.max(...items.map((i) => Number(i.total)), 1);
   return `<div class="bar-chart">${items
@@ -112,7 +112,7 @@ function renderChart(items) {
       const h = Math.max(3, Math.round((total / max) * 100));
       return `<div class="bar-col">
         <div class="bar ${total === 0 ? 'zero' : ''}" style="height:${h}%;animation-delay:${i * 70}ms">
-          <span class="bar-tip">${fmtTokens(total)} tokens</span>
+          <span class="bar-tip">${fmtTokens(total)} 命中 tokens</span>
         </div>
         <span class="bar-date">${escapeHtml(item.date)}</span>
       </div>`;

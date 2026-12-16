@@ -64,7 +64,7 @@ from atribot.LLMchat.message_sender import MessageSender
 from atribot.LLMchat.model_api.ai_connection_manager import LLMConnectionManager
 from atribot.LLMchat.prepare_model_prompt import build_prompt
 from atribot.LLMchat.skills.skills_manager import SkillsManager
-from atribot.LLMchat.token_manage import TokenManager
+from atribot.LLMchat.token.token_manage import TokenManager
 from atribot.LLMchat.turn_manager import (
     TurnHandle,
     TurnPhase,
@@ -375,30 +375,26 @@ class ChatBasics(ABC):
     ) -> None:
         """轮次收尾：记录 token 用量/缓存命中，并按需裁剪 + 总结过长上下文"""
         usage = response.metadata or {}
-        if prompt_tokens := usage.get("prompt_tokens"):
-            details = usage.get("prompt_tokens_details") or {}
-            cached = (
-                details.get("cached_tokens")
-                or usage.get("prompt_cache_hit_tokens")
-                or usage.get("cache_read_input_tokens")
-                or 0
-            )
+        total_usage = response.total_usage or usage
+        if prompt_tokens := total_usage.get("prompt_tokens"):
             self.log.info(
-                f"[{uid}]提示词缓存命中 {cached}/{prompt_tokens} ({cached / prompt_tokens:.0%})"
+                f"[{uid}]提示词缓存命中 {total_usage.get('cache_hit_tokens', 0)}/{prompt_tokens}"
             )
 
-        if total_tokens := usage.get("total_tokens"):
+        if any(total_usage.get(key) for key in ("prompt_tokens", "completion_tokens", "cache_hit_tokens")):
             try:
                 await self.token_manager.record_token_usage(
                     user_id=user_id,
                     group_id=group_id,
-                    prompt_tokens=usage.get("prompt_tokens", 0),
-                    completion_tokens=usage.get("completion_tokens", 0),
-                    total_tokens=total_tokens,
+                    prompt_tokens=total_usage.get("prompt_tokens", 0),
+                    completion_tokens=total_usage.get("completion_tokens", 0),
+                    cache_hit_tokens=total_usage.get("cache_hit_tokens", 0),
                     model_name=response.model,
                 )
             except Exception as e:
                 self.log.error(f"[{uid}]记录token使用失败: {e}")
+
+        total_tokens = usage.get("total_tokens", 0)
 
         if not self.chat_manager.turns.is_current(turn):
             #被抢占的轮次不更新共享上下文（不裁剪也不总结）
