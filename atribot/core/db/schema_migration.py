@@ -55,6 +55,25 @@ MIGRATIONS: tuple[Migration, ...] = (
             "ON atri_memory (created_at DESC)"
         ),
     ),
+    Migration(
+        version="003",
+        description="设置 random_page_cost=1.1 与 hnsw.ef_search=40,让向量查询真正走 HNSW 索引",
+        check_sql=(
+            "SELECT 1 FROM pg_db_role_setting s "
+            "JOIN pg_database d ON d.oid = s.setdatabase "
+            "WHERE d.datname = current_database() AND s.setrole = 0 "
+            "AND EXISTS (SELECT 1 FROM unnest(s.setconfig) c WHERE c = 'random_page_cost=1.1') "
+            "AND EXISTS (SELECT 1 FROM unnest(s.setconfig) c WHERE c = 'hnsw.ef_search=40')"
+        ),
+        apply_sql=(
+            "DO $$ "
+            "DECLARE dbname text := current_database(); "
+            "BEGIN "
+            "EXECUTE format('ALTER DATABASE %I SET random_page_cost = 1.1', dbname); "
+            "EXECUTE format('ALTER DATABASE %I SET hnsw.ef_search = 40', dbname); "
+            "END $$"
+        ),
+    ),
 )
 
 

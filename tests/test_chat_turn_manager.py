@@ -85,7 +85,7 @@ async def test_incremental_messages_are_handed_to_next_turn():
                 ]
             })())
 
-    # first = await manager.submit("user:2", with_tools)
+    first = await manager.submit("user:2", with_tools)
     await started.wait()
 
     captured: dict[str, list] = {}

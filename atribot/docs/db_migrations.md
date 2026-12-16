@@ -37,3 +37,28 @@ ADD COLUMN IF NOT EXISTS play_role VARCHAR(255);
 CREATE INDEX IF NOT EXISTS idx_atri_memory_created
 ON atri_memory (created_at DESC);
 ```
+
+---
+
+## 003 - 设置向量检索性能参数（random_page_cost / hnsw.ef_search）
+
+- **日期**：2026-12-16
+- **目的**：PostgreSQL 默认 `random_page_cost = 4.0`（机械盘假设），规划器认为全表 `Seq Scan` 比走 HNSW 索引更便宜，导致 `idx_atri_memory_vector` 完全未被使用（实测 35k 行：97ms → 3ms）。同时把 `hnsw.ef_search` 从 100 降到 40（实测 top-10 召回率仍为 100%）。
+- **改动**：使用 `ALTER DATABASE <当前库>` 设置两个库级参数，只影响当前库、对新连接立即生效，不再使用实例级 `ALTER SYSTEM SET hnsw.ef_search = 100`。
+- **SQL**：
+
+```sql
+DO $$
+DECLARE dbname text := current_database();
+BEGIN
+    EXECUTE format('ALTER DATABASE %I SET random_page_cost = 1.1', dbname);
+    EXECUTE format('ALTER DATABASE %I SET hnsw.ef_search = 40', dbname);
+END $$;
+```
+
+- **说明**：
+  - 迁移通过 `pg_db_role_setting` 检查当前库是否已设置这两个值，已设置则跳过，幂等可重复执行。
+  - 动态取 `current_database()` 执行，兼容 Docker 中自定义的 `ATRI_DB_NAME`。
+  - 数据库级参数对**新建连接**生效；迁移执行时连接池可能已建立旧连接，Bot 重启（或重连）后生效。
+  - 同步更新了新建库脚本：`docker/db/info.sql`、`docker/db/init/01-init.sh`、`atribot/docs/PostgreSQL基础.sql`。
+  - 校验（重连后）：`SHOW random_page_cost;` 返回 `1.1`，`SELECT current_setting('hnsw.ef_search', true);` 返回 `40`；`EXPLAIN` 向量查询应出现 `Index Scan using idx_atri_memory_vector`。

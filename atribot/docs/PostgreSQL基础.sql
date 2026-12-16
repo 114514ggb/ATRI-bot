@@ -25,9 +25,8 @@
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pgroonga;
 
--- 向量索引配置
-ALTER SYSTEM SET hnsw.ef_search = 100;
--- SELECT pg_reload_conf();
+ALTER DATABASE atri SET random_page_cost = 1.1; -- SSD 代价模型，机械硬盘用默认的4.0即可
+ALTER DATABASE atri SET hnsw.ef_search = 40; 
 
 /* ==========================================================================
    1. 清理与枚举定义
