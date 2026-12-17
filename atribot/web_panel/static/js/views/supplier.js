@@ -15,12 +15,25 @@ let mode = 'form';
 
 /* ---------- 表单渲染 ---------- */
 
+function renderHeaderRow(key, value) {
+  return `<div class="kv-row header-row">
+    <div class="kv-line">
+      <input class="input mono kv-key" data-sup="header-key" value="${escapeHtml(String(key ?? ''))}" placeholder="请求头名，如 X-Api-Version" spellcheck="false" autocomplete="off">
+      <div class="kv-value"><input class="input mono" data-sup="header-value" value="${escapeHtml(String(value ?? ''))}" placeholder="值，可用 {{session_uuid}} / {{user_id}}" spellcheck="false" autocomplete="off"></div>
+      <button class="icon-btn del" data-sup="del-header" title="删除该请求头">${icon('trash')}</button>
+    </div>
+  </div>`;
+}
+
 function renderSupplierCard(supplier, idx) {
   const isPool = Array.isArray(supplier.api_key);
   const pool = isPool ? supplier.api_key : [];
   const singleKey = isPool ? '' : supplier.api_key || '';
 
   const models = Object.entries(supplier.models || {});
+  const headerRows = Object.entries(supplier.headers || {})
+    .map(([key, value]) => renderHeaderRow(key, value))
+    .join('');
   const modelRows = models
     .map(([name, senses], mi) => `
       <tr>
@@ -77,6 +90,14 @@ function renderSupplierCard(supplier, idx) {
           </div>
         </div>
         <div style="margin-top:10px"><button class="btn sm" data-sup="add-model">${icon('plus')} 添加模型</button></div>
+      </div>
+
+      <div class="field">
+        <div class="field-label">自定义请求头 <span class="muted small">（留空不发送；值支持 {{session_uuid}} 由 user_id 派生的固定 UUID v4、{{user_id}}）</span></div>
+        <div class="sortable-list" data-sup="headers">
+          ${headerRows || '<p class="muted kv-empty" style="margin:2px 0 10px">未配置自定义请求头</p>'}
+        </div>
+        <div style="margin-top:10px"><button class="btn sm" data-sup="add-header">${icon('plus')} 添加请求头</button></div>
       </div>
     </div>`;
 }
@@ -155,6 +176,31 @@ function bindForm(section) {
       return;
     }
 
+    const delHeader = e.target.closest('[data-sup="del-header"]');
+    if (delHeader) {
+      const row = delHeader.closest('.header-row');
+      const list = row.parentElement;
+      row.remove();
+      if (!list.querySelector('.header-row')) {
+        list.innerHTML = '<p class="muted kv-empty" style="margin:2px 0 10px">未配置自定义请求头</p>';
+      }
+      refreshDirty();
+      return;
+    }
+
+    const addHeader = e.target.closest('[data-sup="add-header"]');
+    if (addHeader) {
+      const list = addHeader.closest('.supplier-card').querySelector('[data-sup="headers"]');
+      list.querySelector('.kv-empty')?.remove();
+      const tmp = document.createElement('div');
+      tmp.innerHTML = renderHeaderRow('', '');
+      const row = tmp.firstElementChild;
+      list.appendChild(row);
+      row.querySelector('[data-sup="header-key"]').focus();
+      refreshDirty();
+      return;
+    }
+
     const copyBtn = e.target.closest('[data-sup="copy"]');
     if (copyBtn) {
       const card = copyBtn.closest('.supplier-card');
@@ -226,18 +272,27 @@ function readCard(card) {
     models[name] = senses;
   });
 
+  const headers = {};
+  card.querySelectorAll('[data-sup="headers"] .header-row').forEach((row) => {
+    const key = row.querySelector('[data-sup="header-key"]')?.value.trim();
+    if (!key) return;
+    headers[key] = row.querySelector('[data-sup="header-value"]')?.value ?? '';
+  });
+
   const poolEl = card.querySelector('[data-sup="apikey-pool"]');
   const singleEl = card.querySelector('[data-sup="apikey"]');
   const api_key = poolEl
     ? Array.from(poolEl.querySelectorAll('.chip')).map((c) => c.textContent.trim())
     : singleEl?.value || '';
 
-  return {
+  const data = {
     name: card.querySelector('[data-sup="name"]').textContent.trim(),
     base_url: card.querySelector('[data-sup="base_url"]').value.trim(),
     api_key,
     models,
   };
+  if (Object.keys(headers).length) data.headers = headers;
+  return data;
 }
 
 function buildPayload() {

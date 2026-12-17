@@ -17,6 +17,26 @@
             }
         },
         {
+            "name":"opencodeのgo",
+            "base_url":"https://opencode.ai/inference/go/openai/v1/chat/completions",
+            "api_key":"oc_sk_114514",
+            "headers": {
+                "x-opencode-session": "{{session_uuid}}"
+            },
+            "models":{
+                "glm-5.3-flash": {
+                    "visual_sense": true
+                },
+                "deepseek-v4.1-flash": {
+                    "visual_sense": true
+                },
+                "subq-savant-1.4-free": {
+                    "visual_sense": true
+                },
+                "beam-contributor": {}
+            }
+        },
+        {
             "name":"bigModel",
             "base_url":"https://open.bigmodel.cn/api/paas/v4/chat/completions",
             "api_key":"https://open.bigmodel.cn/ (免费)质谱模型的api_key用于视觉辅助没有的视觉的模型提供文字描述",

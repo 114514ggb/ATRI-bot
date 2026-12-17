@@ -9,7 +9,7 @@
             "connection_type": "WebSocket_client",
             "access_token": "ATRI114514",
             "url": "127.0.0.1:8888",       # 连接地址
-            "enabled": True,               # 可选,默认 true
+            "enabled": True,               # 可选,默认 True
             "source_name": ""              # 可选,空=取平台名
         },
         "luckylillia": {
@@ -49,7 +49,7 @@
             "connection_type": "qqbot",
             "app_id": "",                  # QQ 开放平台机器人 AppID
             "app_secret": "",              # QQ 开放平台机器人 AppSecret(敏感,不要提交到仓库)
-            "sandbox": False,              # 可选,true=沙箱环境 sandbox.api.sgroup.qq.com
+            "sandbox": False,              # 可选,True=沙箱环境 sandbox.api.sgroup.qq.com
             "text_chunk_size": 1500,       # 可选,单条文本最大字符数,超出自动分片
             "max_passive_replies": 5,      # 可选,同一条入站消息最多被动回复次数(官方上限 5)
             "allow_proactive": False,      # 可选,无被动回复目标时是否发送主动消息(受官方配额限制)
@@ -332,6 +332,26 @@
                 },
                 "deepseek-reasoner": {#可以不写代表默认都不支持
                 }
+            }
+        },
+        {
+            "name":"opencodeのgo",
+            "base_url":"https://opencode.ai/inference/go/openai/v1/chat/completions",
+            "api_key":"oc_sk_114514",
+            "headers": {
+                "x-opencode-session": "{{session_uuid}}"
+            },#请求头自定义，也可以插入{{session_uuid}}或{{user_id}}来替换成每个会话的id标识
+            "models":{
+                "glm-5.3-flash": {
+                    "visual_sense": True
+                },
+                "deepseek-v4.1-flash": {
+                    "visual_sense": True
+                },
+                "subq-savant-1.4-free": {
+                    "visual_sense": True
+                },
+                "beam-contributor": {}
             }
         },
         {

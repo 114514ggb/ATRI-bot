@@ -455,6 +455,18 @@ def _validate_supplier_config(data: dict) -> None:
             raise HTTPException(status_code=400, detail=f"api[{i}].base_url 不能为空")
         if not supplier.get("api_key"):
             raise HTTPException(status_code=400, detail=f"api[{i}].api_key 不能为空")
+        headers = supplier.get("headers")
+        if headers is not None:
+            if not isinstance(headers, dict):
+                raise HTTPException(status_code=400, detail=f"api[{i}].headers 必须是对象")
+            for key, value in headers.items():
+                if not isinstance(key, str) or not key.strip():
+                    raise HTTPException(status_code=400, detail=f"api[{i}].headers 的键必须是非空字符串")
+                if value is not None and not isinstance(value, (str, int, float, bool)):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"api[{i}].headers.{key} 必须是字符串/数字/布尔或 null",
+                    )
 
 
 @router.get("/api/config")
@@ -515,6 +527,7 @@ async def api_get_supplier_config(_: None = Depends(_auth)) -> Dict[str, Any]:
             {
                 "name": item.get("name", ""),
                 "base_url": item.get("base_url", ""),
+                "headers": item.get("headers") if isinstance(item.get("headers"), dict) else {},
                 "models": models,
             }
         )

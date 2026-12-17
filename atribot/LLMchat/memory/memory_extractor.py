@@ -1,11 +1,20 @@
 import asyncio
 import json
 import time
+from collections.abc import Mapping
 from datetime import datetime
 from logging import Logger
-from typing import Dict, List
+from typing import Any, Dict, List
 
-from atribot.common_utils import extract_json_from_text
+from atribot.common_utils import (
+    MEMORY_API_USER_ID,
+    MEMORY_CONSOLIDATION_API_USER_ID,
+    MEMORY_GROUP_API_USER_ID,
+    MEMORY_GROUP_DECISION_API_USER_ID,
+    MEMORY_PRIVATE_API_USER_ID,
+    MEMORY_SUMMARIZE_API_USER_ID,
+    extract_json_from_text,
+)
 from atribot.core.service_container import container
 from atribot.core.type.context_types import Context
 from atribot.LLMchat.memory.memory_retriever import MemoryRetriever
@@ -18,6 +27,13 @@ from atribot.LLMchat.memory.prompts import (
 )
 from atribot.LLMchat.model_api.universal_async_llm_api import universal_ai_api
 from atribot.LLMchat.RAG.rag import RAGManager
+
+_PROMPT_API_USER_IDS = {
+    FACT_RETRIEVAL_PROMPT: MEMORY_PRIVATE_API_USER_ID,
+    GROUP_MEMORY_DECISION_PROMPT: MEMORY_GROUP_DECISION_API_USER_ID,
+    SUMMARIZE_CONTEXT_SYSTEM_PROMPT: MEMORY_SUMMARIZE_API_USER_ID,
+    MEMORY_CONSOLIDATION_PROMPT: MEMORY_CONSOLIDATION_API_USER_ID,
+}
 
 
 class MemoryExtractor:
@@ -40,15 +56,24 @@ class MemoryExtractor:
         self.request_semaphore = asyncio.Semaphore(request_concurrency_limit)
         
         
-    async def extract_stored_message(self, messages:List[Dict[str,str]], user_id:int|str)->None:
+    async def extract_stored_message(
+        self,
+        messages: List[Dict[str, str]],
+        user_id: int | str,
+        *,
+        headers: Mapping[str, Any] | None = None,
+    ) -> None:
         """对个人聊天,从提取到存入向量数据库全流程
 
         Args:
             messages (List[Dict[str,str]]): 上下文消息
             user_id (int | str): 用户ID
+            headers: 覆盖供应商配置的自定义请求头
         """
-        if summarize_list :=  await self.extract_and_summarize_facts(str(messages)):
-            embeddings = await self.rag.calculate_embedding(summarize_list)
+        if summarize_list := await self.extract_and_summarize_facts(str(messages), headers=headers):
+            embeddings = await self.rag.calculate_embedding(
+                summarize_list, headers=headers, user_id=MEMORY_API_USER_ID
+            )
             if embeddings and isinstance(embeddings[0], (int, float)):
                 embeddings = [embeddings]
             if not embeddings or len(embeddings) < len(summarize_list):
@@ -63,15 +88,23 @@ class MemoryExtractor:
             ])
 
 
-    async def extract_stored_group_message(self, messages_str:str, bot_id:int|str, group_id:int|str)->None:
+    async def extract_stored_group_message(
+        self,
+        messages_str: str,
+        bot_id: int | str,
+        group_id: int | str,
+        *,
+        headers: Mapping[str, Any] | None = None,
+    ) -> None:
         """对于群聊,从提取总结到存入向量数据库全流程
 
         Args:
             messages_str (str): 上下文消息,的字符串
             group_id (int | str): 群号
             bot_id (int|str): 总结排除在外的bot的qq号
+            headers: 覆盖供应商配置的自定义请求头
         """
-        result:Dict = await self.extract_and_summarize_group_facts(messages_str, bot_id)
+        result: Dict = await self.extract_and_summarize_group_facts(messages_str, bot_id, headers=headers)
 
         self.log.info(f"群消息总结信息:{result}")
 
@@ -100,7 +133,9 @@ class MemoryExtractor:
                     ))
 
         if pending:
-            embeddings = await self.rag.calculate_embedding([row[3] for row in pending])
+            embeddings = await self.rag.calculate_embedding(
+                [row[3] for row in pending], headers=headers, user_id=MEMORY_API_USER_ID
+            )
             if embeddings and isinstance(embeddings[0], (int, float)):
                 embeddings = [embeddings]
             if not embeddings or len(embeddings) < len(pending):
@@ -119,7 +154,9 @@ class MemoryExtractor:
                     timestamp = int(datetime.strptime(group_topic.get("occurrence_time"), "%Y-%m-%d %H:%M:%S").timestamp())
                 except (ValueError, TypeError):
                     timestamp = int(datetime.now().timestamp())
-                if topic_embeddings := await self.rag.calculate_embedding(topic_text):
+                if topic_embeddings := await self.rag.calculate_embedding(
+                    topic_text, headers=headers, user_id=MEMORY_API_USER_ID
+                ):
                     args_list.append((
                         None,
                         group_id,
@@ -136,7 +173,14 @@ class MemoryExtractor:
         if args_list:
             await self.vector_store.batch_add_memories(args_list)
 
-    async def extract_stored_group_message_advanced(self, messages_str:str, bot_id:int|str, group_id:int|str)->None:
+    async def extract_stored_group_message_advanced(
+        self,
+        messages_str: str,
+        bot_id: int | str,
+        group_id: int | str,
+        *,
+        headers: Mapping[str, Any] | None = None,
+    ) -> None:
         """对于群聊,从提取总结到存入向量数据库全流程(高级版本：带有回忆过滤和更新合并机制)
         但是并发可能会带来一些问题,后面是记忆是改动是批量插入的，查找的记忆中不包含并发中的改动，可能会相互依赖导致更新成问题？
         虽然但是，这个应该是最快的了，批量加并发了
@@ -145,8 +189,9 @@ class MemoryExtractor:
             messages_str (str): 上下文消息,的字符串
             group_id (int | str): 群号
             bot_id (int|str): 总结排除在外的bot的qq号
+            headers: 覆盖供应商配置的自定义请求头
         """
-        result:Dict = await self.extract_and_summarize_group_facts(messages_str, bot_id)
+        result: Dict = await self.extract_and_summarize_group_facts(messages_str, bot_id, headers=headers)
         
         self.log.info(f"群消息总结信息:{result}")
         if not result:
@@ -221,7 +266,8 @@ class MemoryExtractor:
                     limit=5,
                     group_id=group_id,
                     user_id=user_id,
-                    category=category
+                    category=category,
+                    headers=headers,
                 ):
                     candidates.append({
                         "memory_id": r["memory_id"],
@@ -259,7 +305,8 @@ class MemoryExtractor:
                 
                 decision = await self.request_return_json_content(
                     message=prompt_input,
-                    play_role=GROUP_MEMORY_DECISION_PROMPT
+                    play_role=GROUP_MEMORY_DECISION_PROMPT,
+                    headers=headers,
                 )
                 
                 self.log.info(f"群消息总结,后决策json:{decision}")
@@ -287,7 +334,11 @@ class MemoryExtractor:
         if not text_to_embed:
             return
 
-        emb_iter = iter(await self.rag.calculate_embedding(text_to_embed))
+        emb_iter = iter(
+            await self.rag.calculate_embedding(
+                text_to_embed, headers=headers, user_id=MEMORY_API_USER_ID
+            )
+        )
 
         add_args_list = []
         update_args_list = []
@@ -358,26 +409,43 @@ class MemoryExtractor:
             await self.vector_store.batch_update_memories(update_args_list)
                      
         
-    async def extract_and_summarize_facts(self, message:str)->List[str|None]:
+    async def extract_and_summarize_facts(
+        self,
+        message: str,
+        *,
+        headers: Mapping[str, Any] | None = None,
+    ) -> List[str | None]:
         """从用户输入文本中提取关键信息,并总结成一个结构化的事实.可以输入多条,但是不适用于多人聊天环境
 
         Args:
             message (str): 输入文本
+            headers: 覆盖供应商配置的自定义请求头
 
         Returns:
             list[str]: 可能为空的总结str
         """
-        if return_json := await self.request_return_json_content(message, FACT_RETRIEVAL_PROMPT):
+        if return_json := await self.request_return_json_content(
+            message,
+            FACT_RETRIEVAL_PROMPT,
+            headers=headers,
+        ):
             return return_json.get("facts",[])
         else:
             return []
         
-    async def extract_and_summarize_group_facts(self, message:str, bot_id:int|str)->Dict:
+    async def extract_and_summarize_group_facts(
+        self,
+        message: str,
+        bot_id: int | str,
+        *,
+        headers: Mapping[str, Any] | None = None,
+    ) -> Dict:
         """从群聊文本中提取关键信息,并总结成一个结构化的事实
 
         Args:
             message (str): 输入文本
             bot_id (int): 自己的id
+            headers: 覆盖供应商配置的自定义请求头
 
         Returns:
             Dict: 可能为空的总结,格式为:
@@ -403,29 +471,46 @@ class MemoryExtractor:
               }
             }
         """
-        if return_json := await self.request_return_json_content(message, PURE_GROUP_FACT_RETRIEVAL_PROMPT+f"\n请详细记录bot账号<user_id>{bot_id}</user_id>相关的,但是不要记录bot的"):
+        if return_json := await self.request_return_json_content(
+            message,
+            PURE_GROUP_FACT_RETRIEVAL_PROMPT + f"\n请详细记录bot账号<user_id>{bot_id}</user_id>相关的,但是不要记录bot的",
+            headers=headers,
+        ):
             return return_json
         else:
             return {}
         
-    async def summarize_context(self, context:str)->str:
+    async def summarize_context(
+        self,
+        context: str,
+        *,
+        headers: Mapping[str, Any] | None = None,
+    ) -> str:
         """对一段文本进行关键性总结,为模型进行上下文压缩
 
         Args:
             context (str): 要进行总结的文本
+            headers: 覆盖供应商配置的自定义请求头
 
         Returns:
             str: 总结后的文本
         """
         if return_json := await self.request_return_json_content(
             message = context, 
-            play_role = SUMMARIZE_CONTEXT_SYSTEM_PROMPT
+            play_role = SUMMARIZE_CONTEXT_SYSTEM_PROMPT,
+            headers=headers,
         ):
             return return_json.get("summarize","")
         else:
             return ""
 
-    async def merge_cluster_event_with_llm(self, category: str, cluster_rows: List[dict]) -> str | None:
+    async def merge_cluster_event_with_llm(
+        self,
+        category: str,
+        cluster_rows: List[dict],
+        *,
+        headers: Mapping[str, Any] | None = None,
+    ) -> str | None:
         """交给llm来合并相似的语句"""
 
         payload = {
@@ -444,18 +529,33 @@ class MemoryExtractor:
         result = await self.request_return_json_content(
             message=payload,
             play_role=MEMORY_CONSOLIDATION_PROMPT,
+            headers=headers,
         )
         merged_event = result.get("merged_event") if isinstance(result, dict) else None
         if isinstance(merged_event, str) and len(merged_event.strip()) > 2:
             return merged_event.strip()
         return None
 
-    async def request_return_json_content(self, message:str, play_role:str)->Dict:
+    @staticmethod
+    def _api_user_id_for_prompt(play_role: str) -> str:
+        """按提示词类型返回记忆模块固定的请求侧 user_id（不按用户/群隔离）"""
+        if play_role.startswith(PURE_GROUP_FACT_RETRIEVAL_PROMPT):
+            return MEMORY_GROUP_API_USER_ID
+        return _PROMPT_API_USER_IDS.get(play_role, MEMORY_API_USER_ID)
+
+    async def request_return_json_content(
+        self,
+        message: str,
+        play_role: str,
+        *,
+        headers: Mapping[str, Any] | None = None,
+    ) -> Dict:
         """发起请求获取json
 
         Args:
             message (str): Input
             play_role (str): 人物提示词
+            headers: 覆盖供应商配置的自定义请求头
 
         Returns:
             Dict: 可能为空的模型返回
@@ -480,7 +580,12 @@ class MemoryExtractor:
             try:
                 async with self.request_semaphore:
                     assistant_content:str = (
-                        await self.supplier.generate_json_ample(self.model, parameters)
+                        await self.supplier.generate_json_ample(
+                            self.model,
+                            parameters,
+                            headers=headers,
+                            user_id=self._api_user_id_for_prompt(play_role),
+                        )
                     )['choices'][0]['message'].get('content')
             except Exception as e:
                 self.log.error(f"第{i}次总结请求出错:{e}")

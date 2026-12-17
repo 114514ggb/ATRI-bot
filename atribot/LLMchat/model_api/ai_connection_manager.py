@@ -1,6 +1,6 @@
 import json
 from dataclasses import dataclass, field
-from typing import Dict
+from typing import Any, Dict
 
 from atribot.core.atri_config import atriConfig
 from atribot.core.service_container import ServiceBase
@@ -28,6 +28,9 @@ class ai_api_connection:
     
     model_parameter: Dict[str, any] = field(default_factory=dict)
     """模型默认参数"""
+
+    headers: Dict[str, Any] = field(default_factory=dict)
+    """自定义请求头（占位符 {{session_uuid}} / {{user_id}} 每次请求解析）"""
     
     connection_object: model_api_basics|None = field(default=None)
     """用于连接的实例（延迟初始化）"""
@@ -38,10 +41,13 @@ class ai_api_connection:
             if self.base_url and self.api_key:
                 self.connection_object = universal_ai_api(
                     base_url=self.base_url,
-                    api_key=self.api_key
+                    api_key=self.api_key,
+                    extra_headers=self.headers,
                 )
             else:
                 raise ValueError("初始化供应商api缺少初始化的值!")
+        elif self.headers and hasattr(self.connection_object, "extra_headers"):
+            self.connection_object.extra_headers = self.headers
         if self.model_parameter is not None:
             self.connection_object.update_parameters(self.model_parameter)
     
@@ -76,23 +82,36 @@ class LLMConnectionManager(ServiceBase):
                 api_config:dict
                 try:
                     api_key = api_config["api_key"]
+                    raw_headers = api_config.get("headers")
+                    extra_headers: Dict[str, Any] = (
+                        {
+                            key: value
+                            for key, value in raw_headers.items()
+                            if isinstance(key, str) and key.strip() and value is not None and value != ""
+                        }
+                        if isinstance(raw_headers, dict)
+                        else {}
+                    )
                     
                     if isinstance(api_key,list):
                         #list就使用号池
                         connection_object = await ai_api_account_pool(
                             base_url=api_config["base_url"],
-                            api_key_pool=api_key
+                            api_key_pool=api_key,
+                            extra_headers=extra_headers,
                         ).initialize()
                     else:
                         connection_object = await universal_ai_api.create(
                             base_url=api_config["base_url"],
-                            api_key=api_key
+                            api_key=api_key,
+                            extra_headers=extra_headers,
                         )
 
                     connection = ai_api_connection(
                         name=api_config["name"],
                         model_dict=api_config.get("models", {}),
                         model_parameter=api_config.get("model_parameter", {}),
+                        headers=extra_headers,
                         connection_object = connection_object
                     )
                     
@@ -119,6 +138,7 @@ class LLMConnectionManager(ServiceBase):
                 base_url=config.get("base_url", ""),
                 api_key=config.get("api_key", ""),
                 model_dict=config.get("model_dict", {}),
+                headers=config.get("headers", {}),
                 connection_object=config["connection_object"],
                 model_parameter=config.get("model_parameter", None)
             )

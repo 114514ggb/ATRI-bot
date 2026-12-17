@@ -1,9 +1,11 @@
 import asyncio
 import json
+from collections.abc import Mapping
 from typing import Any, AsyncGenerator, Dict, List, overload
 
 import aiohttp
 
+from atribot.common_utils.llm_request_headers import resolve_request_headers
 from atribot.common_utils.net_utils import (
     create_session,
     create_tcp_connector,
@@ -22,9 +24,10 @@ class universal_ai_api(model_api_basics,StreamProcessor):
         self, 
         api_key = "", 
         base_url = "https://api.deepseek.com/chat/completions", 
-        tools = None
+        tools = None,
+        extra_headers: Mapping[str, Any] | None = None,
     ):
-        super().__init__(api_key=api_key,base_url=base_url)
+        super().__init__(api_key=api_key, base_url=base_url, extra_headers=extra_headers)
         
         self.headers = {
             'Accept': 'application/json',
@@ -42,9 +45,20 @@ class universal_ai_api(model_api_basics,StreamProcessor):
         self.client = None
         
     @classmethod
-    async def create(cls, api_key: str, base_url: str, tools: list = None):
+    async def create(
+        cls,
+        api_key: str,
+        base_url: str,
+        tools: list = None,
+        extra_headers: Mapping[str, Any] | None = None,
+    ):
         """推荐初始化的方法"""
-        instance = cls(api_key=api_key, base_url=base_url, tools=tools)
+        instance = cls(
+            api_key=api_key,
+            base_url=base_url,
+            tools=tools,
+            extra_headers=extra_headers,
+        )
         await instance.initialize()
         
         return instance
@@ -70,13 +84,41 @@ class universal_ai_api(model_api_basics,StreamProcessor):
         """异步关闭客户端"""
         await self.client.close()
 
-    async def _client_post(self,data:Dict,max_attempts:int=3)->Dict:
+    def build_request_headers(
+        self,
+        user_id: str | int | None = None,
+        headers: Mapping[str, Any] | None = None,
+    ) -> Dict[str, str]:
+        """生成本次请求的额外请求头
+
+        Args:
+            user_id: 请求侧 user_id，用于解析自定义头里的占位符
+            headers: 调用方本次传入的覆盖值；同名覆盖配置值，None/空串表示移除
+
+        Returns:
+            Dict[str, str]: 额外的请求头；无自定义头时为空字典
+        """
+        return resolve_request_headers(
+            self.extra_headers,
+            user_id=user_id,
+            overrides=headers,
+        )
+
+    async def _client_post(
+        self,
+        data: Dict,
+        max_attempts: int = 3,
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
+    ) -> Dict:
         attempts = max(1, max_attempts)
         retry_delay = 0.5
+        request_headers = self.build_request_headers(user_id, headers) or None
         for attempt in range(attempts):
             try:
                 async with self.client.post(
                     self.base_url,
+                    headers=request_headers,
                     json=data,
                     proxy=resolve_proxy(self.base_url),
                 ) as response:
@@ -107,18 +149,26 @@ class universal_ai_api(model_api_basics,StreamProcessor):
                     raise e
                 await asyncio.sleep(retry_delay * attempt)
     
-    async def client_post_stream(self, data: Dict) -> AsyncGenerator[ChatCompletionChunk]:
+    async def client_post_stream(
+        self,
+        data: Dict,
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
+    ) -> AsyncGenerator[ChatCompletionChunk]:
         """
         底层流式请求方法,返回支持的Server-Sent Events (SSE) 协议包裹的 JSON 数据
         
         Args:
             data (Dict): 请求体参数
+            headers: 覆盖的自定义请求头（同名覆盖配置值，None 移除）
+            user_id: 请求侧 user_id，用于解析自定义头里的占位符
             
         Yields:
             Dict: 原始的 chunk json 数据
         """
         max_retries = 3
         retry_delay = 0.5
+        request_headers = self.build_request_headers(user_id, headers) or None
         
         for attempt in range(max_retries):
             has_yielded = False
@@ -126,6 +176,7 @@ class universal_ai_api(model_api_basics,StreamProcessor):
             try:
                 async with self.client.post(
                     self.base_url,
+                    headers=request_headers,
                     json=data,
                     proxy=resolve_proxy(self.base_url),
                 ) as response:
@@ -181,6 +232,7 @@ class universal_ai_api(model_api_basics,StreamProcessor):
         messages: ChatMessages,
         tools: list[dict[str, Any]],
         user_id: str | None = None,
+        headers: Mapping[str, Any] | None = None,
     ) -> ChatCompletion:
         payload = {
             "model": model,
@@ -197,7 +249,7 @@ class universal_ai_api(model_api_basics,StreamProcessor):
         
         for attempt in range(max_retries + 1):
 
-            ret = await self._client_post(payload)
+            ret = await self._client_post(payload, headers=headers, user_id=user_id)
             
             if ret.get('choices'):#fuck None return
                 return ret
@@ -213,6 +265,8 @@ class universal_ai_api(model_api_basics,StreamProcessor):
         model: str,
         messages: ChatMessages,
         max_attempts: int = 3,
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
     ) -> ChatCompletion:
         """请求生成文本,轻量参数,无工具调用,返回全部内容
 
@@ -220,22 +274,36 @@ class universal_ai_api(model_api_basics,StreamProcessor):
             model: 模型名
             messages: 消息列表
             max_attempts: 最大尝试次数（含首次请求），识别类辅助调用可传 1 关闭重试
+            headers: 覆盖的自定义请求头（同名覆盖配置值，None 移除）
+            user_id: 请求侧 user_id，用于解析自定义头里的占位符
         """
         payload = {
             "model": model,
             "messages": messages,
         }
-        return await self._client_post(payload, max_attempts=max_attempts)
+        if user_id:
+            payload["user_id"] = user_id
+        return await self._client_post(
+            payload, max_attempts=max_attempts, headers=headers, user_id=user_id
+        )
     
-    async def generate_json_ample(self, model: str, remainder: dict[str, Any]) -> ChatCompletion:
+    async def generate_json_ample(
+        self,
+        model: str,
+        remainder: dict[str, Any],
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
+    ) -> ChatCompletion:
         payload = {"model": model, **remainder}
+        if user_id and "user_id" not in payload:
+            payload["user_id"] = user_id
         
         max_retries = 3
         base_delay = 0.5
         
         for attempt in range(max_retries + 1):
 
-            ret = await self._client_post(payload)
+            ret = await self._client_post(payload, headers=headers, user_id=user_id)
                 
             if ret.get('choices'):#fuck None return
                 return ret
@@ -253,6 +321,8 @@ class universal_ai_api(model_api_basics,StreamProcessor):
         input: str,
         dimensions: int = 1024,
         encoding: str = "float",
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
     ) -> List[float]: ...
 
     @overload
@@ -262,6 +332,8 @@ class universal_ai_api(model_api_basics,StreamProcessor):
         input: list[str],
         dimensions: int = 1024,
         encoding: str = "float",
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
     ) -> List[List[float]]: ...
 
     async def generate_embedding_vector(
@@ -270,6 +342,8 @@ class universal_ai_api(model_api_basics,StreamProcessor):
         input: list[str] | str,
         dimensions: int = 1024,
         encoding: str = "float",
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
     ) -> List[List[float]] | List[float]:
         """异步调用指定的嵌入模型，将输入的文本转换为向量表示。
 
@@ -278,6 +352,8 @@ class universal_ai_api(model_api_basics,StreamProcessor):
             input (str | list[str]): 需要进行向量化的文本内容。可以是单个字符串，或一个字符串列表。
             dimensions (int): 输出向量的维度。默认为 1024
             encoding (str): 向量的编码格式。默认为 "float"。
+            headers: 覆盖的自定义请求头（同名覆盖配置值，None 移除）
+            user_id: 请求侧 user_id，用于解析自定义头里的占位符
 
         Returns:
             单条 str 输入 -> List[float]（单个向量）
@@ -290,7 +366,7 @@ class universal_ai_api(model_api_basics,StreamProcessor):
             "encoding_format": encoding,
         }
 
-        ret = await self._client_post(payload)
+        ret = await self._client_post(payload, headers=headers, user_id=user_id)
 
         try:
             vectors = self._parse_embedding_response(ret)
@@ -339,6 +415,17 @@ class universal_ai_api(model_api_basics,StreamProcessor):
 
         raise ValueError("无法识别的嵌入返回格式")
 
-    async def generate_json_ample_stream(self, model: str, remainder: dict[str, Any]) -> ChatCompletion:
-        return await self.process_stream_simple(self.client_post_stream({"model": model, **remainder}))
+    async def generate_json_ample_stream(
+        self,
+        model: str,
+        remainder: dict[str, Any],
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
+    ) -> ChatCompletion:
+        payload = {"model": model, **remainder}
+        if user_id and "user_id" not in payload:
+            payload["user_id"] = user_id
+        return await self.process_stream_simple(
+            self.client_post_stream(payload, headers=headers, user_id=user_id)
+        )
 

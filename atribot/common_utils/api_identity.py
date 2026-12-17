@@ -4,7 +4,8 @@ user_id 用于供应商侧的账号级隔离（内容安全 / KVCache / 调度�
 只使用字母、数字与下划线，满足常见供应商的字符集与 512 字节长度限制。
 """
 
-from uuid import uuid4
+from hashlib import sha256
+from uuid import UUID, uuid4
 
 PRIVATE_USER_PREFIX = "u_"
 """私聊的前缀"""
@@ -17,6 +18,27 @@ SUB_AGENT_ID_BASE = "atri"
 
 SUB_AGENT_ID_RANDOM_LENGTH = 8
 """子代理随机后缀长度"""
+
+_SESSION_UUID_NAMESPACE = b"atri-bot:session-isolation:"
+"""会话隔离 UUID 的哈希命名空间（改动会改变所有既有会话标识）"""
+
+MEMORY_API_USER_ID = "memory"
+"""记忆模块默认的请求侧 user_id（不按用户/群隔离）"""
+
+MEMORY_PRIVATE_API_USER_ID = "memory_private"
+"""私聊记忆提取提示词使用的请求侧 user_id"""
+
+MEMORY_GROUP_API_USER_ID = "memory_group"
+"""群聊记忆提取提示词使用的请求侧 user_id"""
+
+MEMORY_GROUP_DECISION_API_USER_ID = "memory_group_decision"
+"""群聊记忆更新决策提示词使用的请求侧 user_id"""
+
+MEMORY_SUMMARIZE_API_USER_ID = "memory_summarize"
+"""上下文总结提示词使用的请求侧 user_id"""
+
+MEMORY_CONSOLIDATION_API_USER_ID = "memory_consolidate"
+"""记忆合并整理提示词使用的请求侧 user_id"""
 
 
 def private_api_user_id(user_id: int | str) -> str:
@@ -80,3 +102,24 @@ def sub_agent_api_user_id(parent_user_id: str | None) -> str:
     base = parent_user_id or SUB_AGENT_ID_BASE
     suffix = uuid4().hex[:SUB_AGENT_ID_RANDOM_LENGTH]
     return f"{base}_sub_{suffix}"
+
+
+def session_uuid_for_user(user_id: str | int) -> str:
+    """由 user_id 派生固定不变的 UUID v4 格式会话标识
+
+    用于需要按会话隔离缓存/上下文的供应商请求头（例如 ``x-opencode-session``）：
+    同一 user_id 每次得到相同的 UUID，不同 user_id 相互隔离；
+    格式满足 RFC 4122 的 version 4 / variant 位。
+
+    Args:
+        user_id: 已推导好的请求侧 user_id（如 ``u_123456789``）
+
+    Returns:
+        str: 形如 ``xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx``
+    """
+    digest = bytearray(
+        sha256(_SESSION_UUID_NAMESPACE + str(user_id).encode("utf-8")).digest()[:16]
+    )
+    digest[6] = (digest[6] & 0x0F) | 0x40
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return str(UUID(bytes=bytes(digest)))

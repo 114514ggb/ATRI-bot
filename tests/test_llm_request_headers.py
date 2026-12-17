@@ -1,0 +1,306 @@
+"""LLM 自定义请求头与 user_id 派生会话 UUID 的测试"""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID
+
+import pytest
+from fastapi import HTTPException
+
+from atribot.common_utils.api_identity import session_uuid_for_user
+from atribot.common_utils.llm_request_headers import resolve_request_headers
+from atribot.LLMchat.model_api.ai_connection_manager import ai_api_connection
+from atribot.LLMchat.model_api.llm_api_account_pool import ai_api_account_pool
+from atribot.LLMchat.model_api.universal_async_llm_api import universal_ai_api
+from atribot.web_panel.routes.config import _validate_supplier_config
+
+
+def test_session_uuid_is_stable_uuid4_per_user() -> None:
+    first = session_uuid_for_user("u_123456789")
+    again = session_uuid_for_user("u_123456789")
+    other = session_uuid_for_user("u_987654321")
+
+    assert first == again
+    assert first != other
+    parsed = UUID(first)
+    assert parsed.version == 4
+    assert parsed.variant == UUID("00000000-0000-4000-8000-000000000000").variant
+
+
+def test_resolve_headers_expands_placeholders_and_skips_without_user() -> None:
+    headers = {
+        "x-opencode-session": "{{session_uuid}}",
+        "X-User": "{{user_id}}",
+        "X-Static": "yes",
+        "X-Empty": "",
+        "X-None": None,
+    }
+    resolved = resolve_request_headers(headers, user_id="u_42")
+    assert resolved == {
+        "x-opencode-session": session_uuid_for_user("u_42"),
+        "X-User": "u_42",
+        "X-Static": "yes",
+    }
+
+    without_user = resolve_request_headers(headers)
+    assert without_user == {"X-Static": "yes"}
+
+
+def test_resolve_headers_overrides_and_removal_are_case_insensitive() -> None:
+    headers = {"X-Api-Key": "from-config", "X-Session": "{{session_uuid}}"}
+    resolved = resolve_request_headers(
+        headers,
+        user_id="u_1",
+        overrides={"x-api-key": "from-call", "X-SESSION": None, "X-Extra": "1"},
+    )
+    assert resolved == {"x-api-key": "from-call", "X-Extra": "1"}
+
+
+@pytest.mark.asyncio
+async def test_universal_api_sends_resolved_headers_per_request() -> None:
+    api = universal_ai_api(api_key="k", base_url="http://example.test/v1")
+    api.extra_headers = {"x-opencode-session": "{{session_uuid}}"}
+
+    seen: list[Any] = []
+
+    class _Response:
+        status = 200
+
+        async def json(self) -> dict[str, Any]:
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+        async def __aenter__(self) -> "_Response":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    class _Session:
+        def post(self, url: str, **kwargs: Any) -> _Response:
+            seen.append(kwargs.get("headers"))
+            return _Response()
+
+    api.client = _Session()  # type: ignore[assignment]
+
+    await api.generate_text_tools(
+        model="m",
+        messages=[],
+        tools=[],
+        user_id="u_7",
+        headers={"x-opencode-session": "override", "X-Call": "1"},
+    )
+    assert seen[-1] == {"x-opencode-session": "override", "X-Call": "1"}
+
+    await api.generate_json_ample(model="m", remainder={"messages": []}, user_id="u_7")
+    assert seen[-1] == {"x-opencode-session": session_uuid_for_user("u_7")}
+
+
+def test_account_pool_keeps_rotating_authorization_with_custom_headers() -> None:
+    from itertools import cycle
+
+    pool = ai_api_account_pool(api_key_pool=["sk-1", "sk-2"], base_url="http://x")
+    pool._headers_cycle = cycle(["sk-1", "sk-2"])
+    pool.extra_headers = {"x-opencode-session": "{{session_uuid}}"}
+
+    first = pool.build_request_headers("u_1", {"Authorization": "Bearer hacked"})
+    second = pool.build_request_headers("u_1")
+    assert first == {
+        "x-opencode-session": session_uuid_for_user("u_1"),
+        "Authorization": "Bearer sk-1",
+    }
+    assert second["Authorization"] == "Bearer sk-2"
+
+
+def test_connection_carries_configured_headers_to_api_object() -> None:
+    api = universal_ai_api(api_key="k", base_url="http://x")
+    connection = ai_api_connection(
+        name="s",
+        base_url="http://x",
+        api_key="k",
+        headers={"x-opencode-session": "{{session_uuid}}"},
+        connection_object=api,
+    )
+    assert connection.headers == {"x-opencode-session": "{{session_uuid}}"}
+    assert api.extra_headers == connection.headers
+
+
+def test_supplier_config_validation_accepts_headers_and_rejects_bad_shape() -> None:
+    base = {
+        "name": "s",
+        "base_url": "http://x",
+        "api_key": "k",
+        "models": {},
+    }
+    _validate_supplier_config({"api": [{**base, "headers": {"x-opencode-session": "{{session_uuid}}"}}]})
+
+    with pytest.raises(HTTPException):
+        _validate_supplier_config({"api": [{**base, "headers": ["bad"]}]})
+    with pytest.raises(HTTPException):
+        _validate_supplier_config({"api": [{**base, "headers": {"": "v"}}]})
+    with pytest.raises(HTTPException):
+        _validate_supplier_config({"api": [{**base, "headers": {"X": {"nested": 1}}}]})
+
+
+class _RecordingApi:
+    """记录记忆模块传入的 headers / user_id / payload 的假模型 API"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def generate_json_ample(
+        self,
+        model: str,
+        remainder: dict[str, Any],
+        headers: Any = None,
+        user_id: Any = None,
+    ) -> dict[str, Any]:
+        self.calls.append(
+            {"model": model, "payload": remainder, "headers": headers, "user_id": user_id}
+        )
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"summarize": "ok", "facts": ["fact-1"], '
+                        '"memories": [], "group_topic": {}}'
+                    }
+                }
+            ]
+        }
+
+
+class _FakeVectorStore:
+    def __init__(self) -> None:
+        self.stored: list[Any] = []
+
+    async def batch_add_memories(self, args: Any) -> None:
+        self.stored.extend(args)
+
+    async def batch_update_memories(self, args: Any) -> None:
+        return None
+
+
+class _RecordingRag:
+    """记录 calculate_embedding 传入的 headers / user_id"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.vector_store = _FakeVectorStore()
+
+    async def calculate_embedding(
+        self,
+        document: Any,
+        *,
+        headers: Any = None,
+        user_id: Any = None,
+    ) -> list[float]:
+        self.calls.append({"document": document, "headers": headers, "user_id": user_id})
+        return [0.1, 0.2]
+
+
+@pytest.mark.asyncio
+async def test_memory_extractor_uses_prompt_scoped_user_id() -> None:
+    from atribot.common_utils import (
+        MEMORY_API_USER_ID,
+        MEMORY_CONSOLIDATION_API_USER_ID,
+        MEMORY_GROUP_API_USER_ID,
+        MEMORY_GROUP_DECISION_API_USER_ID,
+        MEMORY_PRIVATE_API_USER_ID,
+        MEMORY_SUMMARIZE_API_USER_ID,
+    )
+    from atribot.LLMchat.memory.memory_extractor import MemoryExtractor
+    from atribot.LLMchat.memory.prompts import (
+        FACT_RETRIEVAL_PROMPT,
+        GROUP_MEMORY_DECISION_PROMPT,
+        MEMORY_CONSOLIDATION_PROMPT,
+        PURE_GROUP_FACT_RETRIEVAL_PROMPT,
+        SUMMARIZE_CONTEXT_SYSTEM_PROMPT,
+    )
+
+    api = _RecordingApi()
+    rag = _RecordingRag()
+    extractor = MemoryExtractor(
+        supplier=api,  # type: ignore[arg-type]
+        model_name="m",
+        rag=rag,  # type: ignore[arg-type]
+        retriever=object(),  # type: ignore[arg-type]
+        request_concurrency_limit=1,
+    )
+
+    overrides = {"x-call": "1"}
+    result = await extractor.summarize_context("ctx", headers=overrides)
+    assert result == "ok"
+    assert api.calls[-1]["headers"] == overrides
+    assert api.calls[-1]["user_id"] == MEMORY_SUMMARIZE_API_USER_ID
+
+    await extractor.extract_and_summarize_facts("m")
+    assert api.calls[-1]["user_id"] == MEMORY_PRIVATE_API_USER_ID
+
+    await extractor.extract_and_summarize_group_facts("m", bot_id=1)
+    assert api.calls[-1]["user_id"] == MEMORY_GROUP_API_USER_ID
+
+    await extractor.request_return_json_content("m", GROUP_MEMORY_DECISION_PROMPT)
+    assert api.calls[-1]["user_id"] == MEMORY_GROUP_DECISION_API_USER_ID
+
+    await extractor.merge_cluster_event_with_llm("fact", [])
+    assert api.calls[-1]["user_id"] == MEMORY_CONSOLIDATION_API_USER_ID
+
+    await extractor.request_return_json_content("m", "unrelated")
+    assert api.calls[-1]["user_id"] == MEMORY_API_USER_ID
+
+    await extractor.extract_stored_message([], 123)
+    assert extractor.rag.calls[-1]["user_id"] == MEMORY_API_USER_ID
+    assert api.calls[-1]["user_id"] == MEMORY_PRIVATE_API_USER_ID
+
+    assert extractor._api_user_id_for_prompt(FACT_RETRIEVAL_PROMPT) == MEMORY_PRIVATE_API_USER_ID
+    assert extractor._api_user_id_for_prompt(PURE_GROUP_FACT_RETRIEVAL_PROMPT) == MEMORY_GROUP_API_USER_ID
+    assert extractor._api_user_id_for_prompt(SUMMARIZE_CONTEXT_SYSTEM_PROMPT) == MEMORY_SUMMARIZE_API_USER_ID
+    assert extractor._api_user_id_for_prompt(MEMORY_CONSOLIDATION_PROMPT) == MEMORY_CONSOLIDATION_API_USER_ID
+
+
+@pytest.mark.asyncio
+async def test_memory_group_extraction_uses_group_prompt_ids() -> None:
+    from atribot.common_utils import MEMORY_GROUP_API_USER_ID
+    from atribot.LLMchat.memory.memory_extractor import MemoryExtractor
+
+    api = _RecordingApi()
+    rag = _RecordingRag()
+    extractor = MemoryExtractor(
+        supplier=api,  # type: ignore[arg-type]
+        model_name="m",
+        rag=rag,  # type: ignore[arg-type]
+        retriever=object(),  # type: ignore[arg-type]
+        request_concurrency_limit=1,
+    )
+
+    await extractor.extract_stored_group_message_advanced(
+        "messages", bot_id=1, group_id=456, headers={"x": "1"}
+    )
+    assert api.calls
+    assert api.calls[-1]["user_id"] == MEMORY_GROUP_API_USER_ID
+    assert {call["headers"].get("x") for call in api.calls} == {"1"}
+
+
+@pytest.mark.asyncio
+async def test_rag_calculate_embedding_forwards_headers_and_user_id() -> None:
+    from atribot.LLMchat.RAG.rag import RAGManager
+
+    rag = RAGManager.__new__(RAGManager)
+    rag.embedding_model = "embed"
+    rag.dimensions = 4
+    recorded: list[dict[str, Any]] = []
+
+    class _EmbeddingApi:
+        async def generate_embedding_vector(self, **kwargs: Any) -> list[float]:
+            recorded.append(kwargs)
+            return [0.5]
+
+    rag.embedding_api = _EmbeddingApi()  # type: ignore[assignment]
+
+    result = await rag.calculate_embedding(
+        "hello", headers={"x": "1"}, user_id="u_5"
+    )
+    assert result == [0.5]
+    assert recorded[-1]["headers"] == {"x": "1"}
+    assert recorded[-1]["user_id"] == "u_5"

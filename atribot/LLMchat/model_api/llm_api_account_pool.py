@@ -1,7 +1,8 @@
 import asyncio
 import json
+from collections.abc import Mapping
 from itertools import cycle
-from typing import AsyncGenerator, Dict, List
+from typing import Any, AsyncGenerator, Dict, List
 
 import aiohttp
 
@@ -20,15 +21,35 @@ class ai_api_account_pool(universal_ai_api):
         self, 
         api_key_pool:List[str] = None, 
         base_url:str = "https://api.deepseek.com/chat/completions", 
-        tools = None
+        tools = None,
+        extra_headers: Mapping[str, Any] | None = None,
     ):
-        super().__init__(base_url=base_url, tools=tools)
+        super().__init__(base_url=base_url, tools=tools, extra_headers=extra_headers)
         
         self._headers_cycle = cycle(api_key_pool if api_key_pool else [])
 
         self.client:aiohttp.ClientSession|None = None
+
+    def build_request_headers(
+        self,
+        user_id: str | int | None = None,
+        headers: Mapping[str, Any] | None = None,
+    ) -> Dict[str, str]:
+        """号池鉴权头 + 自定义头"""
+        build = super().build_request_headers(
+            user_id,
+            {**(headers or {}), "Authorization": None},
+        )
+        build["Authorization"] = f"Bearer {next(self._headers_cycle)}"
+        return build
     
-    async def _client_post(self,data:dict,max_attempts:int=3)->dict:
+    async def _client_post(
+        self,
+        data:dict,
+        max_attempts:int=3,
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
+    ) -> dict:
         attempts = max(1, max_attempts)
         retry_delay = 0.5
         for attempt in range(attempts):
@@ -36,7 +57,7 @@ class ai_api_account_pool(universal_ai_api):
                 
                 async with self.client.post(
                     self.base_url,
-                    headers={'Authorization': f'Bearer {next(self._headers_cycle)}'},
+                    headers=self.build_request_headers(user_id, headers),
                     json=data,
                     proxy=resolve_proxy(self.base_url),
                 ) as response:
@@ -87,12 +108,19 @@ class ai_api_account_pool(universal_ai_api):
             )
         return self
     
-    async def client_post_stream(self, data: Dict) -> AsyncGenerator[Dict, None]:
+    async def client_post_stream(
+        self,
+        data: Dict,
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
+    ) -> AsyncGenerator[Dict, None]:
         """
         底层流式请求方法,返回支持的Server-Sent Events (SSE) 协议包裹的 JSON 数据
         
         Args:
             data (Dict): 请求体参数
+            headers: 覆盖的自定义请求头（同名覆盖配置值，None 移除）
+            user_id: 请求侧 user_id，用于解析自定义头里的占位符
             
         Yields:
             Dict: 原始的 chunk json 数据
@@ -106,7 +134,7 @@ class ai_api_account_pool(universal_ai_api):
             try:
                 async with self.client.post(
                     self.base_url,
-                    headers={'Authorization': f'Bearer {next(self._headers_cycle)}'},
+                    headers=self.build_request_headers(user_id, headers),
                     json=data,
                     proxy=resolve_proxy(self.base_url),
                 ) as response:

@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from logging import Logger
 from typing import Any, AsyncGenerator
 
@@ -66,6 +67,7 @@ class model_api_basics(ABC):
     def __init__(self, 
             api_key = "", 
             base_url = "",
+            extra_headers: Mapping[str, Any] | None = None,
             **kwargs
         ):
         super().__init__(**kwargs)
@@ -78,6 +80,8 @@ class model_api_basics(ABC):
         
         self.base_url = base_url
         self.api_key = api_key
+        self.extra_headers: dict[str, Any] = dict(extra_headers or {})
+        """配置的自定义请求头"""
     
     @abstractmethod
     async def close(self) -> None:
@@ -85,12 +89,19 @@ class model_api_basics(ABC):
         ...
 
     @abstractmethod
-    async def client_post_stream(self, data: dict) -> AsyncGenerator[ChatCompletionChunk]:
+    async def client_post_stream(
+        self,
+        data: dict,
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
+    ) -> AsyncGenerator[ChatCompletionChunk]:
         """
         底层流式请求方法,返回支持的Server-Sent Events (SSE) 协议包裹的 JSON 数据
         
         Args:
             data (Dict): 请求体参数
+            headers: 覆盖的自定义请求头（同名覆盖配置值，None 移除）
+            user_id: 请求侧 user_id，用于解析自定义头里的占位符
             
         Yields:
             Dict: 原始的 chunk json 数据
@@ -104,6 +115,7 @@ class model_api_basics(ABC):
         messages: ChatMessages,
         tools: list[dict[str, Any]],
         user_id: str | None = None,
+        headers: Mapping[str, Any] | None = None,
     ) -> ChatCompletion:
         """请求生成文本,全量默认参数
 
@@ -112,6 +124,7 @@ class model_api_basics(ABC):
             messages (ChatMessages): 上下文
             tools (list[dict[str, Any]]): 可使用工具
             user_id (str | None): 请求体的 user_id,供应商侧隔离用
+            headers (Mapping[str, Any] | None): 覆盖的自定义请求头
 
         Returns:
             ChatCompletion: 原消息json
@@ -119,12 +132,20 @@ class model_api_basics(ABC):
         ...
     
     @abstractmethod
-    async def generate_json_ample(self, model: str, remainder: dict[str, Any]) -> ChatCompletion:
+    async def generate_json_ample(
+        self,
+        model: str,
+        remainder: dict[str, Any],
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | None = None,
+    ) -> ChatCompletion:
         """向发起请求,获取json,参数自定
 
         Args:
             model (str): 模型名称
             remainder (dict[str, Any]): 其他参数
+            headers (Mapping[str, Any] | None): 覆盖的自定义请求头
+            user_id (str | None): 请求侧 user_id,用于解析自定义头占位符
 
         Returns:
             ChatCompletion: 原消息json
@@ -132,12 +153,19 @@ class model_api_basics(ABC):
         ...
     
     @abstractmethod
-    async def generate_json_ample_stream(self, model: str, remainder: dict[str, Any]) -> ChatCompletion:
+    async def generate_json_ample_stream(
+        self,
+        model: str,
+        remainder: dict[str, Any],
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | None = None,
+    ) -> ChatCompletion:
         """向发起请求,获取json,参数自定,但是是以流式的方法处理数据,流式接受完成后返回总数据
 
         Args:
             model (str): 模型名称
             remainder (dict): 其他参数
+            headers (Mapping[str, Any] | None): 覆盖的自定义请求头
 
         Returns:
             dict: 处理后兼容非流式的json数据

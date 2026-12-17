@@ -1,8 +1,10 @@
+from collections.abc import Mapping
 from logging import Logger
 from typing import Any, Dict, List, Optional, Tuple
 
 from asyncpg import Record
 
+from atribot.common_utils import MEMORY_API_USER_ID
 from atribot.core.service_container import container
 from atribot.LLMchat.RAG.rag import RAGManager
 from atribot.LLMchat.RAG.vector_store import MemoryCategory
@@ -70,18 +72,27 @@ class MemoryRetriever:
             )
         return grouped_edges
    
-    async def query_recently_memory(self, text:str, limit:int = 5)->list[Record]:
+    async def query_recently_memory(
+        self,
+        text: str,
+        limit: int = 5,
+        *,
+        headers: Mapping[str, Any] | None = None,
+    ) -> list[Record]:
         """简单根据文本向量查询数据库最相似消息,返回余弦距离<0.5,和最近30天内的消息
 
         Args:
             text (str): 要文本搜索的文本,太长会截取
             limit (int): 返回最大数量
+            headers: 覆盖供应商配置的自定义请求头
 
         Returns:
             list[Record]: 返回查询到的表行最多limit条,
                 每条包含: user_id, group_id, event_time, event, category, importance, credibility
         """
-        if embeddin_list := await self.rag.calculate_embedding(text[:500]):
+        if embeddin_list := await self.rag.calculate_embedding(
+            text[:500], headers=headers, user_id=MEMORY_API_USER_ID
+        ):
 
             sql = """
             SELECT
@@ -107,19 +118,29 @@ class MemoryRetriever:
 
         return []
 
-    async def query_user_recently_memory(self, user_id:int, text:str, limit:int = 5)->list[Record]:
+    async def query_user_recently_memory(
+        self,
+        user_id: int,
+        text: str,
+        limit: int = 5,
+        *,
+        headers: Mapping[str, Any] | None = None,
+    ) -> list[Record]:
         """简单根据文本向量查询数据库user最相似消息,返回余弦距离<0.5,和最近30天内的消息
 
         Args:
 
             text (str): 要文本搜索的文本,太长会截取
             limit (int): 返回最大数量
+            headers: 覆盖供应商配置的自定义请求头
 
         Returns:
             list[Record]: 返回查询到的表行最多limit条,
                 每条包含: user_id, group_id, event_time, event, category, importance, credibility
         """
-        if embeddin_list := await self.rag.calculate_embedding(text[:500]):
+        if embeddin_list := await self.rag.calculate_embedding(
+            text[:500], headers=headers, user_id=MEMORY_API_USER_ID
+        ):
 
             sql = """
             SELECT
@@ -162,6 +183,7 @@ class MemoryRetriever:
         min_importance: Optional[int] = None,
         min_credibility: Optional[int] = None,
         update_stats: bool = False,
+        headers: Mapping[str, Any] | None = None,
     ) -> list[Record]:
         """
         通用向量查询接口
@@ -188,7 +210,11 @@ class MemoryRetriever:
         """
 
         return await self.vector_store.query_memories(
-            await self.rag.calculate_embedding(query_text) if query_text else None,
+            await self.rag.calculate_embedding(
+                query_text, headers=headers, user_id=MEMORY_API_USER_ID
+            )
+            if query_text
+            else None,
             limit,
             group_id,
             user_id,
@@ -227,6 +253,7 @@ class MemoryRetriever:
         access_weight: float = 0.1,
         time_decay_weight: float = 0.3,
         update_stats: bool = False,
+        headers: Mapping[str, Any] | None = None,
     ) -> list[Record]:
         """根据向量和全文进行混合召回,融合时间衰减评分最后返回记忆list
 
@@ -284,7 +311,9 @@ class MemoryRetriever:
             return []
 
         # 单条 str 输入返回单个向量(List[float]),直接作为查询向量使用
-        query_vector = await self.rag.calculate_embedding(query_text)
+        query_vector = await self.rag.calculate_embedding(
+            query_text, headers=headers, user_id=MEMORY_API_USER_ID
+        )
         if not query_vector:
             return []
 

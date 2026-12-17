@@ -345,19 +345,50 @@ class FakeModelApi:
     def update_parameters(self, new_parameters: dict[str, Any] | None) -> None:
         self.parameters = dict(new_parameters or {})
 
-    async def generate_json_ample(self, model: str, remainder: dict[str, Any]) -> dict[str, Any]:
-        return await self._respond("generate_json_ample", model, remainder)
+    async def generate_json_ample(
+        self,
+        model: str,
+        remainder: dict[str, Any],
+        headers: dict[str, Any] | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._respond(
+            "generate_json_ample",
+            model,
+            remainder,
+            headers=headers,
+            user_id=user_id,
+        )
 
-    async def generate_json_ample_stream(self, model: str, remainder: dict[str, Any]) -> dict[str, Any]:
-        return await self._respond("generate_json_ample_stream", model, remainder)
+    async def generate_json_ample_stream(
+        self,
+        model: str,
+        remainder: dict[str, Any],
+        headers: dict[str, Any] | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._respond(
+            "generate_json_ample_stream",
+            model,
+            remainder,
+            headers=headers,
+            user_id=user_id,
+        )
 
     async def generate_text_tools(
-        self, model: str, messages: Any, tools: Any = None, user_id: Any = None
+        self,
+        model: str,
+        messages: Any,
+        tools: Any = None,
+        user_id: Any = None,
+        headers: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await self._respond(
             "generate_text_tools",
             model,
             {"messages": messages, "tools": tools, "user_id": user_id},
+            headers=headers,
+            user_id=user_id,
         )
 
     async def client_post_stream(self, data: dict[str, Any] | None = None, *args: Any, **kwargs: Any):
@@ -367,6 +398,8 @@ class FakeModelApi:
             "entry": "client_post_stream",
             "model": payload.get("model"),
             "payload": payload,
+            "headers": kwargs.get("headers"),
+            "user_id": kwargs.get("user_id"),
         })
 
         if self.stream_scripts is not None:
@@ -383,8 +416,21 @@ class FakeModelApi:
                 raise RuntimeError(chunk["__error__"])
             yield chunk
 
-    async def _respond(self, entry: str, model: str, payload: dict[str, Any]) -> dict[str, Any]:
-        self.calls.append({"entry": entry, "model": model, "payload": payload})
+    async def _respond(
+        self,
+        entry: str,
+        model: str,
+        payload: dict[str, Any],
+        headers: dict[str, Any] | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        self.calls.append({
+            "entry": entry,
+            "model": model,
+            "payload": payload,
+            "headers": headers,
+            "user_id": user_id,
+        })
         if self.fail_times > 0:
             self.fail_times -= 1
             raise RuntimeError("模拟模型请求失败")
@@ -447,28 +493,82 @@ class FakeMemorySystem(MemorySystem):
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
-    async def query_user_recently_memory(self, user_id: int, text: str, limit: int = 5) -> list[Any]:
-        self.calls.append(("query_user_recently_memory", {"user_id": user_id, "limit": limit}))
+    async def query_user_recently_memory(
+        self,
+        user_id: int,
+        text: str,
+        limit: int = 5,
+        *,
+        headers: Any = None,
+    ) -> list[Any]:
+        self.calls.append((
+            "query_user_recently_memory",
+            {"user_id": user_id, "limit": limit, "headers": headers},
+        ))
         return []
 
-    async def query_recently_memory(self, text: str, limit: int = 5) -> list[Any]:
-        self.calls.append(("query_recently_memory", {"limit": limit}))
+    async def query_recently_memory(
+        self,
+        text: str,
+        limit: int = 5,
+        *,
+        headers: Any = None,
+    ) -> list[Any]:
+        self.calls.append((
+            "query_recently_memory",
+            {"limit": limit, "headers": headers},
+        ))
         return []
 
-    async def summarize_context(self, context: str) -> str:
-        self.calls.append(("summarize_context", {"length": len(context)}))
+    async def summarize_context(
+        self,
+        context: str,
+        *,
+        headers: Any = None,
+    ) -> str:
+        self.calls.append((
+            "summarize_context",
+            {"length": len(context), "headers": headers},
+        ))
         return ""
 
-    async def extract_stored_message(self, messages: Any, user_id: int | str) -> None:
-        self.calls.append(("extract_stored_message", {"user_id": user_id}))
+    async def extract_stored_message(
+        self,
+        messages: Any,
+        user_id: int | str,
+        *,
+        headers: Any = None,
+    ) -> None:
+        self.calls.append((
+            "extract_stored_message",
+            {"user_id": user_id, "headers": headers},
+        ))
 
-    async def extract_stored_group_message(self, messages_str: str, bot_id: int | str, group_id: int | str) -> None:
-        self.calls.append(("extract_stored_group_message", {"group_id": group_id}))
+    async def extract_stored_group_message(
+        self,
+        messages_str: str,
+        bot_id: int | str,
+        group_id: int | str,
+        *,
+        headers: Any = None,
+    ) -> None:
+        self.calls.append((
+            "extract_stored_group_message",
+            {"group_id": group_id, "headers": headers},
+        ))
 
     async def extract_stored_group_message_advanced(
-        self, messages_str: str, bot_id: int | str, group_id: int | str
+        self,
+        messages_str: str,
+        bot_id: int | str,
+        group_id: int | str,
+        *,
+        headers: Any = None,
     ) -> None:
-        self.calls.append(("extract_stored_group_message_advanced", {"group_id": group_id}))
+        self.calls.append((
+            "extract_stored_group_message_advanced",
+            {"group_id": group_id, "headers": headers},
+        ))
 
     async def query_memories(self, query_text: str = "", **kwargs: Any) -> list[Any]:
         self.calls.append(("query_memories", dict(kwargs)))

@@ -126,8 +126,8 @@
 | GET | `/api/config` | 读取主配置 config.json |
 | POST | `/api/config` | 保存主配置。Body：`{ "content": "<json 文本>" }`。保存前做结构校验（platforms / root_user_id / database / tool_presets / tts / initiative_chat_keyword_trigger / model.group_chat / model.private_chat）。保存后自动热重载发生变化的顶层配置段并触发订阅回调，返回 `hot_reloaded`（段名列表）、`presets_reloaded` / `keywords_reloaded`（本次是否刷新了工具预设与主动聊天关键词；独立面板/开发模式下没有运行时消费者时为 `false`，重启后生效） |
 | POST | `/api/config/rollback` | 回滚到 `.bak` 备份。Body：`{ "target": "config" \| "supplier" \| "mcp" }`。实现为"当前 ↔ 备份"互换，可再次调用撤销。无备份时 404。`target=config` 同样自动热重载变化的配置段并返回 `hot_reloaded` |
-| GET | `/api/supplier_config` | 读取供应商配置，额外返回解析好的 `suppliers: [{name, base_url, models: {模型名: {visual_sense, audio_sense, video_sense, document_sense}}}]` |
-| POST | `/api/supplier_config` | 保存供应商配置（校验 api 数组与 name/base_url/api_key） |
+| GET | `/api/supplier_config` | 读取供应商配置，额外返回解析好的 `suppliers: [{name, base_url, headers, models: {模型名: {visual_sense, audio_sense, video_sense, document_sense}}}]` |
+| POST | `/api/supplier_config` | 保存供应商配置（校验 api 数组与 name/base_url/api_key，及可选 headers 对象） |
 | GET | `/api/mcp_config` | 读取 MCP 配置（文件不存在时返回默认 `{ "mcpServers": {} }` 模板，`exists: false`） |
 | POST | `/api/mcp_config` | 保存 MCP 配置（仅校验 JSON 合法性） |
 

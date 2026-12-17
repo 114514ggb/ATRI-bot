@@ -112,6 +112,8 @@ class GenerationRequest():
     """当前模型是否支持视频输入，回退到备用模型时据此重建请求负载"""
     user_id: str | None = None
     """请求体中的 user_id,用于供应商侧的内容安全 / KVCache / 调度隔离"""
+    headers: dict[str, str] | None = None
+    """自定义请求头（同名覆盖，值为 None/空串表示移除）"""
     hooks: list[BaseLLMHooks] = field(default_factory=list)
     """生命周期钩子(见 atribot.LLMchat.hooks.BaseLLMHooks)"""
     preempt: asyncio.Event | None = None
@@ -151,6 +153,8 @@ class GenerationRequestSimplify():
     """当前模型是否支持视频输入，回退到备用模型时据此重建请求负载"""
     user_id: str | None = None
     """请求体中的 user_id,用于供应商侧的内容安全 / KVCache / 调度隔离"""
+    headers: dict[str, str] | None = None
+    """覆盖 supplier_config.json 的自定义请求头（同名覆盖，值为 None/空串表示移除）"""
     hooks: list[BaseLLMHooks] = field(default_factory=list)
     """生命周期钩子(见 atribot.LLMchat.hooks.BaseLLMHooks)"""
     preempt: asyncio.Event | None = None
@@ -316,6 +320,7 @@ class LLMCoordinator():
                 audio_sense=request.audio_sense,
                 video_sense=request.video_sense,
                 user_id=request.user_id,
+                headers=request.headers,
                 hooks=request.hooks,
             )
         )
@@ -494,7 +499,9 @@ class LLMCoordinator():
             payload["model"] = request.model
 
             try:
-                async for chunk in state.model_api.client_post_stream(payload):
+                async for chunk in state.model_api.client_post_stream(
+                    payload, headers=request.headers, user_id=request.user_id
+                ):
                     for event in accumulator.feed(chunk):
                         yield event
                 break
@@ -550,7 +557,10 @@ class LLMCoordinator():
             try:
                 if request.parameter:
                     api_reply: ChatCompletion = await state.model_api.generate_json_ample(
-                        model=request.model, remainder=payload
+                        model=request.model,
+                        remainder=payload,
+                        headers=request.headers,
+                        user_id=request.user_id,
                     )
                 else:
                     api_reply = await state.model_api.generate_text_tools(
@@ -558,6 +568,7 @@ class LLMCoordinator():
                         messages=payload["messages"],
                         tools=payload.get("tools") or [],
                         user_id=request.user_id,
+                        headers=request.headers,
                     )
             except Exception as e:
                 if attempt >= _MAX_EMPTY_RETRIES - 1:
@@ -1040,12 +1051,15 @@ class LLMCoordinator():
         if request.parameter:
             return await model_api.generate_json_ample(
                 model = request.model,
-                remainder = payload
+                remainder = payload,
+                headers = request.headers,
+                user_id = request.user_id,
             )
 
         return await model_api.generate_text_tools(
             model = request.model,
             messages = payload["messages"],
             tools = payload.get("tools") or [],
-            user_id = request.user_id
+            user_id = request.user_id,
+            headers = request.headers,
         )

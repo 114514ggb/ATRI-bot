@@ -1,5 +1,6 @@
 # from atribot.common import common
-from typing import overload
+from collections.abc import Mapping
+from typing import Any, overload
 
 from atribot.core.atri_config import atriConfig
 from atribot.core.service_container import container
@@ -51,16 +52,36 @@ class RAGManager:
         
         
     @overload
-    async def calculate_embedding(self, document: str) -> list[float]: ...
+    async def calculate_embedding(
+        self,
+        document: str,
+        *,
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
+    ) -> list[float]: ...
 
     @overload
-    async def calculate_embedding(self, document: list[str]) -> list[list[float]]: ...
+    async def calculate_embedding(
+        self,
+        document: list[str],
+        *,
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
+    ) -> list[list[float]]: ...
 
-    async def calculate_embedding(self, document: str | list[str]) -> list[list[float]] | list[float]:
+    async def calculate_embedding(
+        self,
+        document: str | list[str],
+        *,
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
+    ) -> list[list[float]] | list[float]:
         """用嵌入式模型把文本转换成向量
 
         Args:
             document (str | list[str]): 要转换成向量的文本,或是要批量转换的文本列表
+            headers: 覆盖供应商配置的自定义请求头
+            user_id: 请求侧 user_id,用于解析自定义头里的占位符
 
         Returns:
             单条 str 输入 -> list[float]（单个向量）
@@ -70,7 +91,9 @@ class RAGManager:
             model=self.embedding_model,
             input=document,
             dimensions=self.dimensions,
-            encoding="float"
+            encoding="float",
+            headers=headers,
+            user_id=user_id,
         )
         
         

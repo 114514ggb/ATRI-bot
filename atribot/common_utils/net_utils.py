@@ -181,6 +181,7 @@ def create_tcp_connector(**kwargs: Any) -> aiohttp.TCPConnector:
     """
     kwargs.setdefault("limit", 100)
     kwargs.setdefault("keepalive_timeout", 30)
+    # kwargs.setdefault("ssl", False)  # 抓包调试：临时关闭证书校验
     resolver = build_resolver()
     if resolver is not None:
         kwargs["resolver"] = resolver
@@ -227,7 +228,7 @@ def resolve_proxy(url: str) -> str | None:
         url: 目标 URL
 
     Returns:
-        str | None: 代理地址；None 表示直连
+        str | None: 代理地址 None 表示直连
     """
     config = get_network_config()
     proxy = (config.proxy or "").strip()

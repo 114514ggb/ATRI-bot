@@ -3,7 +3,7 @@ import time
 from logging import Logger
 from typing import Dict, List, Optional, Tuple
 
-from atribot.common_utils import ClusterUtils
+from atribot.common_utils import MEMORY_API_USER_ID, ClusterUtils
 from atribot.core.service_container import container
 from atribot.core.time_trigger import TimeTriggerSupervisor
 from atribot.LLMchat.memory.memory_extractor import MemoryExtractor
@@ -218,7 +218,9 @@ class MemoryConsolidator:
                     continue
 
                 try:
-                    embedding = (await self.rag.calculate_embedding(final_event))
+                    embedding = await self.rag.calculate_embedding(
+                        final_event, user_id=MEMORY_API_USER_ID
+                    )
                 except Exception as e:
                     self.log.error(f"记忆重算 embedding 失败, memory_id={keeper['memory_id']}, error={e}")
                     continue
@@ -388,7 +390,9 @@ class MemoryConsolidator:
                     continue
 
                 try:
-                    embedding = (await self.rag.calculate_embedding(final_event))
+                    embedding = await self.rag.calculate_embedding(
+                        final_event, user_id=MEMORY_API_USER_ID
+                    )
                 except Exception as e:
                     self.log.error(f"记忆重算 embedding 失败, memory_id={keeper['memory_id']}, error={e}")
                     continue

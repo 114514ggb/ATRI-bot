@@ -23,6 +23,7 @@ class AgentData:
         kwargs (Dict[str, Any]): 额外运行时控制参数
         hooks (List[BaseAgentHooks]): 挂载到此 Agent 的生命周期钩子列表
         user_id (str | None): 请求体中的 user_id（供应商侧隔离），为 None 时不携带
+        headers (Dict[str, Any]): 覆盖供应商配置的自定义请求头
     """
 
     context: AgentContext
@@ -39,5 +40,7 @@ class AgentData:
             "tool_choice": "auto"
         }
     )
+    headers: Dict[str, Any] = field(default_factory=dict)
+    """自定义请求头（同名覆盖，值为 None/空串表示移除）"""
     hooks: List[BaseAgentHooks] = field(default_factory=list)
     user_id: str | None = None

@@ -230,7 +230,10 @@ class SubAgentRunner(BaseAgentRunner):
                 if self.agent_data.user_id:
                     payload["user_id"] = self.agent_data.user_id
                 api_reply = await model_api.generate_json_ample(
-                    model=model, remainder=payload
+                    model=model,
+                    remainder=payload,
+                    headers=self.agent_data.headers,
+                    user_id=self.agent_data.user_id,
                 )
             else:
                 api_reply = await model_api.generate_text_tools(
@@ -238,6 +241,7 @@ class SubAgentRunner(BaseAgentRunner):
                     messages=messages,
                     tools=tools or [],
                     user_id=self.agent_data.user_id,
+                    headers=self.agent_data.headers,
                 )
 
             self.log.debug(f"LLM response: {api_reply}")
@@ -286,7 +290,11 @@ class SubAgentRunner(BaseAgentRunner):
 
         accumulator = StreamAccumulator(step_index=self._step_index)
 
-        async for chunk in model_api.client_post_stream(payload):
+        async for chunk in model_api.client_post_stream(
+            payload,
+            headers=self.agent_data.headers,
+            user_id=self.agent_data.user_id,
+        ):
             for event in accumulator.feed(chunk):
                 yield event
 
