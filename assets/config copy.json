@@ -162,7 +162,15 @@
         "type": "docker",
         "image": "atri-sandbox:latest",
         "tool_prompts": {},
-        "tools": {}
+        "tools": {},
+        "shell_jobs": {
+            "default_timeout_ms": 120000,
+            "max_timeout_ms": 600000,
+            "max_concurrent_jobs": 10,
+            "max_tail_chars": 4000,
+            "log_retention_count": 50,
+            "notify_debounce_ms": 500
+        }
     },
     "tool_presets": {
         "group_chat": {
@@ -177,6 +185,8 @@
             "deferred": [
                 "run_python_code",
                 "run_command",
+                "check_command",
+                "kill_command",
                 "web_extract",
                 "get_user_info",
                 "set_group_ban",
@@ -197,6 +207,8 @@
         ],
         "agency_Agent": [
             "run_command",
+            "check_command",
+            "kill_command",
             "send_file",
             "add_file",
             "read_multimodal_content",
@@ -215,6 +227,8 @@
             "deferred": [
                 "run_python_code",
                 "run_command",
+                "check_command",
+                "kill_command",
                 "web_extract",
                 "memory_storage",
                 "send_file",

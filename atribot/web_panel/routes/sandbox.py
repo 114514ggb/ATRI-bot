@@ -261,3 +261,54 @@ async def _run_exec(websocket: WebSocket, session: _TerminalSession, cmd: str) -
                 "cwd": session.cwd,
             },
         )
+
+
+# ---------- 后台命令任务观测与控制 ----------
+
+@router.get("/api/sandbox/jobs")
+async def api_sandbox_jobs(
+    include_finished: bool = True,
+    _: None = Depends(_auth),
+) -> dict:
+    """列出当前及近期通过通用终端底座运行的后台命令任务"""
+    from atribot.LLMchat.tools.sandbox_tools.shell_jobs import get_shell_job_manager
+
+    mgr = get_shell_job_manager()
+    jobs = mgr.list_jobs(include_finished=include_finished)
+    return {
+        "running": mgr.running_count(),
+        "total": len(jobs),
+        "jobs": [j.to_summary_dict(tail_chars=600) for j in jobs],
+    }
+
+
+@router.get("/api/sandbox/jobs/{shell_id}")
+async def api_sandbox_job_detail(
+    shell_id: str,
+    tail_chars: int = 4000,
+    _: None = Depends(_auth),
+) -> dict:
+    """查看单个后台命令任务详情与最新输出尾部"""
+    from atribot.LLMchat.tools.sandbox_tools.shell_jobs import get_shell_job_manager
+
+    job = get_shell_job_manager().get_job(shell_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"未找到后台任务：{shell_id}")
+    limit = max(200, min(int(tail_chars), 20000))
+    return job.to_summary_dict(tail_chars=limit)
+
+
+@router.post("/api/sandbox/jobs/{shell_id}/kill")
+async def api_sandbox_job_kill(
+    shell_id: str,
+    _: None = Depends(_auth),
+) -> dict:
+    """强制终止指定的后台命令任务"""
+    from atribot.LLMchat.tools.sandbox_tools.shell_jobs import get_shell_job_manager
+
+    mgr = get_shell_job_manager()
+    job = mgr.get_job(shell_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"未找到后台任务：{shell_id}")
+    mgr.kill_job(shell_id)
+    return {"status": "killed", "shell_id": shell_id}

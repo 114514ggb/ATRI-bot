@@ -111,6 +111,24 @@ class AIChatConfig:
 
 
 @dataclass(slots=True)
+class SandboxShellJobsConfig:
+    """``sand_box.shell_jobs`` 段：通用终端命令与后台任务控制参数"""
+
+    default_timeout_ms: int = 120000
+    """前台默认等待时长（毫秒），超时自动转后台不杀进程"""
+    max_timeout_ms: int = 600000
+    """前台等待上限（毫秒）"""
+    max_concurrent_jobs: int = 10
+    """同时运行的后台命令数量上限"""
+    max_tail_chars: int = 4000
+    """单任务尾部输出内存缓冲上限（字符）"""
+    log_retention_count: int = 50
+    """保留的近期已结束任务记录数上限"""
+    notify_debounce_ms: int = 500
+    """同会话后台任务完成通知的防抖合并窗口（毫秒）"""
+
+
+@dataclass(slots=True)
 class SandboxConfig:
     """``sand_box`` 段：LLM 代码执行沙盒"""
 
@@ -118,10 +136,16 @@ class SandboxConfig:
     """后端：docker / none（本机直执行）/ e2b"""
     image: str = "python:3.12-slim"
     """Docker 镜像名（仅 docker 后端生效）"""
+    work_dir: str = ""
+    """本机直执行的工作区根目录，留空时默认 document/work"""
+    shell: str = ""
+    """本机直执行显式指定的 shell 程序路径（字符串），留空自动探测"""
     tool_prompts: Dict[str, str] = field(default_factory=FreeForm)
     """按工具名覆盖工具描述"""
     tools: Dict[str, bool] = field(default_factory=FreeForm)
     """按工具名显式启用/禁用"""
+    shell_jobs: SandboxShellJobsConfig = field(default_factory=SandboxShellJobsConfig)
+    """通用终端与后台任务参数"""
 
 
 @dataclass(slots=True)

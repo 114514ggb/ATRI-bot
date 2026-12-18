@@ -4,6 +4,7 @@ import os
 import uuid
 from typing import Optional
 
+from atribot.LLMchat.sandbox.command_handle import OutputCallback, emit_output
 from atribot.LLMchat.sandbox.sandbox_base import ExecutionResult, GeneratedFile, SandBoxBase
 
 try:
@@ -323,3 +324,151 @@ class E2BSandbox(SandBoxBase):
             pass
 
         return ExecutionResult(stdout="", stderr="", exit_code=0, text="")
+
+    async def start_command_stream(
+        self,
+        command: str,
+        *,
+        workdir: str | None = None,
+        env: dict[str, str] | None = None,
+        on_output: OutputCallback | None = None,
+        track_cwd: bool = False,
+        timeout: int | None = None,
+    ):
+        """流式启动 E2B 云端命令并返回统一 CommandHandle。"""
+        if not self._sandbox:
+            await self.start()
+
+        effective_cwd = workdir or self.work_dir
+        try:
+            dirs = [effective_cwd]
+            if env and env.get("SHARED_DIR"):
+                dirs.append(str(env["SHARED_DIR"]))
+            mkdir_cmd = "mkdir -p " + " ".join(repr(d) for d in dirs)
+            await self._sandbox.commands.run(mkdir_cmd, timeout=10)
+        except Exception:
+            pass
+
+        return _E2BCommandHandle(
+            sandbox=self._sandbox,
+            command=command,
+            cwd=effective_cwd,
+            env={k: str(v) for k, v in env.items()} if env else None,
+            on_output=on_output,
+            timeout=timeout,
+        )
+
+
+class _E2BCommandHandle:
+    """E2B 云端沙盒的流式命令句柄。"""
+
+    def __init__(
+        self,
+        *,
+        sandbox,
+        command: str,
+        cwd: str,
+        env: dict[str, str] | None = None,
+        on_output: OutputCallback | None = None,
+        timeout: int | None = None,
+    ) -> None:
+        self.shell_id: str = f"sh_{uuid.uuid4().hex[:8]}"
+        self.pid: int | None = None
+        self.new_cwd: str | None = None
+        self._sandbox = sandbox
+        self._command = command
+        self._cwd = cwd
+        self._env = env
+        self._on_output = on_output
+        self._timeout = timeout
+        self._process = None
+        self._killed = False
+        self._returncode: int | None = None
+        self._stdout_chunks: list[str] = []
+        self._stderr_chunks: list[str] = []
+        self._combined_chunks: list[str] = []
+        self._result: ExecutionResult | None = None
+        self._task: asyncio.Task = asyncio.create_task(self._run())
+
+    @property
+    def returncode(self) -> int | None:
+        return self._returncode
+
+    async def wait(self) -> ExecutionResult:
+        await self._task
+        if self._result is None:
+            return ExecutionResult(
+                stdout="".join(self._stdout_chunks),
+                stderr="".join(self._stderr_chunks),
+                exit_code=self._returncode if self._returncode is not None else -1,
+                text="".join(self._combined_chunks),
+            )
+        return self._result
+
+    def kill(self) -> None:
+        self._killed = True
+        proc = self._process
+        if proc is None:
+            return
+        try:
+            asyncio.get_running_loop().create_task(proc.kill())
+        except Exception:
+            pass
+
+    async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
+
+        def _on_stdout(data: str) -> None:
+            text = str(data)
+            self._stdout_chunks.append(text)
+            self._combined_chunks.append(text)
+            if self._on_output is not None:
+                loop.create_task(emit_output(self._on_output, text))
+
+        def _on_stderr(data: str) -> None:
+            text = str(data)
+            self._stderr_chunks.append(text)
+            self._combined_chunks.append(text)
+            if self._on_output is not None:
+                loop.create_task(emit_output(self._on_output, text))
+
+        try:
+            kwargs: dict = {
+                "background": True,
+                "cwd": self._cwd,
+                "on_stdout": _on_stdout,
+                "on_stderr": _on_stderr,
+            }
+            if self._env:
+                kwargs["envs"] = self._env
+            if self._timeout is not None:
+                kwargs["timeout"] = self._timeout
+
+            self._process = await self._sandbox.commands.run(self._command, **kwargs)
+            self.pid = getattr(self._process, "pid", None)
+            if self._killed:
+                await self._process.kill()
+            res = await self._process.wait()
+            code = getattr(res, "exit_code", 0)
+            if self._killed and code == 0:
+                code = -9
+            self._returncode = code
+            self._result = ExecutionResult(
+                stdout="".join(self._stdout_chunks) or getattr(res, "stdout", ""),
+                stderr="".join(self._stderr_chunks) or getattr(res, "stderr", ""),
+                exit_code=code,
+                text="".join(self._combined_chunks)
+                or f"{getattr(res, 'stdout', '')}{getattr(res, 'stderr', '')}",
+            )
+        except Exception as exc:
+            self._returncode = -1
+            err_text = f"{type(exc).__name__}: {exc}"
+            self._stderr_chunks.append(err_text)
+            self._combined_chunks.append(err_text)
+            await emit_output(self._on_output, err_text)
+            self._result = ExecutionResult(
+                stdout="".join(self._stdout_chunks),
+                stderr="".join(self._stderr_chunks),
+                exit_code=-1,
+                text="".join(self._combined_chunks),
+            )

@@ -19,6 +19,7 @@ from docker.errors import DockerException, ImageNotFound, NotFound
 
 import docker
 from atribot.core.service_container import container
+from atribot.LLMchat.sandbox.command_handle import OutputCallback, emit_output
 from atribot.LLMchat.sandbox.sandbox_base import ExecutionResult, GeneratedFile, SandBoxBase
 from atribot.LLMchat.sandbox.stream_exec import (
     MAX_STREAM_OUTPUT as MAX_PANEL_OUTPUT,
@@ -811,10 +812,40 @@ class DockerSandbox(SandBoxBase):
             "rows": rows,
         }
 
+    async def start_command_stream(
+        self,
+        command: str,
+        *,
+        workdir: str | None = None,
+        env: dict[str, str] | None = None,
+        on_output: OutputCallback | None = None,
+        track_cwd: bool = False,
+        timeout: int | None = None,
+    ):
+        """流式启动容器内 Shell 命令并返回统一 CommandHandle。"""
+        if not self.is_running or not self.container:
+            raise RuntimeError("Sandbox is not running")
+
+        effective_cwd = workdir or self.work_dir
+        dirs_to_ensure = [effective_cwd]
+        if env and env.get("SHARED_DIR"):
+            dirs_to_ensure.append(str(env["SHARED_DIR"]))
+        mkdir_targets = " ".join(shlex.quote(d) for d in dirs_to_ensure)
+        await self.run_command(f"mkdir -p {mkdir_targets}", timeout=10)
+        return _DockerCommandHandle(
+            self,
+            command,
+            on_output=on_output,
+            cwd=effective_cwd,
+            env=env,
+            track_cwd=track_cwd,
+            timeout=timeout,
+        )
+
     async def panel_exec_stream(self, command: str, send, cwd: str | None = None):
         if not self.is_running or not self.container:
             raise RuntimeError("Sandbox is not running")
-        return _DockerExecHandle(self, command, send, cwd=cwd)
+        return await super().panel_exec_stream(command, send, cwd=cwd)
 
     def panel_terminal_info(self) -> dict:
         container_id = ""
@@ -833,33 +864,64 @@ class DockerSandbox(SandBoxBase):
         }
 
 
-class _DockerExecHandle:
-    """panel_exec_stream 的执行句柄：docker exec 输出流经线程泵入 asyncio 队列"""
+class _DockerCommandHandle:
+    """统一的 Docker 流式命令句柄：支持带哨兵（面板终端）与无哨兵（AI 工具）两种模式。"""
 
-    def __init__(self, sandbox: DockerSandbox, command: str, send, timeout: int = 600, cwd: str | None = None):
+    def __init__(
+        self,
+        sandbox: DockerSandbox,
+        command: str,
+        *,
+        on_output: OutputCallback | None = None,
+        timeout: int | None = None,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        track_cwd: bool = False,
+    ):
+        self.shell_id: str = f"sh_{uuid.uuid4().hex[:8]}"
         self._sb = sandbox
         self._command = command
-        self._send = send
+        self._on_output = on_output
         self._timeout = timeout
         self._cwd = cwd or sandbox.work_dir
+        self._env = {k: str(v) for k, v in env.items()} if env else None
+        self._track_cwd = track_cwd
         self._exec_id: str | None = None
-        self._pid: int | None = None
+        self.pid: int | None = None
         self._killed = False
-        self.exit_code: int | None = None
+        self._returncode: int | None = None
         self.new_cwd: str | None = None
+        self._stdout_chunks: list[str] = []
+        self._stderr_chunks: list[str] = []
+        self._combined_chunks: list[str] = []
+        self._result: ExecutionResult | None = None
         self._task = asyncio.create_task(self._run())
 
-    async def wait(self) -> int:
+    @property
+    def returncode(self) -> int | None:
+        return self._returncode
+
+    async def wait(self) -> ExecutionResult:
         await self._task
-        return self.exit_code if self.exit_code is not None else -1
+        if self._result is None:
+            return ExecutionResult(
+                stdout="".join(self._stdout_chunks),
+                stderr="".join(self._stderr_chunks),
+                exit_code=self._returncode if self._returncode is not None else -1,
+                text="".join(self._combined_chunks),
+            )
+        return self._result
 
     def kill(self) -> None:
         """强杀当前 exec 的进程组（容器内 kill -9 -PID），尽力而为"""
         self._killed = True
-        pid = self._pid
+        pid = self.pid
         if not pid:
             return
-        asyncio.get_running_loop().create_task(self._kill_remote(pid))
+        try:
+            asyncio.get_running_loop().create_task(self._kill_remote(pid))
+        except RuntimeError:
+            pass
 
     async def _kill_remote(self, pid: int) -> None:
         try:
@@ -875,7 +937,12 @@ class _DockerExecHandle:
     async def _run(self) -> None:
         try:
             api = self._sb.container.client.api
-            line = container_sentinel_line(self._command, self._timeout)
+            if self._track_cwd:
+                line = container_sentinel_line(self._command, self._timeout or 600)
+            elif self._timeout is not None:
+                line = f"timeout -k 5s {self._timeout}s /bin/sh -c {shlex.quote(self._command)}"
+            else:
+                line = self._command
 
             async def _setup():
                 exec_data = await asyncio.to_thread(
@@ -883,6 +950,7 @@ class _DockerExecHandle:
                     self._sb.container.id,
                     ["/bin/sh", "-c", line],
                     workdir=self._cwd,
+                    environment=self._env,
                     stdout=True,
                     stderr=True,
                 )
@@ -890,18 +958,29 @@ class _DockerExecHandle:
                 stream = await asyncio.to_thread(api.exec_start, self._exec_id, stream=True, demux=True)
                 try:
                     inspect = await asyncio.to_thread(api.exec_inspect, self._exec_id)
-                    self._pid = inspect.get("Pid") or None
+                    self.pid = inspect.get("Pid") or None
                 except Exception:
                     pass
                 return stream
 
-            # exec 建立阶段同样可能被 Docker daemon 卡住：短超时防会话悬死
             try:
                 stream = await asyncio.wait_for(_setup(), timeout=15)
             except asyncio.TimeoutError:
-                self.exit_code = -1
-                await self._send("\n[atri] 容器命令建立超时，请重试\n")
+                self._returncode = -1
+                msg = "\n[atri] 容器命令建立超时，请重试\n"
+                self._stderr_chunks.append(msg)
+                self._combined_chunks.append(msg)
+                await emit_output(self._on_output, msg)
+                self._result = ExecutionResult(
+                    stdout="",
+                    stderr=msg,
+                    exit_code=-1,
+                    text=msg,
+                )
                 return
+
+            if self._killed and self.pid:
+                await self._kill_remote(self.pid)
 
             loop = asyncio.get_running_loop()
             queue: asyncio.Queue = asyncio.Queue()
@@ -909,9 +988,10 @@ class _DockerExecHandle:
             def _pump_thread() -> None:
                 try:
                     for out, err in stream:
-                        for piece in (out, err):
-                            if piece:
-                                asyncio.run_coroutine_threadsafe(queue.put(piece), loop).result()
+                        if out:
+                            asyncio.run_coroutine_threadsafe(queue.put(("out", out)), loop).result()
+                        if err:
+                            asyncio.run_coroutine_threadsafe(queue.put(("err", err)), loop).result()
                 except Exception:
                     pass
                 finally:
@@ -920,43 +1000,83 @@ class _DockerExecHandle:
             threading.Thread(target=_pump_thread, daemon=True).start()
 
             decoder = StreamDecoder()
-            marker = MarkerStreamFilter()
+            marker = MarkerStreamFilter() if self._track_cwd else None
             total = 0
             truncated = False
             marker_exit: int | None = None
+
             while True:
-                chunk = await queue.get()
-                if chunk is None:
+                item = await queue.get()
+                if item is None:
                     break
+                kind, chunk = item
                 total += len(chunk)
-                out, new_cwd, code = marker.feed(decoder.feed(chunk))
-                if new_cwd:
-                    self.new_cwd = new_cwd
-                if code is not None:
-                    marker_exit = code
-                if total > MAX_PANEL_OUTPUT:
+                decoded = decoder.feed(chunk)
+                if marker is not None:
+                    out, new_cwd, code = marker.feed(decoded)
+                    if new_cwd:
+                        self.new_cwd = new_cwd
+                    if code is not None:
+                        marker_exit = code
+                else:
+                    out = decoded
+
+                if self._track_cwd and total > MAX_PANEL_OUTPUT:
                     if not truncated:
                         truncated = True
-                        await self._send("\n[atri] 输出超过 4 MB，后续内容已截断\n")
+                        notice = "\n[atri] 输出超过 4 MB，后续内容已截断\n"
+                        self._combined_chunks.append(notice)
+                        await emit_output(self._on_output, notice)
                 elif out:
-                    await self._send(out)
-            tail = marker.feed(decoder.flush())[0] + marker.flush()
+                    if kind == "err":
+                        self._stderr_chunks.append(out)
+                    else:
+                        self._stdout_chunks.append(out)
+                    self._combined_chunks.append(out)
+                    await emit_output(self._on_output, out)
+
+            flushed = decoder.flush()
+            if marker is not None:
+                tail = marker.feed(flushed)[0] + marker.flush()
+            else:
+                tail = flushed
             if tail:
-                await self._send(tail)
+                self._stdout_chunks.append(tail)
+                self._combined_chunks.append(tail)
+                await emit_output(self._on_output, tail)
 
             if marker_exit is not None:
-                self.exit_code = marker_exit
+                code = marker_exit
             else:
                 try:
                     inspect = await asyncio.to_thread(api.exec_inspect, self._exec_id)
-                    self.exit_code = int(inspect.get("ExitCode", -1))
+                    code = int(inspect.get("ExitCode", -1))
                 except Exception:
-                    self.exit_code = -1
+                    code = -1
+
+            if self._killed and code == 0:
+                code = -9
+            self._returncode = code
+            self._result = ExecutionResult(
+                stdout="".join(self._stdout_chunks),
+                stderr="".join(self._stderr_chunks),
+                exit_code=code,
+                text="".join(self._combined_chunks),
+            )
         except Exception as e:
-            self.exit_code = -1
+            self._returncode = -1
+            msg = f"\n[atri] 容器命令执行出错：{e}\n"
+            self._stderr_chunks.append(msg)
+            self._combined_chunks.append(msg)
             try:
-                await self._send(f"\n[atri] 容器命令执行出错：{e}\n")
+                await emit_output(self._on_output, msg)
             except Exception:
                 pass
+            self._result = ExecutionResult(
+                stdout="".join(self._stdout_chunks),
+                stderr="".join(self._stderr_chunks),
+                exit_code=-1,
+                text="".join(self._combined_chunks),
+            )
 
 

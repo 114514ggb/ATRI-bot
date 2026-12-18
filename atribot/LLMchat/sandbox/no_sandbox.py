@@ -11,8 +11,9 @@ import tempfile
 from collections import deque
 from pathlib import Path
 
+from atribot.LLMchat.sandbox.command_handle import OutputCallback, emit_output
 from atribot.LLMchat.sandbox.sandbox_base import ExecutionResult, SandBoxBase
-from atribot.LLMchat.sandbox.stream_exec import LocalCommandStream
+from atribot.LLMchat.sandbox.stream_exec import LocalCommandStream, StreamDecoder
 
 _MAX_SESSION_LINES = 1000
 """会话输出缓冲的最大行数,超出后丢弃最早的输出"""
@@ -120,8 +121,8 @@ class NoSandbox(SandBoxBase):
     def _resolve_shell(self) -> list[str]:
         """解析出用于执行命令的 shell 启动参数(程序 + 执行选项)"""
         configured = self.config.get("shell")
-        if configured:
-            return self._shell_command_for(str(configured))
+        if isinstance(configured, str) and configured.strip():
+            return self._shell_command_for(configured.strip())
 
         if os.name == "nt":
             bash = self._find_windows_bash()
@@ -143,14 +144,40 @@ class NoSandbox(SandBoxBase):
 
     @staticmethod
     def _find_windows_bash() -> str | None:
-        """在 Windows 上寻找可用的 bash,排除 WSL 的存根"""
-        bash = shutil.which("bash")
-        if not bash:
-            return None
-        if "system32" in bash.lower():
-            # System32 下的 bash.exe 是 WSL 入口,文件系统与宿主机隔离,会导致路径混乱
-            return None
-        return bash
+        """在 Windows 上寻找可用的 Git Bash / MSYS2 bash,排除全部 WSL 存根"""
+        candidates: list[str] = []
+        for path_dir in os.environ.get("PATH", "").split(os.pathsep):
+            if not path_dir:
+                continue
+            cand = os.path.join(path_dir, "bash.exe")
+            if os.path.isfile(cand):
+                candidates.append(cand)
+        which_bash = shutil.which("bash")
+        if which_bash and which_bash not in candidates:
+            candidates.insert(0, which_bash)
+
+        # 补充常见 Git for Windows 安装位置兜底
+        for git_exe in (shutil.which("git"),):
+            if git_exe:
+                git_root = Path(git_exe).resolve().parents[1]
+                git_bash = git_root / "bin" / "bash.exe"
+                if git_bash.is_file():
+                    candidates.append(str(git_bash))
+        for common in (
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"D:\Program Files\Git\bin\bash.exe",
+            r"E:\Git\bin\bash.exe",
+        ):
+            if os.path.isfile(common):
+                candidates.append(common)
+
+        for bash in candidates:
+            low = bash.lower().replace("/", "\\")
+            # System32 与 WindowsApps 下的 bash.exe 都是 WSL 入口(文件系统与宿主机隔离)
+            if "\\system32\\" in low or "\\windowsapps\\" in low:
+                continue
+            return bash
+        return None
 
     @staticmethod
     def _spawn_kwargs() -> dict:
@@ -568,16 +595,55 @@ class NoSandbox(SandBoxBase):
             ],
         }
 
+    async def start_command_stream(
+        self,
+        command: str,
+        *,
+        workdir: str | None = None,
+        env: dict[str, str] | None = None,
+        on_output: OutputCallback | None = None,
+        track_cwd: bool = False,
+        timeout: int | None = None,
+    ):
+        """流式启动本机 Shell 命令并返回统一 CommandHandle。"""
+        if not self.is_running:
+            raise RuntimeError("Sandbox is not running")
+
+        effective_cwd = workdir or self.work_dir
+        os.makedirs(effective_cwd, exist_ok=True)
+        spawn_kwargs = self._spawn_kwargs()
+        if env:
+            merged_env = os.environ.copy()
+            merged_env.update({k: str(v) for k, v in env.items()})
+            spawn_kwargs = {**spawn_kwargs, "env": merged_env}
+
+        if track_cwd:
+            return _LocalPanelCommandHandle(
+                command=command,
+                cwd=effective_cwd,
+                posix=self._posix_shell,
+                spawn_args=self._shell_args if not self._is_cmd_shell() else None,
+                spawn_kwargs=spawn_kwargs,
+                cwd_mapper=self._normalize_cwd,
+                on_output=on_output,
+                timeout=timeout or 600,
+            )
+
+        return _LocalCommandHandle(
+            command=command,
+            cwd=effective_cwd,
+            shell_args=self._shell_args,
+            use_shell=self._is_cmd_shell(),
+            spawn_kwargs=spawn_kwargs,
+            kill_tree_fn=self._kill_process_tree,
+            on_output=on_output,
+            timeout=timeout,
+        )
+
     async def panel_exec_stream(self, command: str, send, cwd: str | None = None):
         if not self.is_running:
             raise RuntimeError("Sandbox is not running")
-        return LocalCommandStream(
-            cwd=cwd or self.work_dir,
-            posix=self._posix_shell,
-            spawn_args=self._shell_args if not self._is_cmd_shell() else None,
-            spawn_kwargs=self._spawn_kwargs(),
-            cwd_mapper=self._normalize_cwd,
-        ).start(command, send)
+        return await super().panel_exec_stream(command, send, cwd=cwd)
 
     def _normalize_cwd(self, path: str) -> str:
         """Git Bash 的 $(pwd) 返回 MSYS 风格路径（/c/...），转回 Windows 形式"""
@@ -607,3 +673,207 @@ class NoSandbox(SandBoxBase):
             "platform": sys.platform,
             "sep": os.sep,
         }
+
+
+class _LocalPanelCommandHandle:
+    """带哨兵目录追踪的本机流式句柄（供 Web 面板终端使用）。"""
+
+    def __init__(
+        self,
+        *,
+        command: str,
+        cwd: str,
+        posix: bool,
+        spawn_args: list[str] | None,
+        spawn_kwargs: dict,
+        cwd_mapper,
+        on_output: OutputCallback | None,
+        timeout: int = 600,
+    ) -> None:
+        import uuid
+
+        self.shell_id: str = f"sh_{uuid.uuid4().hex[:8]}"
+        self.new_cwd: str | None = None
+        self._returncode: int | None = None
+        self._chunks: list[str] = []
+
+        async def _send(chunk: str) -> None:
+            self._chunks.append(chunk)
+            await emit_output(on_output, chunk)
+
+        self._stream = LocalCommandStream(
+            cwd=cwd,
+            posix=posix,
+            spawn_args=spawn_args,
+            spawn_kwargs=spawn_kwargs,
+            cwd_mapper=cwd_mapper,
+            timeout=timeout,
+        ).start(command, _send)
+
+    @property
+    def pid(self) -> int | None:
+        proc = getattr(self._stream, "proc", None)
+        return proc.pid if proc is not None else None
+
+    @property
+    def returncode(self) -> int | None:
+        return self._returncode
+
+    async def wait(self) -> ExecutionResult:
+        code = await self._stream.wait()
+        self._returncode = code
+        self.new_cwd = self._stream.new_cwd
+        text = "".join(self._chunks)
+        return ExecutionResult(stdout=text, stderr="", exit_code=code, text=text)
+
+    def kill(self) -> None:
+        self._stream.kill()
+
+
+class _LocalCommandHandle:
+    """无哨兵的本机流式命令句柄（供 ShellJobManager / AI 工具使用）。"""
+
+    def __init__(
+        self,
+        *,
+        command: str,
+        cwd: str,
+        shell_args: list[str],
+        use_shell: bool = False,
+        spawn_kwargs: dict,
+        kill_tree_fn,
+        on_output: OutputCallback | None = None,
+        timeout: int | None = None,
+    ) -> None:
+        import uuid
+
+        self.shell_id: str = f"sh_{uuid.uuid4().hex[:8]}"
+        self.pid: int | None = None
+        self.new_cwd: str | None = None
+        self._command = command
+        self._cwd = cwd
+        self._shell_args = shell_args
+        self._use_shell = use_shell
+        self._spawn_kwargs = spawn_kwargs
+        self._kill_tree_fn = kill_tree_fn
+        self._on_output = on_output
+        self._timeout = timeout
+        self._proc: asyncio.subprocess.Process | None = None
+        self._killed = False
+        self._returncode: int | None = None
+        self._stdout_chunks: list[str] = []
+        self._stderr_chunks: list[str] = []
+        self._combined_chunks: list[str] = []
+        self._result: ExecutionResult | None = None
+        self._task: asyncio.Task = asyncio.create_task(self._run())
+
+    @property
+    def returncode(self) -> int | None:
+        return self._returncode
+
+    async def wait(self) -> ExecutionResult:
+        await self._task
+        if self._result is None:
+            text = "".join(self._combined_chunks)
+            return ExecutionResult(
+                stdout="".join(self._stdout_chunks),
+                stderr="".join(self._stderr_chunks),
+                exit_code=self._returncode if self._returncode is not None else -1,
+                text=text,
+            )
+        return self._result
+
+    def kill(self) -> None:
+        self._killed = True
+        if self._proc is not None and self._proc.returncode is None:
+            self._kill_tree_fn(self._proc)
+
+    async def _pump_stream(
+        self,
+        stream: asyncio.StreamReader | None,
+        target_chunks: list[str],
+    ) -> None:
+        if stream is None:
+            return
+        decoder = StreamDecoder()
+        while True:
+            data = await stream.read(4096)
+            if not data:
+                break
+            text = decoder.feed(data)
+            if text:
+                target_chunks.append(text)
+                self._combined_chunks.append(text)
+                await emit_output(self._on_output, text)
+        tail = decoder.flush()
+        if tail:
+            target_chunks.append(tail)
+            self._combined_chunks.append(tail)
+            await emit_output(self._on_output, tail)
+
+    async def _run(self) -> None:
+        try:
+            common = dict(
+                cwd=self._cwd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **self._spawn_kwargs,
+            )
+            if self._use_shell:
+                self._proc = await asyncio.create_subprocess_shell(
+                    self._command,
+                    **common,
+                )
+            else:
+                self._proc = await asyncio.create_subprocess_exec(
+                    *self._shell_args,
+                    self._command,
+                    **common,
+                )
+            self.pid = self._proc.pid
+            if self._killed:
+                self._kill_tree_fn(self._proc)
+
+            pump_tasks = [
+                asyncio.create_task(self._pump_stream(self._proc.stdout, self._stdout_chunks)),
+                asyncio.create_task(self._pump_stream(self._proc.stderr, self._stderr_chunks)),
+            ]
+            try:
+                if self._timeout is not None:
+                    await asyncio.wait_for(self._proc.wait(), timeout=self._timeout)
+                else:
+                    await self._proc.wait()
+            except asyncio.TimeoutError:
+                self._kill_tree_fn(self._proc)
+                await self._proc.wait()
+                self._stderr_chunks.append(f"\n[TimeoutError] 命令执行超过 {self._timeout} 秒已终止\n")
+                self._combined_chunks.append(f"\n[TimeoutError] 命令执行超过 {self._timeout} 秒已终止\n")
+
+            done, pending = await asyncio.wait(pump_tasks, timeout=3.0)
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pump_tasks, return_exceptions=True)
+
+            code = self._proc.returncode if self._proc.returncode is not None else -1
+            if self._killed and code == 0:
+                code = -9
+            self._returncode = code
+            self._result = ExecutionResult(
+                stdout="".join(self._stdout_chunks),
+                stderr="".join(self._stderr_chunks),
+                exit_code=code,
+                text="".join(self._combined_chunks),
+            )
+        except Exception as exc:
+            self._returncode = -1
+            err_text = f"{type(exc).__name__}: {exc}"
+            self._stderr_chunks.append(err_text)
+            self._combined_chunks.append(err_text)
+            await emit_output(self._on_output, err_text)
+            self._result = ExecutionResult(
+                stdout="".join(self._stdout_chunks),
+                stderr="".join(self._stderr_chunks),
+                exit_code=-1,
+                text="".join(self._combined_chunks),
+            )

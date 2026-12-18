@@ -36,9 +36,17 @@ from atribot.LLMchat.tools.sandbox_tools.runtime import (
     shell_kind,
     work_dir,
 )
+from atribot.LLMchat.tools.sandbox_tools.shell_jobs import (
+    ShellJob,
+    ShellJobManager,
+    ShellOrigin,
+    get_shell_job_manager,
+)
 from atribot.LLMchat.tools.sandbox_tools.tools import (
     SANDBOX_TOOL_SPECS,
     add_file,
+    check_command,
+    kill_command,
     read_multimodal_content,
     run_command,
     run_python_code,
@@ -75,9 +83,16 @@ __all__ = [
     "session_dirs",
     "session_tmp_dir",
     "session_workspace",
-    # tools(5 个沙盒工具处理函数)
+    # shell_jobs
+    "ShellJob",
+    "ShellJobManager",
+    "ShellOrigin",
+    "get_shell_job_manager",
+    # tools(7 个沙盒工具处理函数)
     "SANDBOX_TOOL_SPECS",
     "add_file",
+    "check_command",
+    "kill_command",
     "read_multimodal_content",
     "run_command",
     "run_python_code",

@@ -13,9 +13,9 @@
 - **共享代码包**放在本目录下但需以 `_` 开头（如 `_shared/`）；没有导出 `main`/`tool_json` 的目录（如 `sandbox_tools` 这类共享包、或改用装饰器注册的工具）不会被当作工具注册。
 - 工具内**不要**在模块顶层获取可能不存在的服务（如 `container.get("SandBox")`）：`exec_module` 期间的任何异常都会让整个工具从注册表消失。请把获取放到 `main()` 里。
 
-> **沙盒依赖工具已合并**：`run_python_code` / `run_command` / `send_file` /
-> `add_file` / `read_multimodal_content` 不再有独立目录，统一实现在
-> `sandbox_tools/`（`runtime` / `env` / `workspace` / `execution` /
+> **沙盒依赖工具已合并**：`run_python_code` / `run_command` / `check_command` /
+> `kill_command` / `send_file` / `add_file` / `read_multimodal_content` 不再有独立目录，统一实现在
+> `sandbox_tools/`（`runtime` / `env` / `workspace` / `execution` / `shell_jobs` /
 > `media_read` / `tools`），并由 `ToolCalls` 通过 `SANDBOX_TOOL_SPECS` 显式注册。
 
 ## 全量重载本地工具
@@ -26,8 +26,8 @@
 当前入口：聊天命令 `/tools reload`、WebUI `POST /api/sandbox/refresh-tools`
 与 `POST /api/tools/refresh`。
 
-- 沙盒依赖工具（`run_python_code` / `run_command` / `send_file` / `add_file` /
-  `read_multimodal_content`）在 `sandbox_tools/tools.py` 中定义 handler，描述由
+- 沙盒依赖工具（`run_python_code` / `run_command` / `check_command` / `kill_command` /
+  `send_file` / `add_file` / `read_multimodal_content`）在 `sandbox_tools/tools.py` 中定义 handler，描述由
   `sandbox_tools.env.build_tool_json(工具名, properties)` 按后端
   （docker / 本机直执行 / e2b）× 平台在加载/重载时生成，并支持
   `config.json` 的 `sand_box.tool_prompts` 追加或替换。
@@ -162,5 +162,5 @@ async def sub_agent(...):
 - 会话上下文发送类：`send_image_message`、`send_speech_message`、`send_cloud_music`
 - 限定会话类型：`set_group_ban`（`"chat_scope": "group"`）
 - 装饰器注册 + 辅助模块：`sub_agent`、`schedule_self_trigger`
-- 动态装饰器注册（环境描述）：`sandbox_tools/tools.py`（`run_python_code` / `run_command` / `send_file` / `add_file` / `read_multimodal_content`）
+- 动态装饰器注册（环境描述）：`sandbox_tools/tools.py`（`run_python_code` / `run_command` / `check_command` / `kill_command` / `send_file` / `add_file` / `read_multimodal_content`）
 - JSON Schema 的 strict 模式写法另见 `atribot/docs/LLM_tool.md`

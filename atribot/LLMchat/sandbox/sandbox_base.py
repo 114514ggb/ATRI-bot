@@ -220,6 +220,9 @@ class SandBoxBase(ABC):
     async def panel_exec_stream(self, command: str, send: Callable[[str], Awaitable[None]], cwd: str | None = None):
         """流式执行一条命令，供面板沙盒终端使用(需 capabilities.terminal = True)
 
+        默认委派给 :meth:`start_command_stream` (``track_cwd=True``) 并通过
+        :class:`PanelHandleAdapter` 适配为旧的 ``wait() -> int`` 句柄协议。
+
         Args:
             command: 用户输入的命令行(单行)
             send: 异步回调，接收可见输出文本块(哨兵标记已被后端剔除)
@@ -229,7 +232,41 @@ class SandBoxBase(ABC):
             执行句柄:提供 await wait() -> int(退出码)、kill()(强制终止)，
             以及完成后可读的 new_cwd 属性(命令执行后的工作目录)。
         """
-        raise NotImplementedError(f"沙盒后端 {self.backend} 未实现终端流(panel_exec_stream)")
+        from atribot.LLMchat.sandbox.command_handle import PanelHandleAdapter
+
+        handle = await self.start_command_stream(
+            command,
+            workdir=cwd,
+            on_output=send,
+            track_cwd=True,
+            timeout=600,
+        )
+        return PanelHandleAdapter(handle)
+
+    async def start_command_stream(
+        self,
+        command: str,
+        *,
+        workdir: str | None = None,
+        env: dict[str, str] | None = None,
+        on_output: Callable[[str], Awaitable[None] | None] | None = None,
+        track_cwd: bool = False,
+        timeout: int | None = None,
+    ):
+        """流式启动一条 Shell 命令并返回统一 :class:`CommandHandle`。
+
+        Args:
+            command: 要执行的 Shell 命令。
+            workdir: 工作目录（绝对路径）；None 时使用沙盒默认 work_dir。
+            env: 可选的附加环境变量字典，合并到子进程/容器执行环境中。
+            on_output: 可选的实时输出回调（同步或异步），接收解码后的文本块。
+            track_cwd: 是否附加哨兵以追踪命令结束后的工作目录（供 Web 面板终端使用）。
+            timeout: 可选的后端执行超时秒数；None 表示不设后端硬超时（由上层控制）。
+
+        Returns:
+            CommandHandle 实例。
+        """
+        raise NotImplementedError(f"沙盒后端 {self.backend} 未实现流式命令执行(start_command_stream)")
 
     def panel_terminal_info(self) -> dict:
         """沙盒终端的握手信息(面板终端的提示符/问候展示用)"""

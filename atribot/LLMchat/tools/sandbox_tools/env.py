@@ -118,7 +118,7 @@ def _shell_hint(facts: dict) -> str:
     return "命令由 /bin/sh 执行"
 
 
-def _workspace_desc(facts: dict, *, env_exports: bool) -> str:
+def _workspace_desc(facts: dict, *, env_exports: bool, env_style: str = "python") -> str:
     """工作区说明：路径根目录 + 会话隔离规则"""
     scope = "本机" if facts["backend"] == runtime.BACKEND_LOCAL else "沙盒内"
     text = (
@@ -126,10 +126,24 @@ def _workspace_desc(facts: dict, *, env_exports: bool) -> str:
         f"目录位于{scope} {facts['work_dir']} 下,跨次调用保留文件"
     )
     if env_exports:
-        text += (
-            ",可通过 os.environ 访问:"
-            "SESSION_WORKSPACE=当前会话持久目录, SHARED_DIR=共享目录"
-        )
+        if env_style == "shell":
+            is_cmd = facts["backend"] == runtime.BACKEND_LOCAL and facts["platform"] == "windows" and facts["shell"] == "cmd"
+            is_ps = facts["backend"] == runtime.BACKEND_LOCAL and facts["platform"] == "windows" and facts["shell"] == "powershell"
+            if is_cmd:
+                var_hint = "%SESSION_WORKSPACE% 与 %SHARED_DIR%"
+            elif is_ps:
+                var_hint = "$env:SESSION_WORKSPACE 与 $env:SHARED_DIR"
+            else:
+                var_hint = "$SESSION_WORKSPACE 与 $SHARED_DIR"
+            text += (
+                f",已注入环境变量({var_hint}):"
+                "SESSION_WORKSPACE=当前会话持久目录, SHARED_DIR=全局共享目录"
+            )
+        else:
+            text += (
+                ",可通过 os.environ 访问:"
+                "SESSION_WORKSPACE=当前会话持久目录, SHARED_DIR=共享目录"
+            )
     return text
 
 
@@ -140,7 +154,7 @@ def _build_run_python_code(facts: dict) -> str:
         f"一次性执行 Python 代码,可传入输入文件并返回执行结果与新生成文件。"
         f"{_runtime_desc(facts)},"
         f"{_python_libs_desc(facts)}。"
-        f"{_workspace_desc(facts, env_exports=True)};"
+        f"{_workspace_desc(facts, env_exports=True, env_style='python')};"
         f"生成文件直接写在脚本同级目录且不超过 20MB 时会自动发送出去"
     )
 
@@ -148,12 +162,29 @@ def _build_run_python_code(facts: dict) -> str:
 def _build_run_command(facts: dict) -> str:
     """run_command 的描述"""
     return (
-        f"执行 Shell 命令。"
+        f"执行 Shell 命令(流式输出落盘，支持后台执行)"
         f"{_runtime_desc(facts)},"
         f"{_shell_hint(facts)}。"
-        f"{_workspace_desc(facts, env_exports=False)},"
-        f"不填 path 时默认在会话持久化目录中执行;"
-        f"输出超过限制时仅返回末尾部分,返回值包含退出码,可据此判断命令是否执行成功"
+        f"{_workspace_desc(facts, env_exports=True, env_style='shell')};"
+        f"不填 workdir 时默认在当前会话持久化目录(SESSION_WORKSPACE)中执行,"
+        f"每次调用独立进程(切目录请传 workdir 参数而非 cd);"
+        f"期间可用 check_command 查看进度、用 kill_command 终止任务"
+    )
+
+
+def _build_check_command(facts: dict) -> str:
+    """check_command 的描述"""
+    return (
+        "查询由 run_command 启动的命令任务状态、退出码、日志路径与最新输出尾部。"
+        "传入 run_command 返回的 shell_id 即可随时查看后台进度或最终结果"
+    )
+
+
+def _build_kill_command(facts: dict) -> str:
+    """kill_command 的描述"""
+    return (
+        "强制终止由 run_command 启动且仍在后台运行的命令及其子进程树。"
+        "传入对应的 shell_id"
     )
 
 
@@ -189,6 +220,8 @@ def _build_read_multimodal_content(facts: dict) -> str:
 _BUILDERS: Dict[str, Callable[[dict], str]] = {
     "run_python_code": _build_run_python_code,
     "run_command": _build_run_command,
+    "check_command": _build_check_command,
+    "kill_command": _build_kill_command,
     "send_file": _build_send_file,
     "add_file": _build_add_file,
     "read_multimodal_content": _build_read_multimodal_content,

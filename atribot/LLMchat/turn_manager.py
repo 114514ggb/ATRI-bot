@@ -8,7 +8,8 @@ from logging import Logger
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from atribot.core.type.llm_message_types import ChatMessages
-from atribot.LLMchat.context_debug import log_context_messages
+
+# from atribot.LLMchat.context_debug import log_context_messages
 from atribot.LLMchat.context_hygiene import sanitize_tool_messages
 
 if TYPE_CHECKING:
@@ -223,13 +224,13 @@ class ChatTurnManager:
         if phase is not TurnPhase.REQUESTING:
             #只有请求迭代阶段被抢占才继承临时上下文
             return [], ""
-        # ===== 调试：打印被抢占轮次交给下一轮的上下文（上传前可注释掉） =====
-        log_context_messages(
-            self.log,
-            f"被抢占轮次交给下一轮的增量上下文（key={handle.key}，epoch={handle.epoch}）",
-            handle.incremental_messages,
-        )
-        # ==================================================================
+
+        # log_context_messages(
+        #     self.log,
+        #     f"被抢占轮次交给下一轮的增量上下文（key={handle.key}，epoch={handle.epoch}）",
+        #     handle.incremental_messages,
+        # )
+
         return handle.incremental_messages, handle.user_message
 
     async def _run(
@@ -249,13 +250,13 @@ class ChatTurnManager:
                 handle.key,
                 len(handle.incremental_messages),
             )
-            # ===== 调试：打印被抢占轮次清洗后保留的增量上下文（上传前可注释掉） =====
-            log_context_messages(
-                self.log,
-                f"轮次被抢占后保留的增量上下文（key={handle.key}，epoch={handle.epoch}）",
-                handle.incremental_messages,
-            )
-            # ========================================================================
+
+            # log_context_messages(
+            #     self.log,
+            #     f"轮次被抢占后保留的增量上下文（key={handle.key}，epoch={handle.epoch}）",
+            #     handle.incremental_messages,
+            # )
+
         except asyncio.CancelledError:
             #强制取消拿不到 response：保住已累积的增量上下文，避免进度全丢
             self.log.info("上下文 %s 的轮次被强制取消", handle.key)

@@ -211,15 +211,24 @@
         #                   "shell" 指定shell程序(默认自动: Linux用/bin/sh; Windows优先找Git Bash,找不到退回cmd)
         #          见 atribot\LLMchat\sandbox\no_sandbox.py
         #  "e2b"   E2B云端沙盒，参数见 atribot\LLMchat\sandbox\E2B_sandbox.py
-        #tool_prompts 给沙盒相关工具(run_python_code / run_command / send_file / add_file)追加或替换描述：
+        #tool_prompts 给沙盒相关工具(run_python_code / run_command / check_command / kill_command / send_file / add_file / read_multimodal_content)追加或替换描述：
         #  值写字符串 → 追加到内置环境描述之后；写 {"description":"...","append":"..."} → 整体替换 / 追加
         #  例如 {"run_command": "本项目额外使用了 uv 管理依赖，python 请用 uv run python"}
         #tools 显式启停沙盒工具(默认全部启用,沙盒不可用时全部自动禁用)：
         #  例如 {"send_file": false} 表示不把 send_file 暴露给模型
+        #shell_jobs 通用终端命令与后台任务控制参数(均可省略走默认值；注意不要与本机后端的字符串参数"shell"混淆)：
         "type":"docker",
         "image":"atri-sandbox:latest",#启动的镜像名称(docker后端)
         "tool_prompts":{},#按需追加/替换沙盒工具的环境描述
-        "tools":{}#按需单个启停沙盒工具
+        "tools":{},#按需单个启停沙盒工具
+        "shell_jobs":{
+            "default_timeout_ms":120000,#run_command前台默认等待毫秒数(超时不杀进程，自动转后台并返回shell_id)
+            "max_timeout_ms":600000,#前台等待上限毫秒数
+            "max_concurrent_jobs":10,#同时运行的后台命令数量上限
+            "max_tail_chars":4000,#单任务内存尾部输出缓冲上限(字符)，完整日志写入 document/temp/shell_logs
+            "log_retention_count":50,#保留的近期已结束后台任务记录数上限
+            "notify_debounce_ms":500#同会话后台任务完成自动通知(trigger_internal_thought)的防抖合并窗口(毫秒)
+        }
     },
     "tool_presets": {#各个聊天模块所使用的工具列表, 每一项对应 LLMchat/tools/ 下的一个工具目录名
         # group_chat / private_chat / agency_Agent 三个模块都支持三种取值:
@@ -239,7 +248,7 @@
                 #   配了 deferred 就必须把 tool_search 加进 default, 不然发现不了
                 #   default 里有 tool_search 就必须在 deferred 至少放一个工具, 不然没有可发现的内容
                 "run_python_code",
-                "run_command",
+                "run_command", "check_command", "kill_command",
                 "send_file","add_file",
                 "send_image_message",
                 "schedule_self_trigger", "sub_agent"
@@ -253,13 +262,14 @@
             ],
             "deferred": [
                 "run_python_code",
+                "run_command", "check_command", "kill_command",
                 "send_file","add_file",
                 "send_image_message","send_speech_message",
                 "schedule_self_trigger"
             ]
         },
         "agency_Agent": [#子代理(子 agent)使用的工具, 不支持 tool_search 发现机制, 字典格式时只取 default 部分
-            "run_command",
+            "run_command", "check_command", "kill_command",
             "send_file","add_file",
             "get_user_info", "memory_search",
             "web_search", "web_extract"

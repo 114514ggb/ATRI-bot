@@ -126,6 +126,8 @@ export const SCHEMA = [
       { path: 'sand_box.image', label: 'Docker 镜像', type: 'text', desc: '如 atri-sandbox:latest（仅 docker 后端使用）' },
       { path: 'sand_box.work_dir', label: '工作区目录', type: 'text', span: true, optional: true, desc: '本机直执行的工作目录，默认 document/work' },
       { path: 'sand_box.shell', label: 'Shell 程序', type: 'text', optional: true, desc: '本机直执行使用的 shell，留空自动探测' },
+      { path: 'sand_box.shell_jobs.default_timeout_ms', label: '命令默认等待(ms)', type: 'number', optional: true, desc: 'run_command 前台默认等待时长，超时自动转后台不杀进程（默认 120000）' },
+      { path: 'sand_box.shell_jobs.max_concurrent_jobs', label: '最大并发后台命令', type: 'number', optional: true, desc: '同时运行的后台命令数量上限（默认 10）' },
     ],
   },
   {
