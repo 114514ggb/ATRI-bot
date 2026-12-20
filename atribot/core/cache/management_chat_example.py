@@ -17,13 +17,18 @@ from atribot.core.type.chat_message_types import (
     VideoSegment,
 )
 from atribot.core.type.chat_types import GroupContext, LLMGroupChatCondition, PrivateContext
-from atribot.core.type.context_types import Context, MessageBuilder
 from atribot.core.type.onebot_event_types import (
     GroupMessageEvent,
     MessageSentEvent,
     PostType,
     PrivateMessageEvent,
 )
+from atribot.LLMchat.agent.context.context import (
+    DEFAULT_MAX_CONTEXT_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    ChatContext,
+)
+from atribot.LLMchat.agent.message import MessageBuilder
 from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.memory.memory_system import MemorySystem
 from atribot.LLMchat.turn_manager import ChatTurnManager
@@ -103,6 +108,10 @@ class ChatManager(ServiceBase):
         """私聊最大记录数"""
         self.LLM_max_record: int = group_LLM_max_limit
         """LLM聊天的轮数"""
+        self.max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS
+        """总上下文 Token 预算上限"""
+        self.max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+        """单次输出预留的最大 Token 长度"""
         self.character_folder: str = character_folder
         """角色设定文件夹路径"""
         self.play_role_list: Dict[str, str] = {"none": ""}
@@ -148,8 +157,14 @@ class ChatManager(ServiceBase):
             return default
         return value
 
+    @staticmethod
+    def _positive_int(value: Any, default: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            return default
+        return value
+
     def _apply_ai_chat_config(self, ai_chat: Any) -> None:
-        """按 ai_chat 段刷新历史多模态保留数量
+        """按 ai_chat 段刷新历史多模态保留数量及上下文 Token 预算
 
         启动时调用一次，之后由 config.on_change("ai_chat", ...) 在 WebUI 保存后刷新。
         """
@@ -163,8 +178,44 @@ class ChatManager(ServiceBase):
         self.history_video_limit = self._media_limit(
             section.get("history_video_limit"), DEFAULT_INCLUDING_VIDEOS
         )
+        max_ctx = self._positive_int(
+            section.get("max_context_tokens"), DEFAULT_MAX_CONTEXT_TOKENS
+        )
+        max_out = self._positive_int(
+            section.get("max_output_tokens"), DEFAULT_MAX_OUTPUT_TOKENS
+        )
+        if max_out >= max_ctx:
+            self.log.warning(
+                "ai_chat.max_output_tokens(%d) >= max_context_tokens(%d)，回退默认预算 %d/%d",
+                max_out,
+                max_ctx,
+                DEFAULT_MAX_CONTEXT_TOKENS,
+                DEFAULT_MAX_OUTPUT_TOKENS,
+            )
+            max_ctx = DEFAULT_MAX_CONTEXT_TOKENS
+            max_out = DEFAULT_MAX_OUTPUT_TOKENS
+        self.max_context_tokens = max_ctx
+        self.max_output_tokens = max_out
+
+        if isinstance(section.get("ai_max_record"), int) and not isinstance(section.get("ai_max_record"), bool):
+            self.LLM_max_record = section["ai_max_record"]
+        if isinstance(section.get("private_max_record"), int) and not isinstance(section.get("private_max_record"), bool):
+            self.private_max_record = section["private_max_record"]
+
+        for group_ctx in self.group_dict.values():
+            group_ctx.chat_context.max_context_tokens = self.max_context_tokens
+            group_ctx.chat_context.max_output_tokens = self.max_output_tokens
+            group_ctx.chat_context.user_max_record = self.LLM_max_record
+        for private_ctx in self.private_dict.values():
+            private_ctx.chat_context.max_context_tokens = self.max_context_tokens
+            private_ctx.chat_context.max_output_tokens = self.max_output_tokens
+            private_ctx.chat_context.user_max_record = self.private_max_record
+
         self.log.info(
-            "历史多模态上限已应用: 图片=%d 音频=%d 视频=%d (-1 表示不限制)",
+            "上下文参数已应用: max_context_tokens=%d max_output_tokens=%d "
+            "历史多模态上限 图片=%d 音频=%d 视频=%d (-1 表示不限制)",
+            self.max_context_tokens,
+            self.max_output_tokens,
             self.history_image_limit,
             self.history_audio_limit,
             self.history_video_limit,
@@ -341,26 +392,23 @@ class ChatManager(ServiceBase):
             return private_example
         else:
             
-            stored = await self.lifecycle_manager.get_user_context(
-                user_id
-            )
-            messages, stored_role = (stored if stored else ([], None))
-            play_roles = self._resolve_play_role(stored_role)
+            stored = await self.lifecycle_manager.get_user_context(user_id)
+            messages, stored_role, stored_tokens = stored or ([], None, 0)
+            play_role = self._resolve_play_role(stored_role)
             
-            chat_context = Context(
-                messages = messages if messages else [],
+            chat_context = ChatContext.from_openai_dicts(
+                messages = messages or (),
                 user_max_record = self.private_max_record,
-                play_role = self.play_role_list.get(
-                    play_roles, 
-                    self.play_role_list["none"]
-                )
+                max_context_tokens = self.max_context_tokens,
+                max_output_tokens = self.max_output_tokens,
+                play_role = play_role,
+                api_total_tokens = stored_tokens or None,
             )
             
             private_example = self.private_dict[user_id] = \
             PrivateContext(
                 user_id = user_id,
                 chat_context = chat_context,
-                play_roles = play_roles,
                 max_record = self.private_max_record,
             )
             return private_example
@@ -380,25 +428,22 @@ class ChatManager(ServiceBase):
             pass
         else:
             
-            stored = await self.lifecycle_manager.get_group_context(
-                group_id
-            )
-            messages, stored_role = (stored if stored else ([], None))
-            play_roles = self._resolve_play_role(stored_role)
+            stored = await self.lifecycle_manager.get_group_context(group_id)
+            messages, stored_role, stored_tokens = stored or ([], None, 0)
+            play_role = self._resolve_play_role(stored_role)
             
-            chat_context = Context(
-                messages = messages if messages else [],
+            chat_context = ChatContext.from_openai_dicts(
+                messages = messages or (),
                 user_max_record = self.LLM_max_record,
-                play_role = self.play_role_list.get(
-                    play_roles, 
-                    self.play_role_list["none"]
-                )
+                max_context_tokens = self.max_context_tokens,
+                max_output_tokens = self.max_output_tokens,
+                play_role = play_role,
+                api_total_tokens = stored_tokens or None,
             )
             
             group_example = self.group_dict[group_id] = \
             GroupContext(
                 group_id=group_id,
-                play_roles=play_roles,
                 chat_context=chat_context,
                 group_max_record=self.group_max_record,
                 initiative_chat = group_id in self.initiative_white_list,
@@ -413,7 +458,7 @@ class ChatManager(ServiceBase):
             return stored_role
         return self.default_play_role
 
-    async def store_group_chat(self, group_id: str, context: Context) -> None:
+    async def store_group_chat(self, group_id: int, context: ChatContext) -> None:
         """存储指定群的LLM聊天上下文
         
         Args:
@@ -423,7 +468,7 @@ class ChatManager(ServiceBase):
         (await self.get_group_context(group_id)).chat_context = context
 
 
-    async def store_private_chat(self, user_id: int, context: Context) -> None:
+    async def store_private_chat(self, user_id: int, context: ChatContext) -> None:
         """存储指定用户的私聊聊天上下文
         
         Args:
@@ -688,55 +733,45 @@ class ChatManager(ServiceBase):
             context.chat_context.clear()
             self.log.info(f"已重置user:{user_id}的聊天上下文")
     
-    async def set_group_role(self, group_id: int, role_key: str) -> bool:
+    async def set_group_role(self, group_id: int, role_key: str) -> None:
         """设置指定群的扮演角色
         
         Args:
             group_id: 群组ID
             role_key: 角色键名
-            
-        Returns:
-            bool: 是否设置成功
         """
-        group_context =await self.get_group_context(group_id)
+        group_context = await self.get_group_context(group_id)
         
         async with group_context.async_lock:
             if role_key in self.play_role_list:
-                group_context.play_roles = role_key
-                group_context.chat_context.play_role = self.play_role_list[role_key]
+                group_context.chat_context.play_role = role_key
             else:
                 raise ValueError("指定了不存在的角色键名!")
             
         await self.reset_group_chat(group_id)
         await self.lifecycle_manager.save_group_role(group_id, role_key)
         self.log.info(f"已设置群{group_id}的角色为: {role_key}")
-        return
 
-    async def set_private_role(self, user_id: int, role_key: str) -> bool:
+    async def set_private_role(self, user_id: int, role_key: str) -> None:
         """设置指定私聊扮演角色
         
         Args:
             user_id: 用户ID
             role_key: 角色键名
-            
-        Returns:
-            bool: 是否设置成功
         """
-        group_context =await self.get_private_context(user_id)
+        private_context = await self.get_private_context(user_id)
         
-        async with group_context.async_lock:
+        async with private_context.async_lock:
             if role_key in self.play_role_list:
-                group_context.play_roles = role_key
-                group_context.chat_context.play_role = self.play_role_list[role_key]
+                private_context.chat_context.play_role = role_key
             else:
                 raise ValueError("指定了不存在的角色键名!")
             
         await self.reset_private_chat(user_id)
         await self.lifecycle_manager.save_user_role(user_id, role_key)
         self.log.info(f"已设置user:{user_id}的聊天角色为: {role_key}")
-        return
     
-    async def get_group_role_str(self, group_id: int)->str:
+    async def get_group_role_str(self, group_id: int) -> str:
         """获取指定群聊的聊天人设
 
         Args:
@@ -745,7 +780,8 @@ class ChatManager(ServiceBase):
         Returns:
             str: 人设文本
         """
-        return (await self.get_group_context(group_id)).chat_context.play_role
+        role_key = (await self.get_group_context(group_id)).chat_context.play_role
+        return self.play_role_list.get(role_key, "")
     
     async def clear_group_role(self, group_id: int) -> None:
         """清除指定群的自定义角色，恢复为默认角色
@@ -753,15 +789,10 @@ class ChatManager(ServiceBase):
         Args:
             group_id: 群组ID
         """
-        group_context =await self.get_group_context(group_id)
+        group_context = await self.get_group_context(group_id)
         async with group_context.async_lock:
-            
-            group_context.play_roles = self.default_play_role
-            group_context.chat_context.play_role = self.play_role_list.get(
-                self.default_play_role, 
-                self.play_role_list["none"]
-            )
-            await self.reset_group_chat(group_id)
+            group_context.chat_context.play_role = self.default_play_role
+            group_context.chat_context.clear()
             await self.lifecycle_manager.save_group_role(group_id, self.default_play_role)
             self.log.info(f"已清除群{group_id}的自定义角色，恢复为默认角色")
     

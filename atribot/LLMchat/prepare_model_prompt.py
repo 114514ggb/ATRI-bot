@@ -2,7 +2,6 @@ import time
 from enum import Enum
 
 from atribot.core.service_container import container
-from atribot.core.type.llm_message_types import ChatContent, ChatMessages, ChatRole
 
 
 class TriggerChatStateType(Enum):
@@ -209,62 +208,6 @@ class build_prompt:
             f"</MESSAGE>"
             f"{f'<recent_memory_snippet>{memory}</recent_memory_snippet>' if memory else ''}"
         )
-    
-    @staticmethod
-    def append_playRole(content: str, messages: ChatMessages) -> ChatMessages:
-        """添加扮演的角色,固定为列表的第一个元素"""
-        if content != "":
-             messages.insert(0, {"role": "system","content": content})
-        return messages
-    
-    @staticmethod
-    def append_message_text(messages: ChatMessages, role: ChatRole, content: str) -> ChatMessages:
-        """
-        添加文本消息.
-        
-        Args:
-            messages (ChatMessages):消息list 
-            role (ChatRole): 消息角色。
-            content (str):content为内容
-        """
-        messages.append({"role": role,"content": content})
-        return messages
-    
-    @staticmethod
-    def append_message_image(messages: ChatMessages, image_urls: list[str], text: str = "请详细描述这个图片,如果上面有文字也要详细说清楚", role: ChatRole = "user") -> ChatMessages:
-        """
-        添加带图片的消息到 messages 列表中。
-        
-        Args:
-            messages (list): 当前的消息列表,每个元素是一个字典,表示一条消息。
-            image_urls (list): 图片的 URL 列表,每个 URL 都会被作为独立的图片项添加到 content 中。
-            text (str): 对图片的描述或提问内容,默认为“请详细描述这个图片,如果上面有文字也要详细说清楚”。
-            role (str): 消息角色,通常是 'user' 或 'assistant',默认为 'user'。
-            
-        Returns:
-            list: 更新后的 messages 列表,包含新增的消息内容。
-        """
-        # print({
-        #     "role": role,
-        #     "content": [{"type": "image_url", "image_url": {"url": url}} for url in image_urls] + [{"type": "text", "text": text}]
-        # })
-        messages.append({
-            "role": role,
-            "content": [{"type": "image_url", "image_url": {"url": url}} for url in image_urls] + [{"type": "text", "text": text}]
-        })
-
-        return messages
-    
-    @staticmethod
-    def append_message_tool(messages: ChatMessages, tool_content: ChatContent, tool_call_id: str) -> ChatMessages:
-        """ 添加工具消息 """
-        messages.append({
-            "role": "tool",
-            "content": tool_content,
-            "tool_call_id": tool_call_id,
-        })
-        
-        return messages
 
     @staticmethod
     def wrap_xml(content: str, tag: str) -> str:

@@ -229,7 +229,7 @@ async def test_two_mock_web_search_calls_are_executed_and_fed_back(
     completed = events[-1]
     assert isinstance(completed, GenerationCompleted)
     assert completed.response.reply_text == [snapshot.final_action_message["content"]]
-    assert [message["role"] for message in completed.response.messages] == [
+    assert [message["role"] for message in completed.response.messages.to_history_dicts()] == [
         "assistant",
         "tool",
         "tool",

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Coroutine, Hashable, List
 
-from atribot.core.type.context_types import Context
+from atribot.LLMchat.agent.context.context import ChatContext
 
 if TYPE_CHECKING:
     from atribot.core.type.bot_types import atriMessageEvent
@@ -246,10 +246,8 @@ class GroupContext:
     last_msg_at: float = field(default=time.time(), init=False)
     """群最后一次添加消息的时间"""
 
-    chat_context: Context
+    chat_context: ChatContext
     """群LLM聊天上下文"""
-    play_roles: str
-    """当前LLM聊天人设名称"""
     IS_SUMMARIZING: bool = field(default=False, init=False)
     """是否在总结"""
     summarize_message_count: int = field(default=0, init=False)
@@ -348,10 +346,8 @@ class PrivateContext:
 
     user_id: int
     """user的qq号"""
-    chat_context: Context
+    chat_context: ChatContext
     """私聊LLM聊天上下文"""
-    play_roles: str
-    """当前LLM聊天人设名称"""
     max_record: int = 30
     """私聊维持的消息数量(默认30)"""
 

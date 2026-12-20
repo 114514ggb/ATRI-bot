@@ -123,7 +123,7 @@ def trace_chat_contexts(bot: Any, monkeypatch: Any) -> None:
             merged = _original(inherited, prompt, uid)
             log_context(
                 f"{_name} 本轮临时上下文 increment_messages（uid={uid[:8]}，继承 {len(inherited or [])} 条）",
-                merged,
+                merged.to_openai_list(),
             )
             return merged
 
@@ -136,9 +136,10 @@ def trace_chat_contexts(bot: Any, monkeypatch: Any) -> None:
                         break
             if request is not None:
                 uid = kwargs.get("uid") or (args[2] if len(args) > 2 else "")
+                inc = getattr(request, "increment_messages", None)
                 log_context(
                     f"{_name} 本轮实际请求的增量上下文（uid={str(uid)[:8]}，model={getattr(request, 'model', '?')}）",
-                    getattr(request, "increment_messages", None) or [],
+                    inc.to_openai_list() if hasattr(inc, "to_openai_list") else (inc or []),
                 )
             return await _original(*args, **kwargs)
 
@@ -171,13 +172,13 @@ def log_shared_contexts(bot: Any) -> None:
         chat_context = getattr(context, "chat_context", None)
         log_context(
             f"最终共享上下文 group:{group_id}",
-            getattr(chat_context, "messages", []) if chat_context is not None else [],
+            chat_context.to_history_dicts() if chat_context is not None else [],
         )
     for user_id, context in getattr(chat_manager, "private_dict", {}).items():
         chat_context = getattr(context, "chat_context", None)
         log_context(
             f"最终共享上下文 private:{user_id}",
-            getattr(chat_context, "messages", []) if chat_context is not None else [],
+            chat_context.to_history_dicts() if chat_context is not None else [],
         )
 
 

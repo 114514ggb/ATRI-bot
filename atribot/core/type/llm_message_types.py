@@ -203,7 +203,7 @@ ChatMessage = SystemMessage | UserMessage | AssistantMessage | ToolMessage
 class ChatMessageDict(TypedDict, total=False):
     """动态构建/修改场景使用的宽松消息类型
 
-    Context.add_* 与 MessageBuilder 会按需拼装字段,因此除 role 外全部可选。
+    ChatContext / MessageBuilder 会按需拼装字段,因此除 role 外全部可选。
     """
 
     role: Required[ChatRole]
@@ -217,4 +217,4 @@ class ChatMessageDict(TypedDict, total=False):
 
 
 ChatMessages = list[ChatMessageDict]
-"""上下文消息列表(Context.messages / request.messages / messages 参数)"""
+"""OpenAI 兼容的上下文消息字典列表"""

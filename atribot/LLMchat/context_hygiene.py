@@ -1,22 +1,41 @@
 """上下文清洗：保证复用上一轮消息时结构合法。
 
-LLM 的 tool call 消息有严格配对要求：一条 ``assistant(tool_calls)`` 后面必须紧跟
-与之一一对应的 ``tool`` 消息。中断 / 抢占 / 部分执行都会留下"半个 step"，
+LLM 的 tool call 消息有严格配对要求：一条 ``AssistantMessage(tool_calls)`` 后面必须紧跟
+与之一一对应的 ``ToolMessage``。中断 / 抢占 / 部分执行都会留下"半个 step"，
 直接回灌给模型会得到非法 payload。
 
-本模块只负责把这类残缺结构裁掉，不改动正常消息；user turn 原样保留，
-调用方无需另外拼一条 user 消息（否则会与继承来的 user turn 重复）。
+本模块直接面向 ``ChatContext`` / ``BaseMessage`` 清洗残缺结构，不改动正常消息；
+``UserMessage`` 原样保留，调用方无需另外拼一条 user 消息。
 """
-
+from collections.abc import Iterable
 from logging import Logger
+from typing import Any
 
-from atribot.core.type.llm_message_types import ChatMessages
+from atribot.LLMchat.agent.context.context import ChatContext
+from atribot.LLMchat.agent.message import (
+    AssistantMessage,
+    BaseMessage,
+    TextSegment,
+    ToolMessage,
+    UserMessage,
+    message_from_openai_dict,
+)
 
 
-def _call_ids(message: dict) -> list[str]:
-    """取出一条 assistant 消息里 tool_call 的 ID 列表（缺失时用工具名兜底）"""
+def _as_base_messages(
+    messages: ChatContext | Iterable[BaseMessage | dict[str, Any]] | None,
+) -> list[BaseMessage]:
+    if messages is None:
+        return []
+    if isinstance(messages, ChatContext):
+        return list(messages.messages)
+    return [message_from_openai_dict(m) for m in messages]
+
+
+def _call_ids(message: AssistantMessage) -> list[str]:
+    """取出一条 AssistantMessage 里 tool_call 的 ID 列表（缺失时用工具名兜底）"""
     ids: list[str] = []
-    for tool_call in message.get("tool_calls") or []:
+    for tool_call in message.tool_calls or []:
         if not isinstance(tool_call, dict):
             continue
         function = tool_call.get("function") or {}
@@ -24,112 +43,118 @@ def _call_ids(message: dict) -> list[str]:
     return ids
 
 
-def has_completed_steps(messages: ChatMessages) -> bool:
-    """清洗后的消息里是否存在已完成的 assistant 步骤
-
-    只有 ``user`` turn 说明上一轮什么都没产出（或步骤全被裁掉），
-    此时继承它只会把一条旧的、没有被回答的提问塞进新轮上下文。
-
-    Args:
-        messages: 已经过清洗的消息列表
-
-    Returns:
-        bool: 是否存在至少一条 assistant 消息
-    """
-    return any(message.get("role") == "assistant" for message in messages)
-
-
-def merge_boundary_user_turns(base: ChatMessages, extra: ChatMessages) -> ChatMessages:
-    """只合并 ``base`` 末尾与 ``extra`` 开头相接的两条 ``user`` 消息
-
-    拼接继承的增量上下文与本轮提示时，被抢占轮次留下的 ``user`` turn 会紧挨着
-    本轮 ``user`` 提示，这里把它们合成一条（内容前后相接，多模态片段原样追加、
-    不做替换或降级），其它位置保持原样。
+def has_completed_steps(
+    messages: ChatContext | Iterable[BaseMessage | dict[str, Any]] | None,
+) -> bool:
+    """判断清洗后的上下文里是否存在已完成的 assistant 步骤
 
     Args:
-        base: 前段消息（继承的增量上下文）
-        extra: 后段消息（本轮提示）
+        messages: 上下文对象或消息序列
 
     Returns:
-        ChatMessages: 拼接后的列表
+        bool: 包含至少一条 ``AssistantMessage`` 时返回 True
     """
+    return any(isinstance(msg, AssistantMessage) for msg in _as_base_messages(messages))
+
+
+def merge_boundary_user_turns(
+    base: ChatContext | Iterable[BaseMessage | dict[str, Any]],
+    extra: ChatContext | Iterable[BaseMessage | dict[str, Any]],
+) -> ChatContext:
+    """合并 ``base`` 末尾与 ``extra`` 开头相接的两条 ``UserMessage``，返回新 ``ChatContext``
+
+    Args:
+        base: 前置上下文或消息序列
+        extra: 待追加的上下文或消息序列
+
+    Returns:
+        ChatContext: 合并边界 ``UserMessage`` 后的新上下文
+    """
+    base_list = _as_base_messages(base)
+    extra_list = _as_base_messages(extra)
+
+    ctx = ChatContext()
     if (
-        not base
-        or not extra
-        or base[-1].get("role") != "user"
-        or extra[0].get("role") != "user"
+        not base_list
+        or not extra_list
+        or not isinstance(base_list[-1], UserMessage)
+        or not isinstance(extra_list[0], UserMessage)
     ):
-        return [*base, *extra]
+        ctx.extend(base_list)
+        ctx.extend(extra_list)
+        return ctx
 
-    head = base[-1].get("content")
-    tail = extra[0].get("content")
+    head_msg = base_list[-1]
+    tail_msg = extra_list[0]
+    head = head_msg.content
+    tail = tail_msg.content
+
     if isinstance(head, str) and isinstance(tail, str):
-        content = f"{head}\n\n{tail}" if head else tail
+        merged_user = UserMessage(content=f"{head}\n\n{tail}" if head else tail)
     else:
-        head_parts = head if isinstance(head, list) else [{"type": "text", "text": str(head or "")}]
-        tail_parts = tail if isinstance(tail, list) else [{"type": "text", "text": str(tail or "")}]
-        content = [*head_parts, *tail_parts]
+        head_parts = list(head) if isinstance(head, list) else ([TextSegment(head)] if head else [])
+        tail_parts = list(tail) if isinstance(tail, list) else ([TextSegment(tail)] if tail else [])
+        merged_user = UserMessage(content=[*head_parts, *tail_parts])
 
-    merged = {**base[-1], "content": content}
-    return [*base[:-1], merged, *extra[1:]]
+    ctx.extend(base_list[:-1])
+    ctx.append(merged_user)
+    ctx.extend(extra_list[1:])
+    return ctx
 
 
 def sanitize_tool_messages(
-    messages: ChatMessages,
+    messages: ChatContext | Iterable[BaseMessage | dict[str, Any]] | None,
     log: Logger | None = None,
     *,
     drop_partial_tail: bool = False,
-) -> ChatMessages:
-    """裁掉残缺 / 孤立的工具调用消息，返回新列表（无变化时返回原对象）
+) -> ChatContext:
+    """裁掉残缺 / 孤立的工具调用消息，返回新 ``ChatContext``
 
     规则（以完整 step 为单位保留）：
-
-    - ``assistant(tool_calls)`` 缺少任一配对 ``tool`` 结果 → 整步丢弃
-      （包括已经拿到的部分结果），避免模型看到"调了工具却没有回执"
-    - 没有配对 ``assistant(tool_calls)`` 的 ``tool`` 消息 → 丢弃
-    - ``drop_partial_tail`` 为真时，末尾未完成的纯文本 ``assistant``
-      （中断 / 抢占点留下的半截正文）整条丢弃
-    - 其余消息（含 ``user`` turn）原样保留
+    - ``AssistantMessage(tool_calls)`` 缺少任一配对 ``ToolMessage`` 结果 → 整步丢弃
+    - 没有配对 ``AssistantMessage(tool_calls)`` 的 ``ToolMessage`` → 丢弃
+    - ``drop_partial_tail`` 为真时，末尾未完成的纯文本 ``AssistantMessage`` 整条丢弃
+    - 其余消息（含 ``UserMessage``）原样保留
 
     Args:
-        messages: 待清洗的上下文
-        log: 可选日志器，用于记录裁剪情况
-        drop_partial_tail: 是否丢弃末尾半截正文
+        messages: 待清洗的上下文或消息序列
+        log: 可选日志器，用于记录清洗详情
+        drop_partial_tail: 是否丢弃末尾无工具调用的半截 ``AssistantMessage``
 
     Returns:
-        ChatMessages: 清洗后的消息列表；无需裁剪时返回入参本身
+        ChatContext: 结构合法的新上下文对象
     """
-    if not messages:
-        return messages
+    source = _as_base_messages(messages)
+    if not source:
+        return ChatContext()
 
-    cleaned: ChatMessages = []
+    cleaned: list[BaseMessage] = []
     changed = False
     index = 0
-    total = len(messages)
+    total = len(source)
 
     while index < total:
-        message = messages[index]
-        role = message.get("role")
+        message = source[index]
 
-        if role == "tool":
-            #走到这里说明前面没有打开中的 tool_calls：孤儿 tool 消息
+        if isinstance(message, ToolMessage):
             changed = True
             index += 1
             continue
 
-        tool_call_ids = _call_ids(message) if role == "assistant" else []
+        tool_call_ids = _call_ids(message) if isinstance(message, AssistantMessage) else []
         if not tool_call_ids:
             cleaned.append(message)
             index += 1
             continue
 
-        #收集紧随其后的 tool 结果
-        results: dict[str, dict] = {}
+        results: dict[str, ToolMessage] = {}
         cursor = index + 1
-        while cursor < total and messages[cursor].get("role") == "tool":
-            tool_call_id = str(messages[cursor].get("tool_call_id") or "")
+        while cursor < total and isinstance(source[cursor], ToolMessage):
+            tool_msg = source[cursor]
+            assert isinstance(tool_msg, ToolMessage)
+            tool_call_id = str(tool_msg.tool_call_id or "")
             if tool_call_id in tool_call_ids and tool_call_id not in results:
-                results[tool_call_id] = messages[cursor]
+                results[tool_call_id] = tool_msg
             else:
                 changed = True
             cursor += 1
@@ -152,17 +177,16 @@ def sanitize_tool_messages(
         index = cursor
 
     if drop_partial_tail and cleaned:
-        #中断 / 抢占点留下的半截正文：没有 tool_calls 的末尾 assistant 整条丢弃
         last = cleaned[-1]
-        if last.get("role") == "assistant" and not last.get("tool_calls"):
+        if isinstance(last, AssistantMessage) and not last.tool_calls:
             cleaned.pop()
             changed = True
             if log is not None:
                 log.debug("丢弃末尾未完成的 assistant 正文")
 
-    if not changed:
-        return messages
-
-    if log is not None:
+    if changed and log is not None:
         log.info("上下文清洗：%d 条 → %d 条", total, len(cleaned))
-    return cleaned
+
+    out = ChatContext()
+    out.extend(cleaned)
+    return out

@@ -5,7 +5,7 @@ from typing import Any, Optional
 
 from atribot.core.db.async_postgresql import AsyncPostgreSQL
 from atribot.core.service_container import container
-from atribot.core.type.context_types import Context
+from atribot.LLMchat.agent.context.context import ChatContext
 
 
 class ContextContainer:
@@ -15,10 +15,8 @@ class ContextContainer:
     """user的qq号"""
     group_id:int
     """群号"""
-    chat_context: Context
+    chat_context: ChatContext
     """用于存储得上下文"""
-    play_roles: str | None = None
-    """当前人设名称"""
     last_msg_at: float
     """判断是否活跃的时间依据,应该是秒级别的time.monotonic()时间戳"""
 
@@ -49,17 +47,17 @@ class ContextLifecycleManager:
             if current_time - container_data.last_msg_at > self.archival_after:
                 
                 context_obj = container_data.chat_context
-                messages = getattr(context_obj, "messages", [])
-                total_tokens = getattr(context_obj, "total_tokens", 0) 
-                play_roles = getattr(container_data, "play_roles", None)
+                messages = context_obj.to_history_dicts()
+                total_tokens = context_obj.get_reference_tokens()
+                play_role = context_obj.play_role
                 target_id = container_data.user_id if is_user_context else container_data.group_id
                 
                 success = False
 
                 if is_user_context:
-                    success = await self.save_user_context(target_id, messages, total_tokens, play_roles)
+                    success = await self.save_user_context(target_id, messages, total_tokens, play_role)
                 else:
-                    success = await self.save_group_context(target_id, messages, total_tokens, play_roles)
+                    success = await self.save_group_context(target_id, messages, total_tokens, play_role)
                 
                 if success:
                     if time.monotonic() - container_data.last_msg_at > self.archival_after:
@@ -86,9 +84,9 @@ class ContextLifecycleManager:
         contexts_to_save: list[tuple[int, list[dict[str, Any]], int, str | None]] = [
             (
                 container_data.user_id if is_user_context else container_data.group_id,
-                getattr(container_data.chat_context, "messages", []),
-                getattr(container_data.chat_context, "total_tokens", 0),
-                getattr(container_data, "play_roles", None)
+                container_data.chat_context.to_history_dicts(),
+                container_data.chat_context.get_reference_tokens(),
+                container_data.chat_context.play_role,
             )
             for container_data in management_context_dict.values()
         ]
@@ -225,20 +223,20 @@ class ContextLifecycleManager:
             self.log.error(f"保存用户 {user_id} 上下文失败: {e}", exc_info=True)
             return False
     
-    async def get_user_context(self, user_id: int) -> Optional[tuple[list[dict[str, Any]], str | None]]:
+    async def get_user_context(self, user_id: int) -> Optional[tuple[list[dict[str, Any]], str | None, int]]:
         """获取指定用户的私聊上下文。
         
-        从数据库中检索用户的对话历史记录。
+        从数据库中检索用户的对话历史记录及参考 Token 数。
         
         Args:
             user_id: 要查询的用户的唯一标识符。
         
         Returns:
-            Optional[tuple[list[dict[str, Any]], str | None]]: (上下文消息列表, 人设名称)，
+            Optional[tuple[list[dict[str, Any]], str | None, int]]: (上下文消息列表, 人设名称, 参考Token数)，
                 如果不存在则返回 None。
         """
         sql = """
-        SELECT context_data, play_role
+        SELECT context_data, play_role, total_tokens
         FROM chat_context
         WHERE user_id = $1
         """
@@ -250,7 +248,10 @@ class ContextLifecycleManager:
                     params=(int(user_id),),
                     fetch_type="one"
                 ):
-                    return json.loads(data[0]), data[1]
+                    raw_ctx = data[0]
+                    parsed = json.loads(raw_ctx) if isinstance(raw_ctx, str) else (raw_ctx or [])
+                    total_tokens = int(data[2] or 0) if len(data) > 2 else 0
+                    return parsed, data[1], total_tokens
                 return None
         except Exception as e:
             self.log.error(f"获取用户 {user_id} 上下文失败: {e}")
@@ -310,20 +311,20 @@ class ContextLifecycleManager:
             self.log.error(f"保存群组 {group_id} 上下文失败: {e}")
             return False
     
-    async def get_group_context(self, group_id: int) -> Optional[tuple[list[dict[str, Any]], str | None]]:
+    async def get_group_context(self, group_id: int) -> Optional[tuple[list[dict[str, Any]], str | None, int]]:
         """获取指定群组的聊天上下文。
         
-        从数据库中检索群组的对话历史记录。
+        从数据库中检索群组的对话历史记录及参考 Token 数。
         
         Args:
             group_id: 要查询的群组的唯一标识符。
         
         Returns:
-            Optional[tuple[list[dict[str, Any]], str | None]]: (上下文消息列表, 人设名称)，
+            Optional[tuple[list[dict[str, Any]], str | None, int]]: (上下文消息列表, 人设名称, 参考Token数)，
                 如果不存在则返回 None。
         """
         sql = """
-        SELECT context_data, play_role
+        SELECT context_data, play_role, total_tokens
         FROM chat_context
         WHERE group_id = $1
         """
@@ -335,7 +336,10 @@ class ContextLifecycleManager:
                     params=(int(group_id),),
                     fetch_type="one"
                 ):
-                    return json.loads(data[0]), data[1]
+                    raw_ctx = data[0]
+                    parsed = json.loads(raw_ctx) if isinstance(raw_ctx, str) else (raw_ctx or [])
+                    total_tokens = int(data[2] or 0) if len(data) > 2 else 0
+                    return parsed, data[1], total_tokens
                 return None
         except Exception as e:
             self.log.error(f"获取群组 {group_id} 上下文失败: {e}")

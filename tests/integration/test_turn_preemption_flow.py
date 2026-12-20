@@ -158,7 +158,7 @@ async def test_preempted_turn_does_not_send_unparseable_fallback(
 
     # 被抢占轮次的回复不应写进共享上下文
     group_context = bot.chat_manager.group_dict[1001]
-    stored = str(group_context.chat_context.messages)
+    stored = str(group_context.chat_context.to_history_dicts())
     assert "这不是 JSON" not in stored
 
 
@@ -224,7 +224,7 @@ async def test_finishing_turn_preempted_during_usage_does_not_duplicate_user_mes
     group_context = bot.chat_manager.group_dict[1001]
     user_messages = [
         message
-        for message in group_context.chat_context.messages
+        for message in group_context.chat_context.to_history_dicts()
         if message.get("role") == "user"
     ]
     assert len(user_messages) == 2
@@ -305,7 +305,7 @@ async def test_preempted_turn_inherits_completed_tool_step_without_reexecuting(
     assert "第二次回复" in texts
 
     group_context = bot.chat_manager.group_dict[1001]
-    stored_roles = [message.get("role") for message in group_context.chat_context.messages]
+    stored_roles = [message.get("role") for message in group_context.chat_context.to_history_dicts()]
     assert stored_roles == ["user", "assistant", "tool", "assistant"]
 
 

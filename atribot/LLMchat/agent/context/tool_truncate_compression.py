@@ -1,4 +1,6 @@
-from typing import TYPE_CHECKING, List, Optional, Sequence, Union
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence, Union
 
 from atribot.LLMchat.agent.context.compression import BaseCompressionStrategy
 from atribot.LLMchat.agent.message import (
@@ -9,18 +11,19 @@ from atribot.LLMchat.agent.message import (
 )
 
 if TYPE_CHECKING:
-    from atribot.LLMchat.agent.context.context import AgentContext
+    from atribot.LLMchat.agent.context.context import BaseContext
 
 
 class ToolTruncateCompressionStrategy(BaseCompressionStrategy):
     """过长工具结果截断策略
 
-    仅处理 ``ToolMessage``：当工具结果的文本长度超过 ``max_chars`` 时，
-    保留前 ``head_chars`` 个字符与后 ``tail_chars`` 个字符，中间插入省略标记。
+    仅处理工具消息（``ToolMessage``）：
+    当工具结果的文本长度超过 ``max_chars`` 时，保留前 ``head_chars`` 个字符
+    与后 ``tail_chars`` 个字符，中间插入省略标记。
 
     - 字符串内容直接按字符切片
-    - 消息段列表内容按所有 ``TextSegment`` 拼接后的文本坐标切片，非文本段
-      （图片、音频等）原样保留且顺序不变
+    - 消息段列表内容（``MessageSegment``）按所有文本段拼接后的文本坐标切片，
+      非文本段（图片、音频等）原样保留且顺序不变
     - 截断后刷新消息缓存并重算上下文 Token，不删除任何消息
 
     该策略只做有损改写，因此 ``continues_chain`` 为 True：
@@ -50,34 +53,36 @@ class ToolTruncateCompressionStrategy(BaseCompressionStrategy):
     def name(self) -> str:
         return "tool_truncate"
 
-    def should_compress(self, context: AgentContext) -> bool:
+    def should_compress(self, context: BaseContext) -> bool:
         """是否存在文本长度超过阈值的工具消息"""
-        return any(
-            self._text_length(msg.content) > self.max_chars
-            for msg in context.messages
-            if isinstance(msg, ToolMessage)
-        )
-
-    async def compress(self, context: AgentContext) -> Optional[List[BaseMessage]]:
-        """截断超长工具消息内容，不删除消息"""
-        changed = False
-
         for msg in context.messages:
+            if isinstance(msg, ToolMessage) and self._text_length(msg.content) > self.max_chars:
+                return True
+        return False
+
+    async def compress(self, context: BaseContext) -> Optional[List[BaseMessage]]:
+        """截断超长工具消息内容，不删除消息"""
+        if self.truncate_messages(context.messages):
+            context.total_tokens = context.count_estimate_tokens()
+        return None
+
+    def truncate_messages(self, messages: Iterable[BaseMessage]) -> bool:
+        """原地截断消息序列中的超长工具输出
+
+        Returns:
+            bool: 是否至少截断了一条工具消息
+        """
+        changed = False
+        for msg in messages:
             if not isinstance(msg, ToolMessage):
                 continue
-
             truncated = self._truncate_content(msg.content)
             if truncated is None:
                 continue
-
             msg.content = truncated
             msg.refresh_cache()
             changed = True
-
-        if changed:
-            context.total_tokens = context.count_estimate_tokens()
-
-        return None
+        return changed
 
     @staticmethod
     def _text_length(content: Union[str, Sequence[MessageSegment]]) -> int:

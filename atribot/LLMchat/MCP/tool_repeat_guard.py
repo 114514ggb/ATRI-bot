@@ -7,7 +7,14 @@
 ``SubAgentRunner``)各自持有一个实例,因此计数只在单轮对话内累计。
 """
 
+from typing import TYPE_CHECKING, Sequence
+
 from atribot.core.type.llm_message_types import ChatContent, TextContentPart
+from atribot.LLMchat.agent.message import MessageSegment as AgentMessageSegment
+from atribot.LLMchat.agent.message import TextSegment
+
+if TYPE_CHECKING:
+    from atribot.LLMchat.agent.message import MessageSegment
 
 REPEAT_CALL_THRESHOLD = 3
 """连续调用同一工具的提示阈值"""
@@ -32,21 +39,27 @@ def build_repeat_hint(tool_name: str, streak: int) -> str:
     )
 
 
-def append_hint_to_output(content: ChatContent, hint: str) -> ChatContent:
+def append_hint_to_output(
+    content: ChatContent | Sequence[MessageSegment],
+    hint: str,
+) -> ChatContent | list[MessageSegment]:
     """把提示追加到工具结果尾部
 
     提示直接作为工具结果的一部分返回,不额外插入一条消息,
     因此不会打断 assistant tool_calls 与 tool 消息的对应关系。
 
     Args:
-        content: 工具输出(纯文本或多模态内容段列表)
+        content: 工具输出(纯文本、MessageSegment 列表或 OpenAI 内容段列表)
         hint: 提示文本
 
     Returns:
-        ChatContent: 追加提示后的工具输出
+        追加提示后的工具输出
     """
     if isinstance(content, str):
         return f"{content}\n\n{hint}" if content else hint
+
+    if content and isinstance(content[0], AgentMessageSegment):
+        return [*content, TextSegment(hint)]
 
     text_part: TextContentPart = {"type": "text", "text": hint}
     return [*content, text_part]

@@ -18,6 +18,7 @@ from typing import Any
 
 from atribot.core.platform.onebot.cqcode import cq_to_segments
 from atribot.core.type.llm_message_types import ChatMessages
+from atribot.LLMchat.agent.context.context import ChatContext
 from atribot.LLMchat.LLM_supervisor import GenerationRequestSimplify
 from atribot.LLMchat.MCP.tool_model import LocalTool, ToolSet
 from tests.support.fakes import FakeToolCalls
@@ -217,14 +218,17 @@ class RequestSnapshot:
         parameters = copy.deepcopy(self.parameters)
         if stream is not None:
             parameters["stream"] = stream
+        raw_messages = copy.deepcopy(self.messages if messages is None else messages)
         return GenerationRequestSimplify(
             model=self.model,
-            messages=copy.deepcopy(self.messages if messages is None else messages),
+            messages=ChatContext.from_openai_dicts(raw_messages, user_max_record=-1),
+            increment_messages=ChatContext(),
             model_api=model_api,
             tool_json=ToolSet(name="request_json"),
             parameter=parameters,
             user_id=self.user_id,
             message_data=message_data,
+            visual_sense=True,
         )
 
     def tool_result_for_query(self, query: str) -> str:

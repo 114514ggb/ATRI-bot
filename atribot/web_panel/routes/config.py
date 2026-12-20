@@ -365,11 +365,7 @@ def _validate_network(data: dict) -> List[str]:
 
 
 def _validate_ai_chat(data: dict) -> List[str]:
-    """校验 ai_chat 历史多模态保留数量
-
-    三项均可缺省（缺省回退默认值 2/1/1）；出现时必须是 >= -1 的整数，
-    -1 表示不限制，0 表示全部转文字描述。
-    """
+    """校验 ai_chat 历史多模态保留数量与上下文预算参数"""
     ai_chat = data.get("ai_chat")
     if not isinstance(ai_chat, dict):
         return []
@@ -386,6 +382,19 @@ def _validate_ai_chat(data: dict) -> List[str]:
             errors.append(
                 f"ai_chat.{field_name} 必须是 >= -1 的整数（-1 表示不限制)"
             )
+
+    max_ctx = ai_chat.get("max_context_tokens")
+    max_out = ai_chat.get("max_output_tokens")
+    if max_ctx is not None and (isinstance(max_ctx, bool) or not isinstance(max_ctx, int) or max_ctx <= 0):
+        errors.append("ai_chat.max_context_tokens 必须是正整数")
+    if max_out is not None and (isinstance(max_out, bool) or not isinstance(max_out, int) or max_out <= 0):
+        errors.append("ai_chat.max_output_tokens 必须是正整数")
+    if (
+        isinstance(max_ctx, int) and not isinstance(max_ctx, bool) and max_ctx > 0
+        and isinstance(max_out, int) and not isinstance(max_out, bool) and max_out > 0
+        and max_out >= max_ctx
+    ):
+        errors.append("ai_chat.max_output_tokens 必须小于 ai_chat.max_context_tokens")
     return errors
 
 

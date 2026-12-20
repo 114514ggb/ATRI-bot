@@ -195,9 +195,11 @@
     },
     "ai_chat":{
         "playRole":"ATRI_simplify",#聊天采用的人设名要是前面chat_manager里面有的人物，不然就是没有人设
-        "ai_max_record":10,#上下文的消息存储的消息轮数
+        "ai_max_record":10,#上下文的消息存储的消息轮数(-1表示不限制条数,仅按Token预算触发压缩)
         "group_max_record":20,#群消息缓存的消息条数量为ai上下文的
-        "private_max_record":20,#user上下文消息轮数限制
+        "private_max_record":20,#user上下文消息轮数限制(-1表示不限制条数)
+        "max_context_tokens":262144,#双段拼接总上下文Token保守预算上限(默认256k=262144),每次请求前超预算自动压缩
+        "max_output_tokens":32768,#单次输出预留的最大Token长度(默认32k=32768)
         #历史多模态上限:WebUI 保存后由回调热更新,无需重启
         "history_image_limit":2,#历史上下文最多保留几张真实图片给多模态模型;0=全部转文字描述,-1=不限制;不写默认2
         "history_audio_limit":1,#历史上下文最多保留几段真实音频;0=全部转文字描述,-1=不限制;不写默认1

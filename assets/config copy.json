@@ -151,6 +151,8 @@
     },
     "ai_chat": {
         "playRole": "ATRI_simplify",
+        "max_context_tokens":262144,
+        "max_output_tokens":32768,
         "ai_max_record": 20,
         "group_max_record": 20,
         "private_max_record": 20,

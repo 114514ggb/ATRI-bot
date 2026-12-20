@@ -7,9 +7,7 @@ from enum import Enum
 from logging import Logger
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
-from atribot.core.type.llm_message_types import ChatMessages
-
-# from atribot.LLMchat.context_debug import log_context_messages
+from atribot.LLMchat.agent.context.context import ChatContext
 from atribot.LLMchat.context_hygiene import sanitize_tool_messages
 
 if TYPE_CHECKING:
@@ -41,28 +39,6 @@ class TurnPreempted(Exception):
         super().__init__("聊天轮次被同一上下文的新消息抢占")
 
 
-def extract_inherited_messages(messages: ChatMessages | None) -> ChatMessages:
-    """取出被抢占轮次的增量上下文，交给抢占它的下一轮
-
-    被抢占轮次的 ``GenerationResponse.messages`` 就是本次请求的
-    ``increment_messages``（累积的增量上下文 + 本轮提示）加上已完成的
-    ``assistant``/``tool`` 步骤，因此**整段原样复用**即可，多模态内容不做任何
-    改写；只做一次结构清洗 ``sanitize_tool_messages(drop_partial_tail=True)``：
-    残缺的 ``assistant(tool_calls)`` 步骤（缺 ``tool`` 回执）与末尾半截正文丢弃。
-
-    末尾的 ``user`` 提示保留：下一轮把它和自己的提示合并（新内容接在后面），
-    这样在还没产出任何 LLM 消息就被抢占时，新的多模态消息会接在原有 user
-    多模态内容之后，而不是另起一条。
-
-    Args:
-        messages: 被抢占轮次的 ``GenerationResponse.messages``
-
-    Returns:
-        ChatMessages: 可直接作为下一轮 ``increment_messages`` 前缀的消息列表
-    """
-    return sanitize_tool_messages(messages or [], drop_partial_tail=True)
-
-
 @dataclass(slots=True)
 class TurnHandle:
     """单个聊天轮次的句柄"""
@@ -77,7 +53,7 @@ class TurnHandle:
     """本轮用于写回的纯文本 user 消息"""
     stored_items: list[dict[str, Any]] = field(default_factory=list)
     """结构化写回条目（群聊消息聚合用），跨轮继承后统一渲染"""
-    incremental_messages: ChatMessages = field(default_factory=list)
+    incremental_messages: ChatContext = field(default_factory=ChatContext)
     """增量上下文"""
     phase: TurnPhase = TurnPhase.BUILDING
     """当前执行阶段；只有 REQUESTING 阶段被抢占才继承增量上下文"""
@@ -143,7 +119,7 @@ class ChatTurnManager:
         async with self._locks.setdefault(key, asyncio.Lock()):
 
             previous = self._handles.get(key)
-            inherited: ChatMessages = []
+            inherited = ChatContext()
             user_message = ""
             stored_items: list[dict[str, Any]] = []
             if previous is not None and self.is_busy(key):
@@ -179,7 +155,7 @@ class ChatTurnManager:
         if done is not None and not done.done():
             done.set_result(None)
 
-    async def _preempt(self, handle: TurnHandle) -> tuple[ChatMessages, str]:
+    async def _preempt(self, handle: TurnHandle) -> tuple[ChatContext, str]:
         """请求旧轮次在下一个边界退出，并等待其结束
 
         只有旧轮次正处于「请求迭代」阶段时，才把它的临时上下文交给下一轮；
@@ -200,7 +176,7 @@ class ChatTurnManager:
             if task is not None:
                 with suppress(asyncio.CancelledError, Exception):
                     await asyncio.shield(task)
-            return [], ""
+            return ChatContext(), ""
 
         self.log.info("抢占上下文 %s 的进行中轮次(epoch=%d)", handle.key, handle.epoch)
         handle.preempt.set()
@@ -223,7 +199,7 @@ class ChatTurnManager:
 
         if phase is not TurnPhase.REQUESTING:
             #只有请求迭代阶段被抢占才继承临时上下文
-            return [], ""
+            return ChatContext(), ""
 
         # log_context_messages(
         #     self.log,
@@ -242,8 +218,8 @@ class ChatTurnManager:
         try:
             await runner(handle)
         except TurnPreempted as e:
-            handle.incremental_messages = extract_inherited_messages(
-                e.response.messages if e.response else None
+            handle.incremental_messages = sanitize_tool_messages(
+                e.response.messages if e.response else None, drop_partial_tail=True
             )
             self.log.info(
                 "上下文 %s 的轮次被抢占，%d 条增量消息交给下一轮",

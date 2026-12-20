@@ -3,11 +3,17 @@
 工具结果中的图片/音频/视频只在当前生成轮次有效；写回长期上下文时替换为
 文字占位符，避免 base64 膨胀数据库并被后续轮次反复发送。
 """
-
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable
 
-from atribot.core.type.llm_message_types import ChatContentPart, ChatMessages
+from atribot.LLMchat.agent.context.context import BaseContext, ChatContext
+from atribot.LLMchat.agent.message import (
+    BaseMessage,
+    TextSegment,
+    ToolMessage,
+    UserMessage,
+    message_from_openai_dict,
+)
 
 MEDIA_PART_PLACEHOLDERS: dict[str, str] = {
     "image_url": "[图片内容已折叠]",
@@ -43,20 +49,20 @@ class MediaCapability:
         })
 
 
-def strip_unsupported_media(
-    messages: ChatMessages,
+def strip_unsupported_media_in_dicts(
+    messages: list[dict[str, Any]],
     capability: MediaCapability,
-) -> ChatMessages:
-    """剔除目标模型不支持的多模态片段
+) -> list[dict[str, Any]]:
+    """剔除 OpenAI 请求消息列表中目标模型不支持的多模态片段
 
     Args:
-        messages: 消息列表
-        capability: 目标模型的多模态能力
+        messages: OpenAI 兼容的消息字典列表
+        capability: 目标模型的多模态能力描述
 
     Returns:
-        ChatMessages: 处理后的消息列表；无需剔除时返回原列表
+        list[dict[str, Any]]: 替换不支持片段后的消息列表；若无变化则原样返回输入列表
     """
-    stripped: ChatMessages = []
+    stripped: list[dict[str, Any]] = []
     changed = False
 
     for message in messages:
@@ -66,10 +72,10 @@ def strip_unsupported_media(
             continue
 
         message_changed = False
-        new_content: list[ChatContentPart] = []
+        new_content: list[dict[str, Any]] = []
         for part in content:
             part_type = part.get("type") if isinstance(part, dict) else None
-            media = _MEDIA_PARTS.get(part_type)
+            media = _MEDIA_PARTS.get(part_type)  # type: ignore[arg-type]
             if media is not None and not getattr(capability, media[0]):
                 new_content.append({"type": "text", "text": media[1]})
                 message_changed = True
@@ -85,67 +91,130 @@ def strip_unsupported_media(
     return stripped if changed else messages
 
 
-def has_media_parts(messages: ChatMessages | None) -> bool:
-    """消息里是否含有受模型能力控制的多模态片段"""
-    for message in messages or []:
-        content = message.get("content")
+def strip_unsupported_media(
+    context: ChatContext,
+    capability: MediaCapability,
+) -> ChatContext:
+    """剔除 ``ChatContext`` 中目标模型不支持的多模态段，返回新 ``ChatContext``
+
+    Args:
+        context: 源聊天上下文
+        capability: 目标模型的多模态能力描述
+
+    Returns:
+        ChatContext: 替换不支持多模态段后的新上下文副本
+    """
+    out = context.copy()
+    new_messages: list[BaseMessage] = []
+
+    for msg in out.messages:
+        if isinstance(msg, (UserMessage, ToolMessage)) and isinstance(msg.content, list):
+            new_segs = []
+            changed = False
+            for seg in msg.content:
+                part_type = seg.to_dict().get("type")
+                media = _MEDIA_PARTS.get(part_type)  # type: ignore[arg-type]
+                if media is not None and not getattr(capability, media[0]):
+                    new_segs.append(TextSegment(media[1]))
+                    changed = True
+                else:
+                    new_segs.append(seg)
+            if changed:
+                if isinstance(msg, UserMessage):
+                    new_messages.append(UserMessage(content=new_segs))
+                else:
+                    new_messages.append(
+                        ToolMessage(
+                            name=msg.name,
+                            tool_call_id=msg.tool_call_id,
+                            content=new_segs,
+                        )
+                    )
+                continue
+        new_messages.append(msg)
+
+    out.messages.clear()
+    out.messages.extend(new_messages)
+    return out
+
+
+def has_media_parts(context: BaseContext | Iterable[BaseMessage | dict[str, Any]] | None) -> bool:
+    """判断上下文消息里是否含有受模型能力控制的多模态片段
+
+    Args:
+        context: 上下文对象或消息序列
+
+    Returns:
+        bool: 包含图片/音频/视频片段时返回 True
+    """
+    if context is None:
+        return False
+    items = context.messages if isinstance(context, BaseContext) else context
+    for item in items:
+        msg = message_from_openai_dict(item) if isinstance(item, dict) else item
+        content = getattr(msg, "content", None)
         if not isinstance(content, list):
             continue
-        for part in content:
-            if isinstance(part, dict) and part.get("type") in _MEDIA_PARTS:
+        for seg in content:
+            part_type = seg.to_dict().get("type") if hasattr(seg, "to_dict") else None
+            if part_type in _MEDIA_PARTS:
                 return True
     return False
 
 
-def collapse_tool_media(messages: ChatMessages) -> ChatMessages:
-    """折叠 tool 消息中的媒体片段，返回新列表且不修改输入对象。
+def collapse_tool_media(
+    messages: BaseContext | Iterable[BaseMessage | dict[str, Any]],
+) -> list[BaseMessage]:
+    """折叠 ``ToolMessage`` 中的媒体片段为纯文本，返回新的 ``BaseMessage`` 列表且不修改原对象
 
-    仅处理 ``role == "tool"`` 的 content 列表；user 消息与纯文本 tool 消息
-    原样保留。没有媒体时返回原列表，避免无意义拷贝。
+    Args:
+        messages: 上下文对象或消息序列
+
+    Returns:
+        list[BaseMessage]: 折叠媒体段后的新消息列表
     """
-    collapsed: ChatMessages = []
-    changed = False
+    source = messages.messages if isinstance(messages, BaseContext) else messages
+    collapsed: list[BaseMessage] = []
 
-    for message in messages:
-        content = message.get("content")
-        if message.get("role") != "tool" or not isinstance(content, list):
-            collapsed.append(message)
+    for raw in source:
+        msg = message_from_openai_dict(raw) if isinstance(raw, dict) else raw
+        if not isinstance(msg, ToolMessage) or not isinstance(msg.content, list):
+            collapsed.append(msg)
             continue
 
-        new_content: str = ""
-        message_changed = False
-        for part in content:
-            if not isinstance(part, dict) or not isinstance(part.get("type"), str):
-                message_changed = True
-                continue
-            part_type = part["type"]
+        text_parts: list[str] = []
+        changed = False
+        for seg in msg.content:
+            seg_dict = seg.to_dict()
+            part_type = seg_dict.get("type")
             if part_type in MEDIA_PART_PLACEHOLDERS:
-                new_content += MEDIA_PART_PLACEHOLDERS[part_type]
-                message_changed = True
-            elif part_type == "text" and isinstance(part.get("text"), str):
-                new_content += part["text"]
+                text_parts.append(MEDIA_PART_PLACEHOLDERS[part_type])
+                changed = True
+            elif isinstance(seg, TextSegment):
+                text_parts.append(seg.text)
             else:
-                message_changed = True
-        if not message_changed:
-            collapsed.append(message)
-            continue
-        collapsed.append({**message, "content": new_content})
-        changed = True
+                changed = True
 
-    return collapsed if changed else messages
+        if not changed:
+            collapsed.append(msg)
+        else:
+            collapsed.append(
+                ToolMessage(
+                    name=msg.name,
+                    tool_call_id=msg.tool_call_id,
+                    content="".join(text_parts),
+                )
+            )
+
+    return collapsed
 
 
-def collapse_agent_context_media(messages: Iterable[Any]) -> int:
+def collapse_agent_context_media(messages: Iterable[BaseMessage]) -> int:
     """折叠 Agent ``ToolMessage`` 中的媒体段，原地更新并刷新请求缓存。
-
-    WebUI 的 ``AgentContext`` 在内存中跨轮复用，仅落库时折叠仍会把 base64
-    带入下一轮请求，因此需要在每轮结束时直接折叠内存中的工具消息。
 
     Returns:
         被折叠的媒体段数量。
     """
-    from atribot.LLMchat.agent.message import TextSegment, ToolMessage
-
     count = 0
     for message in messages:
         if not isinstance(message, ToolMessage) or not isinstance(message.content, list):

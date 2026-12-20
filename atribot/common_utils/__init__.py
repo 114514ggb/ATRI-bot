@@ -32,9 +32,16 @@ from .http_client import HTTPClient
 from .json_utils import extract_json_from_text
 from .llm_request_headers import resolve_request_headers
 from .message_utils import (
+    AUDIO_TOKEN_ESTIMATE,
+    FILE_TOKEN_ESTIMATE,
+    IMAGE_LOW_DETAIL_TOKEN_ESTIMATE,
+    IMAGE_TOKEN_ESTIMATE,
+    VIDEO_TOKEN_ESTIMATE,
     construction_message_dict,
     count_estimate_tokens,
+    estimate_message_tokens,
     estimate_tokens,
+    estimate_tools_tokens,
     format_duration,
     parse_time_to_timestamp,
 )
@@ -49,7 +56,12 @@ from .timer import poll_until_done, timer
 from .validation import is_qq
 
 __all__ = [
+    "AUDIO_TOKEN_ESTIMATE",
     "ClusterUtils",
+    "FILE_TOKEN_ESTIMATE",
+    "IMAGE_LOW_DETAIL_TOKEN_ESTIMATE",
+    "IMAGE_TOKEN_ESTIMATE",
+    "VIDEO_TOKEN_ESTIMATE",
     "MEMORY_API_USER_ID",
     "MEMORY_CONSOLIDATION_API_USER_ID",
     "MEMORY_GROUP_API_USER_ID",
@@ -63,7 +75,9 @@ __all__ = [
     "derive_chat_api_user_id",
     "download_binary",
     "download_text",
+    "estimate_message_tokens",
     "estimate_tokens",
+    "estimate_tools_tokens",
     "escape_cq_param",
     "extract_json_from_text",
     "format_duration",

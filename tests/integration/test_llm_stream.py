@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from atribot.core.service_container import container
+from atribot.LLMchat.agent.context.context import ChatContext
 from atribot.LLMchat.agent.runners.response import (
     GenerationCompleted,
     ReasoningDeltaChunk,
@@ -69,8 +70,8 @@ def _make_request(stream: bool, hooks: list[BaseLLMHooks] | None = None) -> Gene
     """构造一个最小可用请求(模型/供应商由假连接管理器提供)"""
     return GenerationRequestSimplify(
         model="fake-model",
-        messages=[{"role": "system", "content": "system prompt"}],
-        increment_messages=[{"role": "user", "content": "你好"}],
+        messages=ChatContext(static_prompt="system prompt"),
+        increment_messages=ChatContext.from_openai_dicts([{"role": "user", "content": "你好"}]),
         parameter={"temperature": 0.6, "stream": stream},
         hooks=hooks or [],
     )
@@ -99,7 +100,7 @@ async def test_nonstream_yields_single_completion(bot: BotEnv) -> None:
 
     response = completed.response
     assert response.reply_text == [bot.model_api.reply]
-    assert [msg["role"] for msg in response.messages] == ["user", "assistant"]
+    assert [msg.role for msg in response.messages] == ["user", "assistant"]
     assert response.metadata["total_tokens"] == 18
     assert bot.model_api.calls[0]["entry"] == "generate_json_ample"
 
@@ -209,7 +210,7 @@ async def test_stream_yields_deltas_then_completion(bot: BotEnv) -> None:
     assert completed.response.metadata["total_tokens"] == 7
 
     # 上下文里只有一条合并后的 assistant 消息
-    assistant_messages = [m for m in completed.response.messages if m["role"] == "assistant"]
+    assistant_messages = [m for m in completed.response.messages.to_history_dicts() if m["role"] == "assistant"]
     assert len(assistant_messages) == 1
     assert assistant_messages[0]["content"] == "你好呀"
 
@@ -275,7 +276,7 @@ async def test_incomplete_tool_call_is_dropped(bot: BotEnv) -> None:
 
     completed = events[-1]
     assert isinstance(completed, GenerationCompleted)
-    assert not [m for m in completed.response.messages if m["role"] == "tool"]
+    assert not [m for m in completed.response.messages if m.role == "tool"]
 
 
 async def test_stream_emits_step_summary_per_tool_round(bot: BotEnv) -> None:

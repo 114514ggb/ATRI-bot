@@ -70,7 +70,7 @@ async def test_request_json_runs_full_group_chat_flow(
 
         group_context = await bot.chat_manager.get_group_context(snapshot.group_id)
         private_context = await bot.chat_manager.get_private_context(3491540)
-        private_context.chat_context.messages.append(copy.deepcopy(snapshot.messages[1]))
+        private_context.chat_context.append_openai_dict(copy.deepcopy(snapshot.messages[1]))
         group_context.LLM_chat_decision_parameters.last_msg_at -= 60
 
         assert await bot.adapter.inject(snapshot.group_event)
@@ -108,7 +108,7 @@ async def test_request_json_runs_full_group_chat_flow(
         assert "模型返回无法解析的格式" not in bot.send_client.sent_text
         assert not bot.send_client.calls_named("send_group_merge_text")
 
-        stored_context = private_context.chat_context.messages
+        stored_context = private_context.chat_context.to_history_dicts()
         assert stored_context[-1]["role"] == "assistant"
         assert stored_context[-1]["content"] == snapshot.final_action_message["content"]
         assert [message["role"] for message in stored_context[-5:-1]] == [

@@ -16,7 +16,6 @@ from atribot.common_utils import (
     extract_json_from_text,
 )
 from atribot.core.service_container import container
-from atribot.core.type.context_types import Context
 from atribot.LLMchat.memory.memory_retriever import MemoryRetriever
 from atribot.LLMchat.memory.prompts import (
     FACT_RETRIEVAL_PROMPT,
@@ -560,13 +559,13 @@ class MemoryExtractor:
         Returns:
             Dict: 可能为空的模型返回
         """
-        private_context = Context(play_role = play_role)
-        private_context.add_user_message(
-            f"Input:\n{message}"
-        )
-        
+        messages: List[Dict[str, str]] = []
+        if play_role:
+            messages.append({"role": "system", "content": play_role})
+        messages.append({"role": "user", "content": f"Input:\n{message}"})
+
         parameters = {
-            "messages":private_context.get_messages(),
+            "messages": messages,
             "temperature":0,
             # "max_tokens": 65536,
             # "reasoning_effort": "high",

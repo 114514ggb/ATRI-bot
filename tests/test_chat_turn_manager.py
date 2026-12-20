@@ -4,12 +4,15 @@ import asyncio
 
 import pytest
 
+from atribot.LLMchat.context_hygiene import (
+    merge_boundary_user_turns,
+    sanitize_tool_messages,
+)
 from atribot.LLMchat.turn_manager import (
     ChatTurnManager,
     TurnHandle,
     TurnPhase,
     TurnPreempted,
-    extract_inherited_messages,
 )
 
 
@@ -45,7 +48,7 @@ async def test_second_turn_preempts_first_at_round_boundary():
     assert manager.is_busy("user:1")
 
     async def quick(handle: TurnHandle) -> None:
-        assert handle.incremental_messages == []
+        assert len(handle.incremental_messages) == 0
 
     submit_task = asyncio.create_task(manager.submit("user:1", quick))
     await asyncio.sleep(0)
@@ -68,7 +71,7 @@ async def test_incremental_messages_are_handed_to_next_turn():
 
     rich_prompt = [
         {"type": "text", "text": "看看这张图"},
-        {"type": "image_url", "image_url": {"url": "base64://abc"}},
+        {"type": "image_url", "image_url": {"url": "base64://abc", "detail": "auto"}},
     ]
 
     async def with_tools(handle: TurnHandle) -> None:
@@ -80,7 +83,7 @@ async def test_incremental_messages_are_handed_to_next_turn():
             raise TurnPreempted(type("R", (), {
                 "messages": [
                     {"role": "user", "content": rich_prompt},
-                    {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}]},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function"}]},
                     {"role": "tool", "tool_call_id": "a", "name": "web_search", "content": "结果A"},
                 ]
             })())
@@ -88,7 +91,7 @@ async def test_incremental_messages_are_handed_to_next_turn():
     await manager.submit("user:2", with_tools)
     await started.wait()
 
-    captured: dict[str, list] = {}
+    captured: dict[str, object] = {}
 
     async def next_turn(handle: TurnHandle) -> None:
         captured["messages"] = handle.incremental_messages
@@ -100,10 +103,10 @@ async def test_incremental_messages_are_handed_to_next_turn():
     second = await submit_task
     await manager.wait_idle(second)
 
-    # 增量上下文保留原始多模态，不做文本化替换
-    assert captured["messages"] == [
+    # 增量上下文为 ChatContext，保留原始多模态，不做文本化替换
+    assert captured["messages"].to_history_dicts() == [
         {"role": "user", "content": rich_prompt},
-        {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}]},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function"}]},
         {"role": "tool", "tool_call_id": "a", "name": "web_search", "content": "结果A"},
     ]
     # 写回文本按轮次累积
@@ -155,8 +158,8 @@ async def test_forced_cancel_after_grace():
     assert manager.is_busy("user:3") is False
 
 
-def test_extract_inherited_messages_keeps_full_steps():
-    messages = extract_inherited_messages(
+def test_sanitize_inherited_messages_keeps_full_steps():
+    messages = sanitize_tool_messages(
         [
             {"role": "user", "content": "旧问题"},
             {
@@ -166,118 +169,113 @@ def test_extract_inherited_messages_keeps_full_steps():
             },
             {"role": "tool", "tool_call_id": "t1", "name": "web_search", "content": "x" * 5000},
         ],
+        drop_partial_tail=True,
     )
 
-    assert [msg["role"] for msg in messages] == ["user", "assistant", "tool"]
-    # 原有的 user turn 原样复用，不会被精简消息替换
-    assert messages[0]["content"] == "旧问题"
-    # 工具结果不再被截断为文本
-    assert messages[2]["content"] == "x" * 5000
+    dicts = messages.to_history_dicts()
+    assert [msg["role"] for msg in dicts] == ["user", "assistant", "tool"]
+    assert dicts[0]["content"] == "旧问题"
+    assert dicts[2]["content"] == "x" * 5000
 
 
-def test_extract_inherited_messages_keeps_multimodal_content():
+def test_sanitize_inherited_messages_keeps_multimodal_content():
     """多模态内容原样保留，不做任何文本化替换"""
     rich = [
         {"type": "text", "text": "看看这张图"},
-        {"type": "image_url", "image_url": {"url": "base64://abc"}},
+        {"type": "image_url", "image_url": {"url": "base64://abc", "detail": "auto"}},
     ]
-    messages = extract_inherited_messages(
+    messages = sanitize_tool_messages(
         [
             {"role": "user", "content": rich},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "t1"}]},
             {"role": "tool", "tool_call_id": "t1", "content": "结果"},
         ],
+        drop_partial_tail=True,
     )
 
-    assert messages[0]["content"] == rich
+    assert messages.to_history_dicts()[0]["content"] == rich
 
 
 def test_increment_messages_accumulate_across_rounds():
-    """多轮抢占靠 ``increment_messages`` 累积：更早的步骤不会丢
-
-    真实链路：每轮 ``increment_messages`` = 继承的增量上下文 + 本轮提示，
-    ``response.messages`` 因此就是「整段增量 + 本轮步骤」，被抢占时整段交给下一轮。
-    """
-    from atribot.LLMchat.context_hygiene import merge_boundary_user_turns
-
-    #轮次A：被抢占，交出整段增量（user 提示 + 工具 step）
+    """多轮抢占靠 ``increment_messages`` 累积：更早的步骤不会丢"""
     a_increment = merge_boundary_user_turns(
         [], [{"role": "user", "content": "问题1"}]
     )
-    a_messages = [
-        *a_increment,
+    a_increment.extend_openai_dicts([
         {"role": "assistant", "content": "", "tool_calls": [{"id": "t1"}]},
         {"role": "tool", "tool_call_id": "t1", "content": "结果1"},
-    ]
-    b_inherited = extract_inherited_messages(a_messages)
+    ])
+    b_inherited = sanitize_tool_messages(a_increment, drop_partial_tail=True)
 
-    #轮次B：把继承的增量接在自己的提示前面
     b_increment = merge_boundary_user_turns(b_inherited, [{"role": "user", "content": "问题2"}])
-    b_messages = [
-        *b_increment,
+    b_increment.extend_openai_dicts([
         {"role": "assistant", "content": "", "tool_calls": [{"id": "t2"}]},
         {"role": "tool", "tool_call_id": "t2", "content": "结果2"},
-    ]
-    c_inherited = extract_inherited_messages(b_messages)
+    ])
+    c_inherited = sanitize_tool_messages(b_increment, drop_partial_tail=True)
 
-    assert [msg["role"] for msg in c_inherited] == [
+    dicts = c_inherited.to_history_dicts()
+    assert [msg["role"] for msg in dicts] == [
         "user", "assistant", "tool", "user", "assistant", "tool",
     ]
-    assert c_inherited[0]["content"] == "问题1"
-    assert c_inherited[3]["content"] == "问题2"
-    assert c_inherited[2]["content"] == "结果1"
-    assert c_inherited[5]["content"] == "结果2"
+    assert dicts[0]["content"] == "问题1"
+    assert dicts[3]["content"] == "问题2"
+    assert dicts[2]["content"] == "结果1"
+    assert dicts[5]["content"] == "结果2"
 
 
 def test_inherited_user_merges_with_next_prompt_when_no_llm_messages():
     """本轮没有任何 LLM 消息就被抢占时，新 user 内容接到原 user 内容后面"""
-    from atribot.LLMchat.context_hygiene import merge_boundary_user_turns
-
-    inherited = extract_inherited_messages(
-        [{"role": "user", "content": [{"type": "text", "text": "旧图"}]}]
+    inherited = sanitize_tool_messages(
+        [{"role": "user", "content": [{"type": "text", "text": "旧图"}]}],
+        drop_partial_tail=True,
     )
     increment = merge_boundary_user_turns(
         inherited,
-        [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "base64://new"}}]}],
+        [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "base64://new", "detail": "auto"}}]}],
     )
 
-    assert len(increment) == 1
-    assert increment[0]["content"] == [
+    dicts = increment.to_history_dicts()
+    assert len(dicts) == 1
+    assert dicts[0]["content"] == [
         {"type": "text", "text": "旧图"},
-        {"type": "image_url", "image_url": {"url": "base64://new"}},
+        {"type": "image_url", "image_url": {"url": "base64://new", "detail": "auto"}},
     ]
 
 
 def test_inherited_plain_user_merges_with_blank_line():
     """纯文本 user 拼接时用空行连接"""
-    from atribot.LLMchat.context_hygiene import merge_boundary_user_turns
-
-    inherited = extract_inherited_messages([{"role": "user", "content": "旧问题"}])
+    inherited = sanitize_tool_messages(
+        [{"role": "user", "content": "旧问题"}],
+        drop_partial_tail=True,
+    )
     increment = merge_boundary_user_turns(
         inherited, [{"role": "user", "content": "新问题"}]
     )
 
-    assert increment == [{"role": "user", "content": "旧问题\n\n新问题"}]
+    assert increment.to_history_dicts() == [{"role": "user", "content": "旧问题\n\n新问题"}]
 
 
-def test_extract_inherited_messages_drops_truncated_text():
+def test_sanitize_inherited_messages_drops_truncated_text():
     """中断点留下的半截纯文本 assistant 整条丢弃"""
-    messages = extract_inherited_messages(
+    messages = sanitize_tool_messages(
         [
             {"role": "user", "content": "旧问题"},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "t1"}]},
             {"role": "tool", "tool_call_id": "t1", "content": "结果"},
             {"role": "assistant", "content": "半截"},
         ],
+        drop_partial_tail=True,
     )
 
-    assert [msg["role"] for msg in messages] == ["user", "assistant", "tool"]
-    assert "半截" not in str(messages)
+    dicts = messages.to_history_dicts()
+    assert [msg["role"] for msg in dicts] == ["user", "assistant", "tool"]
+    assert "半截" not in str(dicts)
 
 
-def test_extract_inherited_messages_empty_when_no_steps():
-    assert extract_inherited_messages([]) == []
-    assert extract_inherited_messages([{"role": "assistant", "content": "半截"}]) == []
+def test_sanitize_inherited_messages_empty_when_no_steps():
+    assert len(sanitize_tool_messages([], drop_partial_tail=True)) == 0
+    assert len(sanitize_tool_messages([{"role": "assistant", "content": "半截"}], drop_partial_tail=True)) == 0
 
 
 def test_group_stored_messages_with_same_prompt_are_aggregated():
@@ -356,7 +354,7 @@ async def test_finishing_turn_waits_to_complete_without_inheriting():
 
     async def finishing_turn(handle: TurnHandle) -> None:
         handle.add_user_message("用户消息A")
-        handle.incremental_messages = [{"role": "user", "content": "用户消息A"}]
+        handle.incremental_messages.add_user_message("用户消息A")
         handle.phase = TurnPhase.FINISHING
         started.set()
         await release.wait()
@@ -365,7 +363,7 @@ async def test_finishing_turn_waits_to_complete_without_inheriting():
     first = await manager.submit("user:4", finishing_turn)
     await started.wait()
 
-    captured: dict[str, list] = {}
+    captured: dict[str, object] = {}
 
     async def next_turn(handle: TurnHandle) -> None:
         captured["messages"] = handle.incremental_messages
@@ -381,7 +379,7 @@ async def test_finishing_turn_waits_to_complete_without_inheriting():
     await manager.wait_idle(second)
 
     assert completed.is_set()
-    assert captured["messages"] == []
+    assert len(captured["messages"]) == 0
     assert captured["user_message"] == ""
 
 
@@ -394,7 +392,7 @@ async def test_building_turn_preemption_does_not_inherit():
 
     async def building_turn(handle: TurnHandle) -> None:
         handle.add_user_message("用户消息A")
-        handle.incremental_messages = [{"role": "user", "content": "用户消息A"}]
+        handle.incremental_messages.add_user_message("用户消息A")
         started.set()
         await release.wait()
 
@@ -414,7 +412,7 @@ async def test_building_turn_preemption_does_not_inherit():
     second = await submit_task
     await manager.wait_idle(second)
 
-    assert captured["messages"] == []
+    assert len(captured["messages"]) == 0
     assert captured["user_message"] == ""
 
 
@@ -429,7 +427,7 @@ async def test_requesting_turn_preemption_keeps_full_incremental_messages_as_is(
         {
             "role": "assistant",
             "content": "",
-            "tool_calls": [{"id": "t1", "function": {"name": "run_python_code"}}],
+            "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "run_python_code"}}],
         },
         {"role": "tool", "tool_call_id": "t1", "name": "run_python_code", "content": "42"},
     ]
@@ -457,5 +455,5 @@ async def test_requesting_turn_preemption_keeps_full_incremental_messages_as_is(
     second = await submit_task
     await manager.wait_idle(second)
 
-    assert captured["messages"] == inherited_payload
+    assert captured["messages"].to_history_dicts() == inherited_payload
     assert captured["user_message"] == "用户消息A"

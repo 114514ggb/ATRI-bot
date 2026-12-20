@@ -709,7 +709,7 @@ class SubAgentRunner(BaseAgentRunner):
         # 扩展持久化上下文
         self.agent_data.context.extend(self._increase_context.messages)
 
-        await self.agent_data.context.record_validity_check()
+        await self.agent_data.context.compress_if_needed()
 
         self._last_summary = self._build_step_summary()
         self._step_index += 1

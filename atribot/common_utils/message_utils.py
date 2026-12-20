@@ -1,4 +1,7 @@
 import datetime
+import json
+import re
+from typing import Any, Iterable, Mapping
 
 
 def construction_message_dict(template: list[dict], url_prefix: str = "") -> list[dict]:
@@ -109,42 +112,210 @@ def parse_time_to_timestamp(time_str: str, is_end_time: bool = False) -> int | N
     return None
 
 IMAGE_TOKEN_ESTIMATE = 765
+IMAGE_LOW_DETAIL_TOKEN_ESTIMATE = 85
 AUDIO_TOKEN_ESTIMATE = 500
+VIDEO_TOKEN_ESTIMATE = 2000
+FILE_TOKEN_ESTIMATE = 512
+
+_DATA_URI_BASE64_RE = re.compile(
+    r"data:(?P<mime>[\w.+-]+/[\w.+-]+);base64,(?P<payload>[A-Za-z0-9+/=\s]{64,})"
+)
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]")
+
+
+def _estimate_base64_media_tokens(mime: str, payload_len: int) -> int:
+    """按 MIME 与 base64 长度折算内联媒体 Token,避免把二进制载荷按英文字符暴算"""
+    lowered = mime.lower()
+    if lowered.startswith("image/"):
+        return IMAGE_TOKEN_ESTIMATE
+    if lowered.startswith("audio/"):
+        # 约 16KB/s MP3 音频 ≈ 22KB base64/s，每秒音频保守计 ~32 tokens
+        approx_seconds = max(1, payload_len // 22000)
+        return max(AUDIO_TOKEN_ESTIMATE, min(approx_seconds * 32, 16384))
+    if lowered.startswith("video/"):
+        # 视频按体积分档，封顶 32768
+        approx_mb = max(1, payload_len // (1024 * 1024))
+        return max(VIDEO_TOKEN_ESTIMATE, min(approx_mb * 1024, 32768))
+    return FILE_TOKEN_ESTIMATE
+
+
+def _estimate_plain_text_tokens(text: str) -> int:
+    """估算不含 base64 data URI 的纯文本 Token 数"""
+    if not text:
+        return 0
+    cjk_count = len(_CJK_RE.findall(text))
+    other_count = len(text) - cjk_count
+    # CJK 单字约 0.65 token，ASCII/代码/XML标签平均约 0.30 token（~3.3 chars/token）
+    return max(1, int(cjk_count * 0.65 + other_count * 0.30))
+
 
 def estimate_tokens(text: str) -> int:
-    """
-    估算纯文本的 Token 数
-    中文字符权值 0.6,其余 0.3
+    """估算文本的 Token 数（自动剔除内联 base64 data URI 并折算媒体开销）
+
+    Args:
+        text: 待估算的文本字符串
+
+    Returns:
+        int: 估算的 Token 数量
     """
     if not text:
         return 0
-    chinese_count = len([c for c in text if "\u4e00" <= c <= "\u9fff"])
-    other_count = len(text) - chinese_count
-    return int(chinese_count * 0.6 + other_count * 0.3)
 
-def count_estimate_tokens(messages: list[dict]) -> int:
+    if "base64," not in text:
+        return _estimate_plain_text_tokens(text)
+
+    media_tokens = 0
+    plain_chunks: list[str] = []
+    cursor = 0
+    for match in _DATA_URI_BASE64_RE.finditer(text):
+        if match.start() > cursor:
+            plain_chunks.append(text[cursor:match.start()])
+        media_tokens += _estimate_base64_media_tokens(
+            match.group("mime"),
+            len(match.group("payload")),
+        )
+        cursor = match.end()
+
+    if cursor == 0:
+        return _estimate_plain_text_tokens(text)
+
+    if cursor < len(text):
+        plain_chunks.append(text[cursor:])
+
+    plain_text = "".join(plain_chunks)
+    return media_tokens + _estimate_plain_text_tokens(plain_text)
+
+
+def _estimate_content_part_tokens(item: Mapping[str, Any]) -> int:
+    """估算单个多模态 content 片段的 Token 数"""
+    part_type = item.get("type")
+    if part_type == "text":
+        return estimate_tokens(str(item.get("text") or ""))
+    if part_type == "image_url":
+        image_info = item.get("image_url")
+        if isinstance(image_info, Mapping) and image_info.get("detail") == "low":
+            return IMAGE_LOW_DETAIL_TOKEN_ESTIMATE
+        return IMAGE_TOKEN_ESTIMATE
+    if part_type == "input_audio":
+        audio_info = item.get("input_audio")
+        if isinstance(audio_info, Mapping):
+            data = audio_info.get("data")
+            if isinstance(data, str) and data:
+                return _estimate_base64_media_tokens("audio/mpeg", len(data))
+        return AUDIO_TOKEN_ESTIMATE
+    if part_type == "video_url":
+        video_info = item.get("video_url")
+        if isinstance(video_info, Mapping):
+            url = video_info.get("url")
+            if isinstance(url, str) and "base64," in url:
+                _, payload = url.split("base64,", 1)
+                return _estimate_base64_media_tokens("video/mp4", len(payload))
+        return VIDEO_TOKEN_ESTIMATE
+    if part_type == "file":
+        return FILE_TOKEN_ESTIMATE
+    return estimate_tokens(str(item))
+
+
+def _estimate_tool_calls_tokens(tool_calls: Any) -> int:
+    """按结构化字段估算 assistant.tool_calls 的 Token 开销"""
+    if not isinstance(tool_calls, Iterable) or isinstance(tool_calls, (str, bytes)):
+        return estimate_tokens(str(tool_calls))
+
+    tokens = 0
+    for call in tool_calls:
+        tokens += 8  # 每个 tool_call 的结构包装开销
+        if not isinstance(call, Mapping):
+            tokens += estimate_tokens(str(call))
+            continue
+        if call_id := call.get("id"):
+            tokens += estimate_tokens(str(call_id))
+        function = call.get("function")
+        if isinstance(function, Mapping):
+            if name := function.get("name"):
+                tokens += estimate_tokens(str(name))
+            arguments = function.get("arguments")
+            if isinstance(arguments, str):
+                tokens += estimate_tokens(arguments)
+            elif arguments is not None:
+                tokens += estimate_tokens(json.dumps(arguments, ensure_ascii=False))
+    return tokens
+
+
+def estimate_message_tokens(msg: Mapping[str, Any]) -> int:
+    """估算单条 OpenAI 格式消息的 Token 数
+
+    Args:
+        msg: 单条 OpenAI 兼容的消息字典
+
+    Returns:
+        int: 估算的 Token 数量（含角色、内容、工具调用及思考过程开销）
     """
-    获取上下文 Token 估算值 (保守估计，区分中英文)
-    """
-    total_tokens = 0
+    total_tokens = 5  # 消息角色与分隔开销
 
-    for msg in messages:
-        total_tokens += 5
+    content = msg.get("content")
+    if content:
+        if isinstance(content, str):
+            total_tokens += estimate_tokens(content)
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, Mapping):
+                    total_tokens += _estimate_content_part_tokens(item)
+                else:
+                    total_tokens += estimate_tokens(str(item))
+        else:
+            total_tokens += estimate_tokens(str(content))
 
-        content = msg.get("content")
-        if content:
-            if isinstance(content, str):
-                total_tokens += estimate_tokens(content)
-            elif isinstance(content, list):
-                for item in content:
-                    if item.get("type") == "text":
-                        total_tokens += estimate_tokens(item.get("text", ""))
-                    elif item.get("type") == "image_url":
-                        total_tokens += IMAGE_TOKEN_ESTIMATE
-                    elif item.get("type") == "input_audio":
-                        total_tokens += AUDIO_TOKEN_ESTIMATE
+    if tool_calls := msg.get("tool_calls"):
+        total_tokens += _estimate_tool_calls_tokens(tool_calls)
 
-        if "tool_calls" in msg and msg["tool_calls"]:
-            total_tokens += estimate_tokens(str(msg["tool_calls"]))
+    if reasoning := msg.get("reasoning_content"):
+        if isinstance(reasoning, str):
+            total_tokens += estimate_tokens(reasoning)
+
+    if name := msg.get("name"):
+        total_tokens += estimate_tokens(str(name))
+
+    if tool_call_id := msg.get("tool_call_id"):
+        total_tokens += estimate_tokens(str(tool_call_id))
 
     return int(total_tokens)
+
+
+def count_estimate_tokens(messages: Iterable[Mapping[str, Any]] | None) -> int:
+    """获取消息列表的上下文 Token 估算值（保守估计，覆盖文本、多模态、tool_calls 与内联 base64）
+
+    Args:
+        messages: OpenAI 消息字典的可迭代序列或 ``None``
+
+    Returns:
+        int: 消息列表的估算总 Token 数
+    """
+    if not messages:
+        return 0
+    return sum(
+        estimate_message_tokens(msg)
+        for msg in messages
+        if isinstance(msg, Mapping)
+    )
+
+
+def estimate_tools_tokens(tools: Iterable[Mapping[str, Any]] | None) -> int:
+    """估算发往模型的 OpenAI tools JSON Schema 列表所占用的 Token 数
+
+    Args:
+        tools: OpenAI 工具定义字典序列或 ``None``
+
+    Returns:
+        int: 工具定义估算 Token 总数
+    """
+    if not tools:
+        return 0
+    tool_list = list(tools)
+    if not tool_list:
+        return 0
+    try:
+        serialized = json.dumps(tool_list, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        serialized = str(tool_list)
+    # 每项工具定义另有函数签名框架固定开销
+    return estimate_tokens(serialized) + len(tool_list) * 8

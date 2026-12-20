@@ -96,11 +96,15 @@ class AIChatConfig:
     playRole: str = "none"
     """默认人设（character_setting 目录下的文件名）"""
     ai_max_record: int = 10
-    """上下文保留的对话轮数"""
+    """上下文保留的对话轮数（-1 表示不限制条数，仅按 Token 预算触发压缩）"""
     group_max_record: int = 20
     """群消息缓存条数"""
     private_max_record: int = 20
-    """私聊上下文轮数"""
+    """私聊上下文轮数（-1 表示不限制条数，仅按 Token 预算触发压缩）"""
+    max_context_tokens: int = 262144
+    """总上下文 Token 保守预算上限（默认 256k = 262144）"""
+    max_output_tokens: int = 32768
+    """单次输出预留的最大 Token 长度（默认 32k = 32768）"""
     history_image_limit: int = 2
     """历史上下文发送的真实图片数量上限；支持图像的模型只接收这么多张，
     其余仅保留 CQ 占位；不支持图像的模型全部转文字描述（-1 不限制）"""

@@ -108,9 +108,11 @@ export const SCHEMA = [
     desc: '人设与上下文窗口设置。',
     fields: [
       { path: 'ai_chat.playRole', label: '默认人设', type: 'persona-select', desc: '对应 character_setting 目录下的人设文件' },
-      { path: 'ai_chat.ai_max_record', label: '上下文轮数', type: 'number', desc: '上下文保留的对话轮数（1 轮 = 用户 1 条 + AI 回复）' },
+      { path: 'ai_chat.ai_max_record', label: '上下文轮数', type: 'number', desc: '上下文保留的对话轮数（1 轮 = 用户 1 条 + AI 回复；-1=不限条数仅按 Token 预算压缩）' },
       { path: 'ai_chat.group_max_record', label: '群消息缓存', type: 'number', desc: '群消息缓存条数（作为 AI 上下文）' },
-      { path: 'ai_chat.private_max_record', label: '私聊上下文轮数', type: 'number' },
+      { path: 'ai_chat.private_max_record', label: '私聊上下文轮数', type: 'number', desc: '-1=不限条数仅按 Token 预算压缩' },
+      { path: 'ai_chat.max_context_tokens', label: '总上下文 Token 预算', type: 'number', optional: true, desc: '双段拼接总上下文保守上限，超出安全水位在请求前自动压缩（默认 262144 即 256k）' },
+      { path: 'ai_chat.max_output_tokens', label: '输出预留 Token', type: 'number', optional: true, desc: '单次输出预留的最大 Token 长度（默认 32768 即 32k）' },
       { path: 'ai_chat.history_image_limit', label: '历史图片数量上限', type: 'number', desc: '历史上下文最多发送几张真实图片；支持图像识别的模型只接收这么多张，其余只留占位，不支持时全部转文字描述；-1=不限制，默认 2' },
       { path: 'ai_chat.history_audio_limit', label: '历史音频数量上限', type: 'number', desc: '历史上下文最多发送几段真实音频；支持音频的模型只接收这么多段，其余只留占位，不支持时全部转文字描述；-1=不限制，默认 1' },
       { path: 'ai_chat.history_video_limit', label: '历史视频数量上限', type: 'number', desc: '历史上下文最多发送几段真实视频；支持视频的模型只接收这么多段，其余只留占位，不支持时全部转文字描述；-1=不限制，默认 1' },

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 
+from atribot.LLMchat.agent.context.context import ChatContext
 from atribot.LLMchat.agent.runners.stream_events import StreamAccumulator
 from atribot.LLMchat.LLM_supervisor import (
     GenerationRequestSimplify,
@@ -39,8 +40,8 @@ def _make_request(
     """构造带中断继承的请求"""
     return GenerationRequestSimplify(
         model="fake-model",
-        messages=[{"role": "system", "content": "system prompt"}],
-        increment_messages=[{"role": "user", "content": _FULL_PROMPT}],
+        messages=ChatContext(static_prompt="system prompt"),
+        increment_messages=ChatContext.from_openai_dicts([{"role": "user", "content": _FULL_PROMPT}]),
         parameter={"stream": stream},
         generation_response=generation_response,
     )
@@ -48,7 +49,11 @@ def _make_request(
 
 def _partial(messages: list[dict]) -> GenerationResponse:
     """构造一次中断留下的响应"""
-    return GenerationResponse(model="fake-model", messages=messages, reply_text=[])
+    return GenerationResponse(
+        model="fake-model",
+        messages=ChatContext.from_openai_dicts(messages),
+        reply_text=[],
+    )
 
 
 def test_restore_reuses_previous_messages_as_is():
@@ -56,7 +61,7 @@ def test_restore_reuses_previous_messages_as_is():
     tool_step = {
         "role": "assistant",
         "content": "先查一下",
-        "tool_calls": [{"id": "c1", "function": {"name": "web_search", "arguments": "{}"}}],
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "web_search", "arguments": "{}"}}],
     }
     partial = _partial([
         {"role": "user", "content": _FULL_PROMPT},
@@ -67,9 +72,10 @@ def test_restore_reuses_previous_messages_as_is():
 
     _coordinator()._restore_resume(state)
 
-    assert state.history.messages == partial.messages
-    assert [msg["role"] for msg in state.history.messages] == ["user", "assistant", "tool"]
-    assert sum(1 for msg in state.history.messages if msg["role"] == "user") == 1
+    history_dicts = state.history.to_history_dicts()
+    assert history_dicts == partial.messages.to_history_dicts()
+    assert [msg["role"] for msg in history_dicts] == ["user", "assistant", "tool"]
+    assert sum(1 for msg in history_dicts if msg["role"] == "user") == 1
 
 
 def test_restore_drops_truncated_text_assistant():
@@ -77,7 +83,7 @@ def test_restore_drops_truncated_text_assistant():
     tool_step = {
         "role": "assistant",
         "content": "先查一下",
-        "tool_calls": [{"id": "c1", "function": {"name": "web_search", "arguments": "{}"}}],
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "web_search", "arguments": "{}"}}],
     }
     tool_result = {"role": "tool", "tool_call_id": "c1", "content": "搜索结果"}
 
@@ -92,8 +98,9 @@ def test_restore_drops_truncated_text_assistant():
 
     _coordinator()._restore_resume(state)
 
-    assert [msg["role"] for msg in state.history.messages] == ["user", "assistant", "tool"]
-    assert "结论是半截" not in str(state.history.messages)
+    history_dicts = state.history.to_history_dicts()
+    assert [msg["role"] for msg in history_dicts] == ["user", "assistant", "tool"]
+    assert "结论是半截" not in str(history_dicts)
 
 
 def test_restore_drops_incomplete_tool_step():
@@ -112,7 +119,7 @@ def test_restore_drops_incomplete_tool_step():
     _coordinator()._restore_resume(state)
 
     # 残缺 step 丢弃后已无已完成步骤 → 退回本轮完整提示
-    assert state.history.messages == [{"role": "user", "content": _FULL_PROMPT}]
+    assert state.history.to_history_dicts() == [{"role": "user", "content": _FULL_PROMPT}]
 
 
 def test_restore_keeps_user_turn_when_nothing_else_inherited():
@@ -123,7 +130,7 @@ def test_restore_keeps_user_turn_when_nothing_else_inherited():
 
     _coordinator()._restore_resume(state)
 
-    assert state.history.messages == [{"role": "user", "content": _FULL_PROMPT}]
+    assert state.history.to_history_dicts() == [{"role": "user", "content": _FULL_PROMPT}]
 
 
 def test_restore_adds_user_turn_when_missing():
@@ -141,8 +148,9 @@ def test_restore_adds_user_turn_when_missing():
 
     _coordinator()._restore_resume(state)
 
-    assert [msg["role"] for msg in state.history.messages] == ["user", "assistant", "tool"]
-    assert state.history.messages[0] == {"role": "user", "content": _FULL_PROMPT}
+    history_dicts = state.history.to_history_dicts()
+    assert [msg["role"] for msg in history_dicts] == ["user", "assistant", "tool"]
+    assert history_dicts[0] == {"role": "user", "content": _FULL_PROMPT}
 
 
 def test_restore_no_consecutive_user_messages():
@@ -158,7 +166,7 @@ def test_restore_no_consecutive_user_messages():
 
     _coordinator()._restore_resume(state)
 
-    roles = [msg["role"] for msg in state.history.messages]
+    roles = [msg["role"] for msg in state.history.to_history_dicts()]
     assert roles == ["user", "assistant", "user"]
     assert all(
         not (roles[i] == "user" and roles[i + 1] == "user")
@@ -171,8 +179,8 @@ def test_restore_uses_media_rebuilt_increment_when_user_turn_missing():
     rebuilt = [{"role": "user", "content": [{"type": "text", "text": "重建后的提示"}]}]
     request = GenerationRequestSimplify(
         model="fake-model",
-        messages=[{"role": "system", "content": "system prompt"}],
-        increment_messages=rebuilt,
+        messages=ChatContext(static_prompt="system prompt"),
+        increment_messages=ChatContext.from_openai_dicts(rebuilt),
         parameter={"stream": True},
         generation_response=_partial([
             {
@@ -187,7 +195,7 @@ def test_restore_uses_media_rebuilt_increment_when_user_turn_missing():
 
     _coordinator()._restore_resume(state)
 
-    assert state.history.messages[0] == rebuilt[0]
+    assert state.history.to_history_dicts()[0] == rebuilt[0]
 
 
 def test_snapshot_does_not_mutate_state():
@@ -204,4 +212,4 @@ def test_snapshot_does_not_mutate_state():
     assert snapshot.reply_text == ["已有一轮", "半截正文"]
     assert state.reply_text == ["已有一轮"]
     assert len(state.history.messages) == 2
-    assert snapshot.messages is not state.history.messages
+    assert snapshot.messages.to_history_dicts() != state.history.to_history_dicts()

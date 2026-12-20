@@ -7,18 +7,41 @@ from typing import Any, AsyncGenerator
 
 from mcp.types import BlobResourceContents, CallToolResult, TextResourceContents
 
+from atribot.common_utils.message_utils import (
+    count_estimate_tokens,
+    estimate_tools_tokens,
+)
 from atribot.core.service_container import container
 from atribot.core.type.bot_types import MessageEventEnvelope
-from atribot.core.type.context_types import (
-    Context,
-    MessageBuilder,
-    ToolSearchRequested,
-)
+from atribot.core.type.context_types import ToolSearchRequested
 from atribot.core.type.llm_message_types import (
     AssistantMessage,
-    ChatContent,
     ChatMessages,
     ToolCallDict,
+)
+from atribot.LLMchat.agent.context.compression import count_user_turns
+from atribot.LLMchat.agent.context.context import ChatContext
+from atribot.LLMchat.agent.context.summarize_compression import (
+    SummaryCompressionStrategy,
+)
+from atribot.LLMchat.agent.context.tool_truncate_compression import (
+    ToolTruncateCompressionStrategy,
+)
+from atribot.LLMchat.agent.message import (
+    AssistantMessage as AgentAssistantMessage,
+)
+from atribot.LLMchat.agent.message import (
+    BaseMessage,
+    ImageURLSegment,
+    MessageBuilder,
+    MessageSegment,
+    TextSegment,
+)
+from atribot.LLMchat.agent.message import (
+    ToolMessage as AgentToolMessage,
+)
+from atribot.LLMchat.agent.message import (
+    UserMessage as AgentUserMessage,
 )
 from atribot.LLMchat.agent.runners.response import (
     AgentEvent,
@@ -33,7 +56,11 @@ from atribot.LLMchat.hooks import BaseLLMHooks, fire_hooks
 from atribot.LLMchat.MCP.tool_calls import ToolCalls
 from atribot.LLMchat.MCP.tool_model import ToolSet
 from atribot.LLMchat.MCP.tool_repeat_guard import ToolRepeatGuard, append_hint_to_output
-from atribot.LLMchat.media_context import summarize_tool_result
+from atribot.LLMchat.media_context import (
+    MediaCapability,
+    strip_unsupported_media_in_dicts,
+    summarize_tool_result,
+)
 from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.model_api.ai_connection_manager import LLMConnectionManager
 from atribot.LLMchat.model_api.llm_types import ChatCompletion, Usage
@@ -53,6 +80,9 @@ _MAX_STREAM_RESUMES = 3
 _TOOL_OUTPUT_LIMIT = 20000
 """工具返回结果的截断长度"""
 
+_INCREMENT_TOOL_TRUNCATOR = ToolTruncateCompressionStrategy()
+"""增量上下文超预算时复用的工具输出头尾截断器"""
+
 
 @dataclass(slots=True)
 class GenerationResponse():
@@ -60,14 +90,14 @@ class GenerationResponse():
 
     model: str
     """响应模型名称"""
-    messages: ChatMessages = field(default_factory=list)
-    """新增上下文"""
+    messages: ChatContext = field(default_factory=ChatContext)
+    """新增增量上下文"""
     reply_text: list[str] = field(default_factory=list)
     """未合并模型回复的文本"""
     reasoning_content: list[str] = field(default_factory=list)
     """未合并的推理模型的思考过程"""
     metadata: Usage = field(default_factory=dict)
-    """最近一轮的用量信息（兼容字段）"""
+    """最近一轮的用量信息"""
     total_usage: dict[str, Any] = field(default_factory=dict)
     """本次生成内所有已完成轮次的累计用量"""
     
@@ -80,8 +110,8 @@ class GenerationRequest():
     """模型名称"""
     new_message: str
     """最新一条需要回答的聊天内容"""
-    messages: ChatMessages
-    """聊天历史"""
+    messages: ChatContext
+    """聊天历史上下文"""
     supplier_name: str = ""
     """供应商"""
     model_api: model_api_basics | None = None
@@ -125,12 +155,12 @@ class GenerationRequestSimplify():
     
     model: str
     """模型名称"""
-    messages: ChatMessages
-    """模型聊天的历史上下文"""
+    messages: ChatContext
+    """模型聊天的历史上下文（共享历史，修改时必须持有 messages.async_lock）"""
     supplier_name: str = ""
     """供应商"""
-    increment_messages: ChatMessages | None = None
-    """增量上下文""" 
+    increment_messages: ChatContext = field(default_factory=ChatContext)
+    """本轮增量上下文（单次请求独占）""" 
     model_api: model_api_basics | None = None
     """模型的api实例"""
     tool_json: ToolSet | None = None
@@ -211,10 +241,12 @@ class _RunState:
     因此所有运行时状态必须放在每次调用新建的局部对象里。
     """
 
-    def __init__(self, request: GenerationRequest | GenerationRequestSimplify) -> None:
+    def __init__(self, request: GenerationRequestSimplify) -> None:
         self.request = request
-        self.history: Context = Context(messages=list(request.increment_messages or []))
-        """新增的上下文"""
+        self.initial_increment: ChatContext = request.increment_messages.copy()
+        """请求进入时的初始增量提示快照（供 _restore_resume 缺失 user turn 时兜底）"""
+        self.history: ChatContext = request.increment_messages
+        """本轮独占的增量上下文（直接复用 request.increment_messages）"""
         self.reply_text: list[str] = []
         """每轮一段的回复文本"""
         self.reasoning_content: list[str] = []
@@ -238,10 +270,18 @@ class _RunState:
         """当前轮的用量信息"""
         self.round_finish_reason: str | None = None
         """当前轮的结束原因"""
+        self.last_api_total_tokens: int | None = None
+        """上一轮 API 返回的总 Token 数（输入 + 输出），有值直接作为后续轮次基准"""
+        self.last_round_history_est: int = 0
+        """上一轮收到响应时的增量上下文估算 Token 数（用于计算本轮新增的工具输出差额）"""
+        self.last_round_tools_est: int = 0
+        """上一轮请求携带的工具 Schema 估算 Token 数（用于计算 tool_search 新增工具差额）"""
+        self._cached_tool_names: tuple[str, ...] | None = None
+        self._cached_tools_tokens: int = 0
 
-    def payload_messages(self) -> ChatMessages:
-        """本轮实际要发送的增量消息"""
-        return self.history.get_messages()
+    def payload_messages(self) -> list[dict[str, Any]]:
+        """本轮实际要发送的增量消息字典列表"""
+        return self.history.to_openai_list()
 
     def record_round(self, assistant_message: AssistantMessage) -> None:
         """记录一轮的文本/思考/用量"""
@@ -257,7 +297,7 @@ class _RunState:
         """构建最终响应"""
         return GenerationResponse(
             model=self.request.model,
-            messages=self.history.messages,
+            messages=self.history.copy(),
             reply_text=self.reply_text,
             reasoning_content=self.reasoning_content,
             metadata=self.metadata,
@@ -268,13 +308,16 @@ class _RunState:
         """构建当前进度的响应副本(不改动自身状态)"""
         reply_text = list(self.reply_text)
         reasoning_content = list(self.reasoning_content)
-        messages = list(self.history.messages)
+        messages = self.history.copy()
 
         if accumulator is not None and accumulator.content:
             reply_text.append(accumulator.content)
             if accumulator.reasoning_content:
                 reasoning_content.append(accumulator.reasoning_content)
-            messages.append({"role": "assistant", "content": accumulator.content})
+            messages.add_assistant_message(
+                content=accumulator.content,
+                reasoning_content=accumulator.reasoning_content or None,
+            )
 
         return GenerationResponse(
             model=self.request.model,
@@ -296,7 +339,7 @@ class LLMCoordinator():
         self._media_processor: MediaProcessor = container.get_by_type(MediaProcessor)
 
     async def step(self, request: GenerationRequest) -> GenerationResponse:
-        """``GenerationRequest`` 的兼容入口(非流式，返回完整响应)
+        """``GenerationRequest`` 的入口(非流式，返回完整响应)
 
         Args:
             request (GenerationRequest): 输入
@@ -310,7 +353,7 @@ class LLMCoordinator():
                 model=request.model,
                 messages=request.messages,
                 supplier_name=request.supplier_name,
-                increment_messages=increase_context.messages,
+                increment_messages=increase_context,
                 model_api=request.model_api,
                 tool_json=request.tool_json,
                 parameter=request.parameter,
@@ -322,6 +365,7 @@ class LLMCoordinator():
                 user_id=request.user_id,
                 headers=request.headers,
                 hooks=request.hooks,
+                preempt=request.preempt,
             )
         )
 
@@ -411,6 +455,10 @@ class LLMCoordinator():
             
             self._check_preempt(state)
 
+            await self._ensure_context_budget(state)
+
+            sent_tools_est = self._estimate_request_tools_tokens(state)
+
             await fire_hooks(
                 request.hooks,
                 self.log,
@@ -432,6 +480,13 @@ class LLMCoordinator():
 
             state.record_round(assistant_message)
 
+            round_usage = state.round_usage or {}
+            round_total = round_usage.get("total_tokens") or 0
+            if round_total <= 0:
+                round_total = int(round_usage.get("prompt_tokens") or 0) + int(
+                    round_usage.get("completion_tokens") or 0
+                )
+
             tool_calls = assistant_message.get("tool_calls")
             yield step_summary(
                 content=assistant_message.get("content") or "",
@@ -452,11 +507,19 @@ class LLMCoordinator():
                 )
                 return
 
-            state.history.add_assistant_tool_message(
-                assistant_message.get("content"),
-                tool_calls,
+            state.history.add_assistant_message(
+                content=assistant_message.get("content"),
                 reasoning_content=assistant_message.get("reasoning_content"),
+                extra_content=assistant_message.get("extra_content"),
+                tool_calls=tool_calls,
             )
+
+            if round_total > 0:
+                state.last_api_total_tokens = round_total
+                state.last_round_history_est = state.history.count_estimate_tokens()
+                state.last_round_tools_est = sent_tools_est
+            else:
+                state.last_api_total_tokens = None
 
             async for event in self._execute_tools(state, tool_calls):
                 yield event
@@ -694,10 +757,299 @@ class LLMCoordinator():
         if isinstance(tool_output, str):
             return tool_output[:_TOOL_OUTPUT_LIMIT]
         if isinstance(tool_output, list):
+            new_parts: list[Any] = []
             for part in tool_output:
-                if isinstance(part, dict) and part.get("type") == "text":
-                    part["text"] = part["text"][:_TOOL_OUTPUT_LIMIT]
+                if isinstance(part, TextSegment):
+                    new_parts.append(TextSegment(part.text[:_TOOL_OUTPUT_LIMIT]))
+                elif isinstance(part, dict) and part.get("type") == "text":
+                    new_parts.append({**part, "text": str(part.get("text") or "")[:_TOOL_OUTPUT_LIMIT]})
+                else:
+                    new_parts.append(part)
+            return new_parts
         return tool_output
+
+    def _estimate_request_tools_tokens(self, state: _RunState) -> int:
+        """估算当前请求携带的工具定义 Token 数（按工具名集合缓存，tool_search 启用新工具后自动重算）
+
+        Args:
+            state: 当前生成轮次的局部运行状态
+
+        Returns:
+            int: 工具定义 JSON Schema 的估算 Token 数
+        """
+        toolset = state.request.tool_json
+        if toolset is None:
+            return 0
+        tool_names = tuple(toolset.names()) if hasattr(toolset, "names") else None
+        if tool_names is not None and tool_names == state._cached_tool_names:
+            return state._cached_tools_tokens
+        tools = self.tool_management.get_openai(toolset=toolset) or []
+        tokens = estimate_tools_tokens(tools)
+        state._cached_tool_names = tool_names
+        state._cached_tools_tokens = tokens
+        return tokens
+
+    def _estimate_total_request_tokens(self, state: _RunState) -> tuple[int, int, int]:
+        """计算本次请求的总参考 Token 量
+
+        - 上一轮 API 有返回总 Token 时：直接信任 ``last_api_total_tokens``，仅加上本轮刚追加的工具结果与新增工具 Schema 增量；
+        - 无上一轮 API 值时：用前缀 ``prefix.get_reference_tokens()`` + 本轮增量估算 ``increment_est``
+          （若前缀当前也无 ``api_total_tokens`` 且 ``token_offset == 0``，再补上工具 Schema 修正值 ``tools_est``）。
+
+        Args:
+            state: 当前生成轮次的局部运行状态
+
+        Returns:
+            tuple[int, int, int]: ``(总参考 Token 数, 增量上下文估算 Token 数, 工具 Schema 估算 Token 数)``
+        """
+        prefix = state.request.messages
+        tools_est = self._estimate_request_tools_tokens(state)
+        increment_est = state.history.count_estimate_tokens()
+
+        if state.last_api_total_tokens is not None:
+            delta_history = max(0, increment_est - state.last_round_history_est)
+            delta_tools = max(0, tools_est - state.last_round_tools_est)
+            return state.last_api_total_tokens + delta_history + delta_tools, increment_est, tools_est
+
+        extra_tools = (
+            0
+            if (prefix.api_total_tokens is not None or prefix.token_offset > 0)
+            else tools_est
+        )
+        total_ref = prefix.get_reference_tokens(extra_tokens=increment_est + extra_tools)
+        return total_ref, increment_est, tools_est
+
+    @staticmethod
+    def _can_mutate_prefix(request: GenerationRequestSimplify) -> bool:
+        return not (request.preempt is not None and request.preempt.is_set())
+
+    @staticmethod
+    def _split_increment_step_blocks(
+        messages: list[BaseMessage],
+    ) -> tuple[int, list[tuple[int, int]]]:
+        """将增量上下文切分为「开头本轮 user 提示」之后的完整工具/助手步骤块
+
+        保证绝不拆散 ``AssistantMessage(tool_calls)`` 与紧随其后的配对 ``ToolMessage``。
+
+        Args:
+            messages: 增量上下文消息列表
+
+        Returns:
+            tuple[int, list[tuple[int, int]]]: ``(首个非 user 步骤索引, 各完整步骤块的 [start, end) 区间列表)``
+        """
+        first_step = 0
+        while first_step < len(messages) and isinstance(messages[first_step], AgentUserMessage):
+            first_step += 1
+        if first_step >= len(messages):
+            return first_step, []
+
+        blocks: list[tuple[int, int]] = []
+        cursor = first_step
+        total = len(messages)
+        while cursor < total:
+            msg = messages[cursor]
+            if isinstance(msg, AgentAssistantMessage) and msg.tool_calls:
+                end = cursor + 1
+                while end < total and isinstance(messages[end], AgentToolMessage):
+                    end += 1
+                blocks.append((cursor, end))
+                cursor = end
+            else:
+                blocks.append((cursor, cursor + 1))
+                cursor += 1
+        return first_step, blocks
+
+    @staticmethod
+    def _select_increment_cut_range(
+        messages: list[BaseMessage],
+        target_drop_tokens: int,
+    ) -> tuple[int, int] | None:
+        """在开头 user 提示之后的完整步骤块中，选出满足丢弃目标且至少保留最后 1 步的前缀区间
+
+        Args:
+            messages: 增量上下文消息列表
+            target_drop_tokens: 需要压缩或丢弃的目标 Token 数
+
+        Returns:
+            tuple[int, int] | None: 可压缩的 ``(start, end)`` 切片区间，无可压缩步骤时返回 ``None``
+        """
+        if target_drop_tokens <= 0:
+            return None
+        first_step, blocks = LLMCoordinator._split_increment_step_blocks(messages)
+        if len(blocks) <= 1:
+            return None
+
+        dropped_tokens = 0
+        cut_until = first_step
+        for start, end in blocks[:-1]:
+            dropped_tokens += count_estimate_tokens(
+                [m.to_openai_dict() for m in messages[start:end]]
+            )
+            cut_until = end
+            if dropped_tokens >= target_drop_tokens:
+                break
+
+        return (first_step, cut_until) if cut_until > first_step else None
+
+    @classmethod
+    def _trim_increment_tool_steps(cls, history: ChatContext, target_drop_tokens: int) -> bool:
+        """增量上下文三段式最后一道兜底：按完整步骤丢弃最早的工具步骤
+
+        始终保留开头的本轮 ``user`` 提示与最近的工具步骤。
+
+        Args:
+            history: 本轮独占的增量上下文
+            target_drop_tokens: 需要释放的目标 Token 数
+
+        Returns:
+            bool: 是否实际裁剪了步骤
+        """
+        msg_list = list(history.messages)
+        if len(msg_list) <= 3:
+            return False
+        cut_range = cls._select_increment_cut_range(msg_list, target_drop_tokens)
+        if cut_range is None:
+            return False
+
+        first_step, cut_until = cut_range
+        del msg_list[first_step:cut_until]
+        history.messages.clear()
+        history.messages.extend(msg_list)
+        return True
+
+    async def _summarize_increment_steps(
+        self,
+        history: ChatContext,
+        target_drop_tokens: int,
+    ) -> bool:
+        """增量上下文三段式第二阶段：对较早的已完成工具步骤调用摘要压缩
+
+        将早期多步推理浓缩进一条摘要说明，保留开头本轮 ``user`` 提示与最近工具步。
+
+        Args:
+            history: 本轮独占的增量上下文
+            target_drop_tokens: 需要释放的目标 Token 数
+
+        Returns:
+            bool: 是否执行了步骤压缩或裁剪
+        """
+        msg_list = list(history.messages)
+        cut_range = self._select_increment_cut_range(msg_list, target_drop_tokens)
+        if cut_range is None:
+            return False
+
+        first_step, cut_until = cut_range
+        removed_slice = msg_list[first_step:cut_until]
+        summary_text = ""
+        try:
+            summarizer = SummaryCompressionStrategy(log=self.log)
+            removed_str = "\n".join(str(m.to_openai_dict()) for m in removed_slice)
+            summary_text = (await summarizer.memory_system.summarize_context(removed_str)) or ""
+        except Exception as e:
+            self.log.warning(f"增量上下文步骤总结失败，降级为直接裁剪: {e}")
+
+        if summary_text:
+            # 以 user 补充块合并到开头 user 提示之后，避免在 user 与 assistant(tool_calls) 之间产生连续 assistant 角色冲突
+            summary_note = f"\n\n<earlier_tool_steps_summary>{summary_text[:3000]}</earlier_tool_steps_summary>"
+            if first_step > 0 and isinstance(msg_list[first_step - 1], AgentUserMessage):
+                prev_user = msg_list[first_step - 1]
+                assert isinstance(prev_user, AgentUserMessage)
+                if isinstance(prev_user.content, str):
+                    prev_user.content = prev_user.content + summary_note
+                else:
+                    prev_user.content = [*prev_user.content, TextSegment(summary_note)]
+                prev_user.refresh_cache()
+                del msg_list[first_step:cut_until]
+            else:
+                msg_list[first_step:cut_until] = [
+                    AgentAssistantMessage(content=summary_text[:3000])
+                ]
+        else:
+            del msg_list[first_step:cut_until]
+
+        history.messages.clear()
+        history.messages.extend(msg_list)
+        return True
+
+    async def _ensure_context_budget(self, state: _RunState) -> None:
+        """每次请求前计算总参考 Token，超预算时先压前缀历史、再对增量上下文执行三段式压缩
+
+        Args:
+            state: 当前生成轮次的局部运行状态
+        """
+        request = state.request
+        prefix: ChatContext = request.messages
+        max_context = prefix.max_context_tokens
+        max_output = prefix.max_output_tokens
+
+        total_ref, increment_est, tools_est = self._estimate_total_request_tokens(state)
+
+        over_tokens = (total_ref + max_output) > max_context
+        over_turns = (
+            prefix.user_max_record != -1
+            and count_user_turns(prefix.messages) > prefix.user_max_record
+        )
+
+        if not over_tokens and not over_turns:
+            return
+
+        if self._can_mutate_prefix(request):
+            async with prefix.async_lock:
+                if self._can_mutate_prefix(request):
+                    before_count = len(prefix.messages)
+                    before_ref = prefix.get_reference_tokens()
+                    extra_for_prefix = increment_est + (
+                        0 if prefix.token_offset > 0 else tools_est
+                    )
+                    await prefix.compress_if_needed(extra_tokens=extra_for_prefix)
+                    state.last_api_total_tokens = None
+                    total_ref, increment_est, tools_est = self._estimate_total_request_tokens(state)
+                    over_tokens = (total_ref + max_output) > max_context
+                    self.log.info(
+                        "请求前压缩[前缀历史 messages]: 消息 %d -> %d 条, 前缀参考 %d -> %d tokens",
+                        before_count,
+                        len(prefix.messages),
+                        before_ref,
+                        prefix.get_reference_tokens(),
+                    )
+
+        if not over_tokens:
+            return
+
+        if _INCREMENT_TOOL_TRUNCATOR.truncate_messages(state.history.messages):
+            state.last_api_total_tokens = None
+            total_ref, new_increment_est, tools_est = self._estimate_total_request_tokens(state)
+            self.log.info(
+                "请求前压缩[增量 1/3 工具截断]: 增量估算 %d -> %d tokens",
+                increment_est,
+                new_increment_est,
+            )
+            increment_est = new_increment_est
+            over_tokens = (total_ref + max_output) > max_context
+
+        if over_tokens:
+            overflow = (total_ref + max_output) - max_context
+            if await self._summarize_increment_steps(state.history, overflow):
+                state.last_api_total_tokens = None
+                total_ref, new_increment_est, tools_est = self._estimate_total_request_tokens(state)
+                self.log.info(
+                    "请求前压缩[增量 2/3 步骤总结]: 增量估算 %d -> %d tokens",
+                    increment_est,
+                    new_increment_est,
+                )
+                increment_est = new_increment_est
+                over_tokens = (total_ref + max_output) > max_context
+
+        if over_tokens:
+            overflow = (total_ref + max_output) - max_context
+            if self._trim_increment_tool_steps(state.history, overflow):
+                state.last_api_total_tokens = None
+                _, new_increment_est, _ = self._estimate_total_request_tokens(state)
+                self.log.warning(
+                    "请求前压缩[增量 3/3 步骤裁剪]: 增量估算 %d -> %d tokens",
+                    increment_est,
+                    new_increment_est,
+                )
 
     def _restore_resume(self, state: _RunState) -> None:
         """把上次中断留下的消息整段恢复到本轮
@@ -719,20 +1071,21 @@ class LLMCoordinator():
             return
 
         restored = sanitize_tool_messages(
-            list(generation_response.messages),
+            generation_response.messages,
             self.log,
             drop_partial_tail=True,
         )
         if not has_completed_steps(restored):
-            #没有可继承的步骤：按全新请求走完整提示
             return
 
-        if not any(message.get("role") == "user" for message in restored):
-            #兜底：保证消息列表不以 assistant 开头
-            restored = [*(state.request.increment_messages or []), *restored]
+        if not any(isinstance(msg, AgentUserMessage) for msg in restored.messages):
+            combined = state.initial_increment.copy()
+            combined.extend(restored.messages)
+            restored = combined
 
         self.log.debug(f"从中断继续请求: 继承 {len(restored)} 条消息")
-        state.history.messages = list(restored)
+        state.history.messages.clear()
+        state.history.extend(restored.messages)
 
     def _resolve_model_api(
         self, request: GenerationRequest | GenerationRequestSimplify
@@ -768,7 +1121,16 @@ class LLMCoordinator():
             else None
         )
 
-        merged: list[Any] = [*(request.messages or []), *messages]
+        capability = MediaCapability(
+            visual_sense=request.visual_sense,
+            audio_sense=request.audio_sense,
+            video_sense=request.video_sense,
+        )
+        prefix_messages = strip_unsupported_media_in_dicts(
+            request.messages.to_openai_list(), capability
+        )
+
+        merged: list[Any] = [*prefix_messages, *messages]
         if extra_messages:
             merged.extend(extra_messages)
 
@@ -826,9 +1188,9 @@ class LLMCoordinator():
         return "\n".join(lines)
 
     @staticmethod
-    def get_init_context(request: GenerationRequest) -> Context:
+    def get_init_context(request: GenerationRequest) -> ChatContext:
         """获取初始上下文"""
-        increase_context = Context()
+        increase_context = ChatContext()
             
         if request.system_review:
             increase_context.add_system_message(request.prompt)
@@ -837,7 +1199,9 @@ class LLMCoordinator():
             base_message = request.prompt + request.new_message
 
         if request.image_url_list:
-            increase_context.add_img_message("user", base_message, request.image_url_list)
+            segments = [ImageURLSegment(url=url) for url in request.image_url_list]
+            segments.append(TextSegment(base_message))
+            increase_context.add_user_message(segments)
         else:
             increase_context.add_user_message(base_message)
         
@@ -850,7 +1214,7 @@ class LLMCoordinator():
         visual_sense: bool,
         audio_sense: bool = False,
         video_sense: bool = False,
-    ) -> ChatContent:
+    ) -> str | list[MessageSegment]:
         """将 MCP 工具执行结果格式化，支持全类型 ContentBlock 多模态处理
 
         Args:
@@ -860,9 +1224,9 @@ class LLMCoordinator():
             video_sense: 当前模型是否支持视频输入
 
         Returns:
-            纯文本(str) 或 多模态内容列表(list)
+            纯文本(str) 或 MessageSegment 列表(list[MessageSegment])
         """
-        builder = MessageBuilder("tool")
+        builder = MessageBuilder.tool()
         builder.add_text(f"[{'ERROR' if result.is_error else 'SUCCESS'}]")
 
         for block in result.content: 
@@ -1027,39 +1391,3 @@ class LLMCoordinator():
             return thought_content, cleaned_text
         else:
             return "", text
-    
-    async def get_chat_json(
-        self,
-        request: GenerationRequest | GenerationRequestSimplify, 
-        messages: ChatMessages, 
-        model_api: model_api_basics
-    ) -> ChatCompletion:
-        """发起一次非流式 api 请求(兼容入口)
-
-        流式请求请直接使用 :meth:`run` 生成器。
-
-        Args:
-            request (GenerationRequest | GenerationRequestSimplify): 请求体
-            messages (ChatMessages): 消息的新增部分
-            model_api (model_api_basics): 模型 api 实例
-
-        Returns:
-            ChatCompletion: 请求回的json
-        """
-        payload = self._build_payload(request, messages)
-
-        if request.parameter:
-            return await model_api.generate_json_ample(
-                model = request.model,
-                remainder = payload,
-                headers = request.headers,
-                user_id = request.user_id,
-            )
-
-        return await model_api.generate_text_tools(
-            model = request.model,
-            messages = payload["messages"],
-            tools = payload.get("tools") or [],
-            user_id = request.user_id,
-            headers = request.headers,
-        )

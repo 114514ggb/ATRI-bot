@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable, ClassVar, Coroutine, Dict, List
 from atribot.common_utils import (
     derive_chat_api_user_id,
     download_text,
+    estimate_tools_tokens,
     extract_json_from_text,
     url_to_audio_mp3,
     url_to_image_jpeg,
@@ -29,9 +30,18 @@ from atribot.core.type.chat_message_types import (
     ReplySegment,
     VideoSegment,
 )
-from atribot.core.type.context_types import Context, MessageBuilder
-from atribot.core.type.llm_message_types import ChatMessages
 from atribot.core.type.onebot_event_types import TEXT_LENGTH_LIMIT
+from atribot.LLMchat.agent.context.context import ChatContext
+from atribot.LLMchat.agent.message import (
+    AssistantMessage as AgentAssistantMessage,
+)
+from atribot.LLMchat.agent.message import (
+    MessageBuilder,
+    UserMessage,
+)
+from atribot.LLMchat.agent.message import (
+    ToolMessage as AgentToolMessage,
+)
 from atribot.LLMchat.agent.runners.response import (
     GenerationCompleted,
     StepSummary,
@@ -246,51 +256,98 @@ class ChatBasics(ABC):
 
     def _build_increment_messages(
         self,
-        inherited: ChatMessages | None,
-        prompt: ChatMessages,
+        inherited: ChatContext | None,
+        prompt: MessageBuilder | ChatContext,
         uid: str,
-    ) -> ChatMessages:
-        """把继承的增量上下文与本轮提示合成本轮的 ``increment_messages``
+    ) -> ChatContext:
+        """把继承的增量上下文与本轮提示合成本轮的 ``increment_messages``（``ChatContext``）
 
         被抢占轮次的增量上下文原样排在前（多模态内容不改写），本轮提示接在
-        最后；接缝处两条都是 ``user`` 时合并成一条，避免连续两个 user。
+        最后；接缝处两条都是 ``UserMessage`` 时合并成一条，避免连续两个 user。
 
         Args:
             inherited: 从被抢占轮次继承的增量上下文
-            prompt: 本轮提示消息列表
+            prompt: 本轮提示（``MessageBuilder`` 或 ``ChatContext``）
             uid: 本轮唯一标识
 
         Returns:
-            ChatMessages: 本轮的增量消息列表
+            ChatContext: 本轮独占的增量上下文实例
         """
-        if not inherited:
-            # log_context_messages(self.log, f"[{uid}]本轮临时上下文 increment_messages", prompt)
-            return prompt
+        if isinstance(prompt, MessageBuilder):
+            prompt_ctx = ChatContext()
+            prompt.build_and_add(prompt_ctx)
+        else:
+            prompt_ctx = prompt.copy()
+
+        if not inherited or not len(inherited):
+            return prompt_ctx
         self.log.info(f"[{uid}]继承上一轮增量消息 {len(inherited)} 条")
-        merged = merge_boundary_user_turns(inherited, prompt)
-        # log_context_messages(
-        #     self.log,
-        #     f"[{uid}]本轮临时上下文 increment_messages（继承 {len(inherited)} 条）",
-        #     merged,
-        # )
-        return merged
+        return merge_boundary_user_turns(inherited, prompt_ctx)
+
+    async def _build_turn_request(
+        self,
+        *,
+        shared_context: ChatContext,
+        increment_messages: ChatContext,
+        event: MessageEventEnvelope,
+        round_toolset: ToolSet,
+        handle: TurnHandle,
+        api_user_id: str | None = None,
+    ) -> GenerationRequestSimplify:
+        """统一构造请求对象：``messages`` 与 ``increment_messages`` 均为 ``ChatContext``
+
+        Args:
+            shared_context: 共享聊天历史上下文
+            increment_messages: 本轮独占的增量上下文
+            event: 触发本轮的消息事件信封
+            round_toolset: 本轮可用工具集合
+            handle: 本轮执行句柄
+            api_user_id: 可选的供应商侧用户隔离标识
+
+        Returns:
+            GenerationRequestSimplify: 可直接交由 ``LLMCoordinator`` 执行的请求对象
+        """
+        static_prompt = self._build_static_system_prompt()
+        tools = self.tool_calls.get_openai(toolset=round_toolset) or []
+        tools_offset = estimate_tools_tokens(tools)
+        async with shared_context.async_lock:
+            shared_context.static_prompt = static_prompt
+            shared_context.token_offset = tools_offset
+        return replace(
+            self.template_request_simplify,
+            increment_messages=increment_messages,
+            messages=shared_context,
+            message_data=event,
+            tool_json=round_toolset,
+            user_id=api_user_id,
+            preempt=handle.preempt,
+        )
 
     async def _commit_turn(
         self,
-        shared: Context,
+        shared: ChatContext,
         *,
         user_message: str,
         response: GenerationResponse,
         turn: TurnHandle | None = None,
+        round_toolset: ToolSet | None = None,
     ) -> None:
-        """把本轮增量合并回共享上下文
+        """把本轮增量合并回共享上下文，并更新上次 API 总 Token（无 API 值时使用估算 + 工具修正值）
 
         Args:
             shared: 共享上下文
             user_message: 跨轮累积的纯文本 user 消息
             response: 本轮响应
             turn: 本轮句柄，被抢占的轮次不写回
+            round_toolset: 本轮请求使用的工具集（无 API 值时作为估算修正量）
         """
+        stored_user = UserMessage(content=user_message)
+        stored_steps = collapse_tool_media([
+            msg
+            for msg in response.messages
+            if isinstance(msg, (AgentAssistantMessage, AgentToolMessage))
+        ])
+
         async with shared.async_lock:
             if not self.chat_manager.turns.is_current(turn):
                 #等待锁期间可能已被同上下文的新消息抢占，交回增量给下一轮
@@ -298,30 +355,26 @@ class ChatBasics(ABC):
                     f"轮次在提交前被抢占，保留 {len(response.messages)} 条增量消息交给下一轮"
                 )
                 raise TurnPreempted(response)
-            shared.add_user_message(user_message)
-            shared.extend(collapse_tool_media([
-                message
-                for message in response.messages
-                if message.get("role") in ("assistant", "tool")
-            ]))
-            # log_context_messages(
-            #     self.log,
-            #     f"写回后的共享上下文（新增 {len(response.messages)} 条）",
-            #     shared.get_messages(),
-            # )
+            shared.append(stored_user)
+            shared.extend(stored_steps)
+            if round_toolset is not None:
+                tools = self.tool_calls.get_openai(toolset=round_toolset) or []
+                shared.token_offset = estimate_tools_tokens(tools)
+            shared.update_api_tokens(response.metadata)
 
     async def _finish_turn(
         self,
         handle: TurnHandle,
         *,
-        shared_context: Context,
+        shared_context: ChatContext,
         response: GenerationResponse,
         event: MessageEventEnvelope,
         uid: str,
         dispatch_state: _ActionDispatchState,
         done_label: str,
+        request: GenerationRequestSimplify | None = None,
     ) -> None:
-        """轮次收尾：发送门校验 → 兜底分发 → 写回上下文 → 记账与总结
+        """轮次收尾：发送门校验 → 兜底分发 → 写回上下文并校准参考 Token → 记账
 
         Args:
             handle: 本轮句柄
@@ -331,6 +384,7 @@ class ChatBasics(ABC):
             uid: 本轮唯一标识
             dispatch_state: 按步分发进度
             done_label: 结束日志的文案
+            request: 本轮使用的请求对象（用于校准参考 Token）
         """
         if not self.chat_manager.turns.is_current(handle):
             self.log.info(f"[{uid}]轮次已被抢占，增量消息交给下一轮")
@@ -343,6 +397,7 @@ class ChatBasics(ABC):
             user_message=self._render_stored_user_message(handle),
             response=response,
             turn=handle,
+            round_toolset=request.tool_json if request is not None else None,
         )
 
         if response.reasoning_content:
@@ -353,27 +408,21 @@ class ChatBasics(ABC):
         user_id = event.user_id
         group_id = event.group_id
         await self._after_turn_usage(
-            shared_context=shared_context,
             response=response,
             uid=uid,
             user_id=user_id,
             group_id=group_id,
-            user_label=f"user:{user_id}" if user_id else f"group:{group_id}",
-            turn=handle,
         )
 
     async def _after_turn_usage(
         self,
         *,
-        shared_context: Context,
         response: GenerationResponse,
         uid: str,
         user_id: int | None,
         group_id: int | None,
-        user_label: str,
-        turn: TurnHandle | None = None,
     ) -> None:
-        """轮次收尾：记录 token 用量/缓存命中，并按需裁剪 + 总结过长上下文"""
+        """轮次收尾：记录 token 用量与缓存命中（上下文检查与总结压缩统一在每次请求前完成）"""
         usage = response.metadata or {}
         total_usage = response.total_usage or usage
         if prompt_tokens := total_usage.get("prompt_tokens"):
@@ -393,37 +442,6 @@ class ChatBasics(ABC):
                 )
             except Exception as e:
                 self.log.error(f"[{uid}]记录token使用失败: {e}")
-
-        total_tokens = usage.get("total_tokens", 0)
-
-        if not self.chat_manager.turns.is_current(turn):
-            #被抢占的轮次不更新共享上下文（不裁剪也不总结）
-            return
-
-        async with shared_context.async_lock:
-            if total_tokens:
-                shared_context.total_tokens = total_tokens
-            else:
-                shared_context.total_tokens = shared_context.count_estimate_tokens()
-
-            truncated_context = shared_context.record_validity_check()
-
-        if truncated_context is None:
-            return
-
-        try:
-            if summarize_context := await self.memory_system.summarize_context(str(truncated_context)):
-                async with shared_context.async_lock:
-                    shared_context.messages.insert(
-                        0,
-                        #简单做一个限制让这个不要太长
-                        {"role": "assistant", "content": summarize_context[:3000]},
-                    )
-                self.log.info(f"[{uid}]聊天上下文总结完成{user_label}消息:{summarize_context}")
-            else:
-                self.log.info(f"[{uid}]聊天上下文总结{user_label}消息为none")
-        except Exception as e:
-            self.log.exception(f"[{uid}]聊天上下文信息总结出现了错误:{e}")
 
     @staticmethod
     def _format_stored_message(
@@ -665,18 +683,7 @@ class ChatBasics(ABC):
             audio_sense=request.audio_sense,
             video_sense=request.video_sense,
         )
-        request.messages = strip_unsupported_media(request.messages, primary)
-
-        # log_context_messages(
-        #     self.log,
-        #     f"[{uid}]{scene}请求增量上下文 increment_messages（model={request.model}）",
-        #     request.increment_messages or [],
-        # )
-        # log_context_messages(
-        #     self.log,
-        #     f"[{uid}]{scene}请求共享历史消息（model={request.model}）",
-        #     request.messages or [],
-        # )
+        initial_increment_snapshot = request.increment_messages.copy()
 
         last_error: BaseException | None = None
 
@@ -696,7 +703,7 @@ class ChatBasics(ABC):
             last_error = e
             self.log.exception(f"[{uid}]{scene}出现了错误:{e}\n尝试备用api!")
 
-        increment_cache: dict[MediaCapability, ChatMessages] = {}
+        increment_cache: dict[MediaCapability, ChatContext] = {}
 
         request.model_api = None
         request.parameter = { #一个绝大多数模型可用的通用配置
@@ -726,26 +733,27 @@ class ChatBasics(ABC):
 
             generation_response = request.generation_response
             if capability == primary:
-                increment_messages = request.increment_messages
-                history_messages = request.messages
+                increment_ctx = initial_increment_snapshot.copy()
             else:
-                if not has_media_parts(request.increment_messages):
-                    increment_messages = request.increment_messages
+                if not has_media_parts(initial_increment_snapshot):
+                    increment_ctx = initial_increment_snapshot.copy()
                 elif rebuild is None:
-                    increment_messages = strip_unsupported_media(
-                        request.increment_messages, capability
+                    increment_ctx = strip_unsupported_media(
+                        initial_increment_snapshot, capability
                     )
                 else:
-                    increment_messages = increment_cache.get(capability)
-                    if increment_messages is None:
+                    cached_ctx = increment_cache.get(capability)
+                    if cached_ctx is None:
                         try:
-                            increment_messages = [(await rebuild(capability)).build()]
+                            rebuilt_ctx = ChatContext()
+                            (await rebuild(capability)).build_and_add(rebuilt_ctx)
                         except Exception as e:
                             self.log.exception(f"[{uid}]按备用能力重建提示失败,跳过该候选:{e}")
                             continue
-                        increment_cache[capability] = increment_messages
+                        increment_cache[capability] = rebuilt_ctx
+                        cached_ctx = rebuilt_ctx
+                    increment_ctx = cached_ctx.copy()
 
-                history_messages = strip_unsupported_media(request.messages, capability)
                 if generation_response is not None:
                     generation_response = replace(
                         generation_response,
@@ -759,8 +767,8 @@ class ChatBasics(ABC):
                 model=model_name,
                 supplier_name=supplier,
                 model_api=None,
-                increment_messages=increment_messages,
-                messages=history_messages,
+                increment_messages=increment_ctx,
+                messages=request.messages,
                 generation_response=generation_response,
                 visual_sense=capability.visual_sense,
                 audio_sense=capability.audio_sense,
@@ -1224,7 +1232,7 @@ class GroupChat(ChatBasics):
         
         round_toolset = self._prepare_round_toolset()
         
-        shared_context: Context = await self.get_chat_context(
+        shared_context: ChatContext = await self.get_chat_context(
             group_id = group_id,
             user_id = user_id
         )#以前决策的上下文(只读)
@@ -1242,18 +1250,19 @@ class GroupChat(ChatBasics):
             "receive_time": event.receive_time,
         })
         increment_messages = self._build_increment_messages(
-            handle.incremental_messages, [message_builder.build()], uid
+            handle.incremental_messages, message_builder, uid
         )
         handle.phase = TurnPhase.REQUESTING
         
-        request: GenerationRequestSimplify = replace(
-            self.template_request_simplify,
+        request = await self._build_turn_request(
+            shared_context=shared_context,
             increment_messages=increment_messages,
-            messages=shared_context.get_messages(inject_text=self._build_static_system_prompt()),
-            message_data=event,
-            tool_json=round_toolset,
-            user_id=derive_chat_api_user_id(group_id, user_id, self.chat_manager.user_global_context),
-            preempt=handle.preempt,
+            event=event,
+            round_toolset=round_toolset,
+            handle=handle,
+            api_user_id=derive_chat_api_user_id(
+                group_id, user_id, self.chat_manager.user_global_context
+            ),
         )
         
         dispatch_state = _ActionDispatchState(turn=handle)
@@ -1283,6 +1292,7 @@ class GroupChat(ChatBasics):
             uid=uid,
             dispatch_state=dispatch_state,
             done_label="结束json处理!",
+            request=request,
         )
 
     async def trigger_internal_thought(
@@ -1374,18 +1384,19 @@ class GroupChat(ChatBasics):
         )
         handle.add_user_message(stored_user_message)
         increment_messages = self._build_increment_messages(
-            handle.incremental_messages, [message_builder.build()], uid
+            handle.incremental_messages, message_builder, uid
         )
         handle.phase = TurnPhase.REQUESTING
 
-        request: GenerationRequestSimplify = replace(
-            self.template_request_simplify,
+        request = await self._build_turn_request(
+            shared_context=shared_context,
             increment_messages=increment_messages,
-            messages=shared_context.get_messages(inject_text=self._build_static_system_prompt()),
-            message_data=event,
-            tool_json=round_toolset,
-            user_id=derive_chat_api_user_id(group_id, user_id, self.chat_manager.user_global_context),
-            preempt=handle.preempt,
+            event=event,
+            round_toolset=round_toolset,
+            handle=handle,
+            api_user_id=derive_chat_api_user_id(
+                group_id, user_id, self.chat_manager.user_global_context
+            ),
         )
         
         dispatch_state = _ActionDispatchState(turn=handle)
@@ -1407,6 +1418,7 @@ class GroupChat(ChatBasics):
             uid=uid,
             dispatch_state=dispatch_state,
             done_label="结束json处理!",
+            request=request,
         )
 
     
@@ -1560,7 +1572,7 @@ class GroupChat(ChatBasics):
             send_client=event.send_client,
         )
 
-    async def get_chat_context(self, group_id:int, user_id:int)->Context:
+    async def get_chat_context(self, group_id:int, user_id:int)->ChatContext:
         """获取群聊场景应使用的共享上下文
 
         与 ``ChatManager.context_key`` 同口径：``user_global_context`` 为真时
@@ -1717,7 +1729,7 @@ class PrivateChat(ChatBasics):
         )
 
         private_context_obj = await self.chat_manager.get_private_context(user_id)
-        shared_context: Context = private_context_obj.chat_context
+        shared_context: ChatContext = private_context_obj.chat_context
 
         round_toolset = self._prepare_round_toolset()
 
@@ -1727,17 +1739,16 @@ class PrivateChat(ChatBasics):
         )
         handle.add_user_message(stored_user_message)
         increment_messages = self._build_increment_messages(
-            handle.incremental_messages, [message_builder.build()], uid
+            handle.incremental_messages, message_builder, uid
         )
         handle.phase = TurnPhase.REQUESTING
 
-        request: GenerationRequestSimplify = replace(
-            self.template_request_simplify,
+        request = await self._build_turn_request(
+            shared_context=shared_context,
             increment_messages=increment_messages,
-            messages=shared_context.get_messages(inject_text=self._build_static_system_prompt()),
-            message_data=latest,
-            tool_json=round_toolset,
-            preempt=handle.preempt,
+            event=latest,
+            round_toolset=round_toolset,
+            handle=handle,
         )
 
         dispatch_state = _ActionDispatchState(turn=handle)
@@ -1768,6 +1779,7 @@ class PrivateChat(ChatBasics):
             uid=uid,
             dispatch_state=dispatch_state,
             done_label="私聊json处理结束!",
+            request=request,
         )
 
     @staticmethod
@@ -1837,24 +1849,23 @@ class PrivateChat(ChatBasics):
         message_builder = await build_message()
 
         private_context_obj = await self.chat_manager.get_private_context(user_id)
-        shared_context: Context = private_context_obj.chat_context
+        shared_context: ChatContext = private_context_obj.chat_context
 
         round_toolset = self._prepare_round_toolset()
 
         stored_user_message = self._format_stored_message(prompt=prompt)
         handle.add_user_message(stored_user_message)
         increment_messages = self._build_increment_messages(
-            handle.incremental_messages, [message_builder.build()], uid
+            handle.incremental_messages, message_builder, uid
         )
         handle.phase = TurnPhase.REQUESTING
 
-        request: GenerationRequestSimplify = replace(
-            self.template_request_simplify,
+        request = await self._build_turn_request(
+            shared_context=shared_context,
             increment_messages=increment_messages,
-            messages=shared_context.get_messages(inject_text=self._build_static_system_prompt()),
-            message_data=event,
-            tool_json=round_toolset,
-            preempt=handle.preempt,
+            event=event,
+            round_toolset=round_toolset,
+            handle=handle,
         )
 
         dispatch_state = _ActionDispatchState(turn=handle)
@@ -1877,6 +1888,7 @@ class PrivateChat(ChatBasics):
             uid=uid,
             dispatch_state=dispatch_state,
             done_label="私聊内部触发思考结束!",
+            request=request,
         )
 
     async def prompt_structure(

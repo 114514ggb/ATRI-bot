@@ -207,7 +207,7 @@ class AIContextCommands:
     async def _handle_current_role(self, send_client: SendClientBase, group_id: int):
         """处理查看当前角色"""
         
-        current_role = await self.context_management.get_group_context(group_id).play_roles
+        current_role = (await self.context_management.get_group_context(group_id)).chat_context.play_role
         
         role_content = self.context_management.play_role_list.get(current_role, "")
         role_preview = role_content[:100] + "..." if len(role_content) > 100 else role_content
@@ -230,7 +230,7 @@ class AIContextCommands:
             except Exception:
                 raise ValueError("提供账号错误")
         
-        current_role =(await self.context_management.get_private_context(user_id)).play_roles
+        current_role = (await self.context_management.get_private_context(user_id)).chat_context.play_role
         
         role_content = self.context_management.play_role_list.get(current_role, "")
         role_preview = role_content[:100] + "..." if len(role_content) > 100 else role_content
@@ -247,7 +247,7 @@ class AIContextCommands:
     async def _handle_list_roles(self, send_client: SendClientBase, group_id: str, detail: bool = False):
         """处理列出角色"""
         roles = self.context_management.play_role_list
-        current_role = (await self.context_management.get_group_context(group_id)).play_roles
+        current_role = (await self.context_management.get_group_context(group_id)).chat_context.play_role
         
         if not detail:
             role_names = []
@@ -360,7 +360,7 @@ class AIContextCommands:
         
         group_context =await self.context_management.get_group_context(group_id)
         context = group_context.chat_context
-        current_role = group_context.play_roles
+        current_role = context.play_role
         
         message_count = len(context.messages)
         max_messages = group_context.chat_context.user_max_record
@@ -380,7 +380,12 @@ class AIContextCommands:
         message += f"当前群聊角色：{current_role}\n"
         message += f"群聊消息数量：{message_count}/{max_messages} ({usage_percentage:.1f}%)\n"
         message += f"预计群聊上下文token: {context.count_estimate_tokens()}\n"
-        message += f"上次响应token: {context.total_tokens}\n"
+        api_token_label = context.api_total_tokens if context.api_total_tokens is not None else "未获取"
+        message += (
+            f"当前参考token: {context.get_reference_tokens()} "
+            f"(上次API总token: {api_token_label}, 修正量: {context.token_offset:+d}) / "
+            f"总预算 {context.max_context_tokens} (输出预留 {context.max_output_tokens})\n"
+        )
         
         if usage_percentage < 150:
             status_icon = "🟢"
@@ -414,7 +419,7 @@ class AIContextCommands:
         group_context =await self.context_management.get_group_context(group_id)
         private_context = await self.context_management.get_private_context(user_id)
         context = private_context.chat_context
-        current_role = private_context.play_roles
+        current_role = context.play_role
         
         message_count = len(context.messages)
         max_messages = private_context.chat_context.user_max_record
@@ -436,7 +441,12 @@ class AIContextCommands:
         message += f"上下文角色：{current_role}\n"
         message += f"消息数量：{message_count}/{max_messages} ({usage_percentage:.1f}%)\n"
         message += f"预计上下文token: {context.count_estimate_tokens()}\n"
-        message += f"上次响应token: {context.total_tokens}\n"
+        api_token_label = context.api_total_tokens if context.api_total_tokens is not None else "未获取"
+        message += (
+            f"当前参考token: {context.get_reference_tokens()} "
+            f"(上次API总token: {api_token_label}, 修正量: {context.token_offset:+d}) / "
+            f"总预算 {context.max_context_tokens} (输出预留 {context.max_output_tokens})\n"
+        )
         
         if usage_percentage < 150:
             status_icon = "🟢"
