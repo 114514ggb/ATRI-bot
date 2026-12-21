@@ -565,8 +565,8 @@ class ChatBasics(ABC):
     ) -> bool:
         """解析并分发若干段模型输出中的 action 决策
 
-        支持两种响应结构:
-        - {"actions": [{...}, ...]}: 逐个分发列表中的 action
+        支持响应结构:
+        - {"actions": [{...}, ...]}: 逐个分发列表中的 action（若 actions 为单个 dict 自动包装）
         - {"decision": ...}: 整体作为单个 action 分发
 
         Returns:
@@ -574,9 +574,15 @@ class ChatBasics(ABC):
         """
         executed = False
 
-        async def execute_action(action: dict) -> None:
+        async def execute_action(action: Any) -> None:
             nonlocal executed
-            if decision := action.get("decision"):
+            if not isinstance(action, dict):
+                self.log.warning(f"[{uid}]忽略非字典类型的action元素:{type(action).__name__}={action!r}")
+                return
+            decision = action.get("decision")
+            if isinstance(decision, str):
+                decision = decision.strip()
+            if decision:
 
                 if fun := self.decision_function.get(decision):
 
@@ -593,12 +599,15 @@ class ChatBasics(ABC):
 
             if isinstance(response_json, dict):
 
-                if response_list := response_json.get("actions"):
-
-                    for action in response_list:
-
-                        await execute_action(action)
-
+                if "actions" in response_json:
+                    raw_actions = response_json.get("actions")
+                    if isinstance(raw_actions, dict):
+                        await execute_action(raw_actions)
+                    elif isinstance(raw_actions, list):
+                        for action in raw_actions:
+                            await execute_action(action)
+                    elif raw_actions:
+                        self.log.error(f"[{uid}]actions字段类型无效:{type(raw_actions).__name__}")
                 else:
                     await execute_action(response_json)
 
@@ -1581,6 +1590,8 @@ class GroupChat(ChatBasics):
         group_id = event.group_id
 
         chat_text_list = response_json.get("content") or []
+        if isinstance(chat_text_list, str):
+            chat_text_list = [chat_text_list]
         if not chat_text_list:
             self.log.warning("LLM决定回复但content为空,忽略本次发言")
             return
@@ -1623,7 +1634,7 @@ class GroupChat(ChatBasics):
         """发送群文本消息，支持表情标签
 
         Args:
-            chat_text_list (List[str]): 要解析发送的文本list
+            chat_text_list (List[str] | str): 要解析发送的文本list
             group_id (int): 群号
             since_llm (float): 距离上一次llm发言时间
             message_id (int): 回复引用消息的id
@@ -1632,6 +1643,8 @@ class GroupChat(ChatBasics):
 
         if not chat_text_list:
             return
+        if isinstance(chat_text_list, str):
+            chat_text_list = [chat_text_list]
 
         if (
             since_llm >= LLM_COOLDOWN_THRESHOLD
@@ -2011,8 +2024,12 @@ class PrivateChat(ChatBasics):
             # self.log.info("本轮已被同一用户的新消息抢占，跳过发送")
             return
 
+        chat_text_list = response_json.get("content") or []
+        if isinstance(chat_text_list, str):
+            chat_text_list = [chat_text_list]
+
         await self.send_reply_message_separator(
-            chat_text_list=response_json.get("content", []),
+            chat_text_list=chat_text_list,
             message_id=response_json.get("reply_message_id"),
             user_id=event.user_id,
             send_client=event.send_client,
@@ -2020,7 +2037,7 @@ class PrivateChat(ChatBasics):
 
     async def send_reply_message_separator(
         self,
-        chat_text_list: List[str],
+        chat_text_list: List[str] | str,
         user_id: int,
         message_id: int = None,
         send_client:SendClientBase = None,
@@ -2029,6 +2046,8 @@ class PrivateChat(ChatBasics):
 
         if not chat_text_list:
             return
+        if isinstance(chat_text_list, str):
+            chat_text_list = [chat_text_list]
 
         if (
             len(chat_text_list) <= MAX_SINGLE_MESSAGE_LENGTH

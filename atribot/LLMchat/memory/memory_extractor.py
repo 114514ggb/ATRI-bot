@@ -428,7 +428,8 @@ class MemoryExtractor:
             FACT_RETRIEVAL_PROMPT,
             headers=headers,
         ):
-            return return_json.get("facts",[])
+            facts = return_json.get("facts") or []
+            return [facts] if isinstance(facts, str) else facts
         else:
             return []
         
