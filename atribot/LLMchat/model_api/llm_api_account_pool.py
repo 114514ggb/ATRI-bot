@@ -23,8 +23,14 @@ class ai_api_account_pool(universal_ai_api):
         base_url:str = "https://api.deepseek.com/chat/completions", 
         tools = None,
         extra_headers: Mapping[str, Any] | None = None,
+        extra_body: Mapping[str, Any] | None = None,
     ):
-        super().__init__(base_url=base_url, tools=tools, extra_headers=extra_headers)
+        super().__init__(
+            base_url=base_url,
+            tools=tools,
+            extra_headers=extra_headers,
+            extra_body=extra_body,
+        )
         
         self._headers_cycle = cycle(api_key_pool if api_key_pool else [])
 
@@ -127,6 +133,7 @@ class ai_api_account_pool(universal_ai_api):
         """
         max_retries = 3
         retry_delay = 0.5
+        request_body = self.build_request_body(data, user_id)
         
         for attempt in range(max_retries):
             has_yielded = False
@@ -135,7 +142,7 @@ class ai_api_account_pool(universal_ai_api):
                 async with self.client.post(
                     self.base_url,
                     headers=self.build_request_headers(user_id, headers),
-                    json=data,
+                    json=request_body,
                     proxy=resolve_proxy(self.base_url),
                 ) as response:
                     

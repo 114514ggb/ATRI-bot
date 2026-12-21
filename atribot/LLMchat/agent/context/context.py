@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Deque, Dict, Iterable, List, Optional, Union
 
-from atribot.common_utils.message_utils import count_estimate_tokens
+from atribot.common_utils.message_utils import (
+    count_estimate_tokens,
+    estimate_message_tokens,
+)
 from atribot.core.service_container import container
 from atribot.LLMchat.agent.context.compression import (
     BaseCompressionStrategy,
@@ -244,8 +248,16 @@ class BaseContext(ABC):
         )
 
     def count_estimate_tokens(self) -> int:
-        """直接按当前完整上下文（人设 system + 全部消息）估算 Token 数"""
-        return count_estimate_tokens(self.to_openai_list())
+        """直接按当前完整上下文（人设 system + 全部消息）估算 Token 数
+
+        历史消息直接复用各 ``BaseMessage.estimate_tokens()`` 内部缓存，避免重复正则扫描。
+        """
+        total = 0
+        if system_content := self.get_system_prompt():
+            total += estimate_message_tokens({"role": "system", "content": system_content})
+        for msg in self._messages:
+            total += msg.estimate_tokens()
+        return total
 
     def get_reference_tokens(self, extra_tokens: int = 0) -> int:
         """获取参考 Token 数：完整估算值 + 外部修正量
@@ -401,9 +413,54 @@ class ChatContext(BaseContext):
     )
     """默认压缩策略链：工具结果截断 + 摘要总结"""
 
+    persisted_in_db: bool = False
+    """数据库中是否已存在该上下文的持久化记录"""
+
+    last_modified_at: float = 0.0
+    """上下文消息或人设角色最后一次实质修改的时间戳(time.time)"""
+
+    last_persisted_at: float = 0.0
+    """最后一次成功落库（或从数据库初始加载）时的时间戳"""
+
     @classmethod
     def _default_strategies(cls) -> List[BaseCompressionStrategy]:
         return _default_chat_compression_strategies()
+
+    def mark_modified(self) -> float:
+        """标记上下文发生实质修改，推进严格递增的修改时间戳"""
+        now = time.time()
+        self.last_modified_at = (
+            now if now > self.last_modified_at else self.last_modified_at + 1e-6
+        )
+        return self.last_modified_at
+
+    def mark_persisted(self, snapshot_ts: Optional[float] = None) -> None:
+        """标记指定快照时间点及之前的修改已成功持久化到数据库
+
+        若写库期间并发产生了更新的 ``last_modified_at``，则保留较新的修改状态不覆盖。
+        """
+        target = self.last_modified_at if snapshot_ts is None else snapshot_ts
+        if target > self.last_persisted_at:
+            self.last_persisted_at = target
+        self.persisted_in_db = True
+
+    def needs_persistence(self, default_play_role: str = "none") -> bool:
+        """根据修改时间戳与空上下文策略判断是否需要写入数据库
+
+        1. ``last_modified_at <= last_persisted_at``：自上次加载或保存以来无实质变更，无需写库；
+        2. 从未落库（``not persisted_in_db``）、当前无历史消息且未设置自定义角色：
+           属于仅因普通消息流过被加载的空上下文，跳过写库；
+        3. 其余情况（新增对话、已落库记录被清空重置、切换自定义角色等）均需写库。
+        """
+        if self.last_modified_at <= self.last_persisted_at:
+            return False
+        if (
+            not self.persisted_in_db
+            and len(self._messages) == 0
+            and self.play_role in ("", "none", default_play_role)
+        ):
+            return False
+        return True
 
     @classmethod
     def from_openai_dicts(
@@ -418,6 +475,7 @@ class ChatContext(BaseContext):
         api_total_tokens: Optional[int] = None,
         token_offset: int = 0,
         compression_strategies: Optional[List[BaseCompressionStrategy]] = None,
+        persisted_in_db: bool = False,
     ) -> ChatContext:
         """从持久化或请求中的 OpenAI 消息字典序列构建 ChatContext
 
@@ -431,6 +489,7 @@ class ChatContext(BaseContext):
             api_total_tokens: 上次 API 返回的总 Token 数
             token_offset: 未获取 API Token 时叠加的估算修正值
             compression_strategies: 自定义压缩策略链，缺省使用聊天默认策略链
+            persisted_in_db: 是否来源于数据库已有记录（为真时初始视为已同步干净状态）
 
         Returns:
             ChatContext: 构建完成的聊天上下文实例
@@ -453,13 +512,72 @@ class ChatContext(BaseContext):
                 if compression_strategies is not None
                 else _default_chat_compression_strategies()
             ),
+            persisted_in_db=persisted_in_db,
         )
+
+    def append(self, message: BaseMessage) -> None:
+        super().append(message)
+        self.mark_modified()
+
+    def extend(self, messages: Iterable[BaseMessage]) -> None:
+        items = list(messages)
+        if items:
+            super().extend(items)
+            self.mark_modified()
+
+    def append_openai_dict(self, item: BaseMessage | Mapping[str, Any]) -> None:
+        super().append_openai_dict(item)
+        self.mark_modified()
+
+    def extend_openai_dicts(self, items: Iterable[BaseMessage | Mapping[str, Any]]) -> None:
+        seq = list(items)
+        if seq:
+            super().extend_openai_dicts(seq)
+            self.mark_modified()
+
+    def add_user_message(
+        self,
+        content: Union[str, Sequence[MessageSegment | Mapping[str, Any]]],
+    ) -> None:
+        super().add_user_message(content)
+        self.mark_modified()
+
+    def add_assistant_message(
+        self,
+        content: Optional[str] = None,
+        reasoning_content: Optional[str] = None,
+        extra_content: Optional[Dict[str, Any]] = None,
+        tool_calls: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        super().add_assistant_message(
+            content=content,
+            reasoning_content=reasoning_content,
+            extra_content=extra_content,
+            tool_calls=tool_calls,
+        )
+        self.mark_modified()
+
+    def add_system_message(self, content: str) -> None:
+        super().add_system_message(content)
+        self.mark_modified()
+
+    def add_tool_message(
+        self,
+        name: str,
+        tool_call_id: str,
+        content: Union[str, Sequence[MessageSegment | Mapping[str, Any]]],
+    ) -> None:
+        super().add_tool_message(name=name, tool_call_id=tool_call_id, content=content)
+        self.mark_modified()
 
     def clear(self) -> None:
         """清空上下文并重置 API Token 与修正量"""
+        had_messages = bool(self._messages)
         super().clear()
         self.api_total_tokens = None
         self.token_offset = 0
+        if had_messages or self.persisted_in_db:
+            self.mark_modified()
 
     def resolve_play_role_text(self) -> str:
         """按 ``self.play_role`` 角色名从 ``ChatManager.play_role_list`` 动态获取人设提示词"""
@@ -536,6 +654,7 @@ class ChatContext(BaseContext):
             or self.count_estimate_tokens() != before_tokens
         ):
             self.api_total_tokens = None
+            self.mark_modified()
         self.total_tokens = self.get_reference_tokens()
         return removed
 

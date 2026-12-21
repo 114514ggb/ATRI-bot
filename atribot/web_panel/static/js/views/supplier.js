@@ -25,6 +25,31 @@ function renderHeaderRow(key, value) {
   </div>`;
 }
 
+function formatBodyFieldValue(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value;
+  return JSON.stringify(value);
+}
+
+function parseBodyFieldValue(raw, wasJson) {
+  const trimmed = raw.trim();
+  if (wasJson || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try { return JSON.parse(trimmed); } catch { return raw; }
+  }
+  return raw;
+}
+
+function renderExtraBodyRow(key, value) {
+  const wasJson = value !== undefined && value !== null && typeof value !== 'string';
+  return `<div class="kv-row body-row">
+    <div class="kv-line">
+      <input class="input mono kv-key" data-sup="body-key" value="${escapeHtml(String(key ?? ''))}" placeholder="字段名，如 user 或 user_id" spellcheck="false" autocomplete="off">
+      <div class="kv-value"><input class="input mono" data-sup="body-value" data-was-json="${wasJson ? '1' : ''}" value="${escapeHtml(formatBodyFieldValue(value))}" placeholder="值，可用 {{session_uuid}} / {{user_id}} 或 JSON 对象" spellcheck="false" autocomplete="off"></div>
+      <button class="icon-btn del" data-sup="del-body" title="删除该请求体字段">${icon('trash')}</button>
+    </div>
+  </div>`;
+}
+
 function renderSupplierCard(supplier, idx) {
   const isPool = Array.isArray(supplier.api_key);
   const pool = isPool ? supplier.api_key : [];
@@ -33,6 +58,9 @@ function renderSupplierCard(supplier, idx) {
   const models = Object.entries(supplier.models || {});
   const headerRows = Object.entries(supplier.headers || {})
     .map(([key, value]) => renderHeaderRow(key, value))
+    .join('');
+  const bodyRows = Object.entries(supplier.extra_body || {})
+    .map(([key, value]) => renderExtraBodyRow(key, value))
     .join('');
   const modelRows = models
     .map(([name, senses], mi) => `
@@ -98,6 +126,14 @@ function renderSupplierCard(supplier, idx) {
           ${headerRows || '<p class="muted kv-empty" style="margin:2px 0 10px">未配置自定义请求头</p>'}
         </div>
         <div style="margin-top:10px"><button class="btn sm" data-sup="add-header">${icon('plus')} 添加请求头</button></div>
+      </div>
+
+      <div class="field">
+        <div class="field-label">自定义请求体字段 extra_body <span class="muted small">（仅注入聊天请求，留空不发送；支持 {{session_uuid}} / {{user_id}} 或 JSON 对象）</span></div>
+        <div class="sortable-list" data-sup="extra-body">
+          ${bodyRows || '<p class="muted kv-empty" style="margin:2px 0 10px">未配置自定义请求体字段</p>'}
+        </div>
+        <div style="margin-top:10px"><button class="btn sm" data-sup="add-body">${icon('plus')} 添加请求体字段</button></div>
       </div>
     </div>`;
 }
@@ -201,6 +237,31 @@ function bindForm(section) {
       return;
     }
 
+    const delBody = e.target.closest('[data-sup="del-body"]');
+    if (delBody) {
+      const row = delBody.closest('.body-row');
+      const list = row.parentElement;
+      row.remove();
+      if (!list.querySelector('.body-row')) {
+        list.innerHTML = '<p class="muted kv-empty" style="margin:2px 0 10px">未配置自定义请求体字段</p>';
+      }
+      refreshDirty();
+      return;
+    }
+
+    const addBody = e.target.closest('[data-sup="add-body"]');
+    if (addBody) {
+      const list = addBody.closest('.supplier-card').querySelector('[data-sup="extra-body"]');
+      list.querySelector('.kv-empty')?.remove();
+      const tmp = document.createElement('div');
+      tmp.innerHTML = renderExtraBodyRow('', '');
+      const row = tmp.firstElementChild;
+      list.appendChild(row);
+      row.querySelector('[data-sup="body-key"]').focus();
+      refreshDirty();
+      return;
+    }
+
     const copyBtn = e.target.closest('[data-sup="copy"]');
     if (copyBtn) {
       const card = copyBtn.closest('.supplier-card');
@@ -279,6 +340,14 @@ function readCard(card) {
     headers[key] = row.querySelector('[data-sup="header-value"]')?.value ?? '';
   });
 
+  const extra_body = {};
+  card.querySelectorAll('[data-sup="extra-body"] .body-row').forEach((row) => {
+    const key = row.querySelector('[data-sup="body-key"]')?.value.trim();
+    if (!key) return;
+    const valEl = row.querySelector('[data-sup="body-value"]');
+    extra_body[key] = parseBodyFieldValue(valEl?.value ?? '', valEl?.dataset.wasJson === '1');
+  });
+
   const poolEl = card.querySelector('[data-sup="apikey-pool"]');
   const singleEl = card.querySelector('[data-sup="apikey"]');
   const api_key = poolEl
@@ -292,6 +361,7 @@ function readCard(card) {
     models,
   };
   if (Object.keys(headers).length) data.headers = headers;
+  if (Object.keys(extra_body).length) data.extra_body = extra_body;
   return data;
 }
 

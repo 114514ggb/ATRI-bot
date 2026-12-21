@@ -111,7 +111,7 @@ class GroupManagerPlugin(Plugin):
         elif ev.sub_type == GroupDecreaseSubType.LEAVE:
             await event.send_client.send_group_msg(
                 group_id,
-                f"[CQ:at,qq={user_id}]({user_id})永久的离开了我们！希望以后安好~",
+                f"[CQ:at,qq={user_id}]({user_id})离开了我们的群聊！希望以后安好~",
             )
 
     @Plugin.on_request(priority=0)

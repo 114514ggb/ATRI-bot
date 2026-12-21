@@ -334,6 +334,10 @@
             #对于嵌入模型就一般不需要了比如这个https://api.siliconflow.cn/v1/embeddings
             #如果有的api文档里有写的话使用curl里面的url地址
             "api_key":"sk-????",#你的密匙这个可以是一个list类型，那样的话就可以输入多个密匙成为一个号池
+            "extra_body": {
+                "user_id": "{{user_id}}"
+            },#可选，自定义聊天请求体字段，同样支持{{session_uuid}}或{{user_id}}占位符及嵌套JSON对象，仅注入聊天补全请求
+            #这个参数在ds的情况下会增加缓存命中
             "models":{
                 "deepseek-chat": {#模型名称(对应上面使用的"model_name")和对应的模型参数
                     #可以输入的多模态类型

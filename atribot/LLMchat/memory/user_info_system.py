@@ -1,9 +1,13 @@
 import json
+from collections import OrderedDict
 from logging import Logger
 from typing import Any, Dict
 
 from atribot.core.db.async_postgresql import AsyncPostgreSQL
 from atribot.core.service_container import container
+
+MAX_CACHE_SIZE = 100
+"""用户画像进程内 LRU 缓存条目上限"""
 
 
 class UserSystem:
@@ -13,17 +17,41 @@ class UserSystem:
     """
     
     
-    def __init__(self):
+    def __init__(self, max_cache_size: int = MAX_CACHE_SIZE):
         self.log: Logger = container.get_by_type(Logger).getChild("User")
         self.database:AsyncPostgreSQL = container.get("database")
         self.base_json_data = self.get_base_user_json()
         """参考的基础用户信息结构"""
+        self._max_cache_size: int = max(1, max_cache_size)
+        self._cache: OrderedDict[int, Dict[str, Any]] = OrderedDict()
+        """user_id -> 用户画像字典的 LRU 缓存"""
+
+    def _cache_get(self, user_id: int) -> Dict[str, Any] | None:
+        """从 LRU 缓存读取用户画像"""
+        if user_id in self._cache:
+            self._cache.move_to_end(user_id)
+            return self._cache[user_id]
+        return None
+
+    def _cache_put(self, user_id: int, info: Dict[str, Any]) -> None:
+        """写入或刷新 LRU 缓存"""
+        self._cache[user_id] = info
+        self._cache.move_to_end(user_id)
+        while len(self._cache) > self._max_cache_size:
+            self._cache.popitem(last=False)
+
+    def invalidate_cache(self, user_id: int | None = None) -> None:
+        """手动使指定用户或全部用户画像缓存失效"""
+        if user_id is None:
+            self._cache.clear()
+        else:
+            self._cache.pop(int(user_id), None)
 
     
     @staticmethod
     def get_base_user_json() -> dict[str, Any]:
         """
-        返回基础用户JSON结构，用于给AI提供用户基本信息概况
+        返回基础用户JSON结构,用于给AI提供用户基本信息概况
         
         Returns:
             dict: 包含用户信息的字典，结构如下：
@@ -68,7 +96,7 @@ class UserSystem:
     
     def _recursive_update(self, base: dict, update: dict, max_bytes: int = 900) -> bool:
         """
-        递归更新字典，只更新base中已存在的键值对。
+        递归更新字典,只更新base中已存在的键值对。
         
         该方法遵循以下规则：
         1. 只更新base字典中已存在的键，忽略update中新增的键
@@ -94,7 +122,7 @@ class UserSystem:
             >>> print(base)  # base变为 {"a": 10, "b": {"c": 20}, "d": "hello"}
             
         Note:
-            - 键"e"被忽略，因为base中不存在
+            - 键"e"被忽略,因为base中不存在
             - 嵌套字典"b"被递归更新
         """
         has_changed = False
@@ -152,21 +180,18 @@ class UserSystem:
     
     async def get_user_info(self,user_id:int) -> Dict[str, Any]:
         """
-        根据用户ID从数据库获取用户信息。
-        通过查询user_info表,检索指定用户的信息记录。
-        如果用户不存在，将返回基础用户信息结构的副本。
+        根据用户ID获取用户信息(优先命中进程内 LRU 缓存，未命中则查询数据库）。
+        如果用户不存在，将在 users 表补充占位行并返回基础用户信息(未拷贝版本)
         
         Args:
             user_id (int): 要查询的用户ID
             
         Returns:
-            Dict[str, Any]: 包含用户信息的字典,字段来自数据库的info列
-            如果用户不存在，返回空
-            
-        Raises:
-            DatabaseError: 数据库操作失败时抛出
-            ValueError: 参数无效时抛出
+            Dict[str, Any]: 包含用户信息的字典副本
         """
+        if cached := self._cache_get(user_id):
+            return cached
+
         sql = """
         SELECT 
             info
@@ -174,23 +199,36 @@ class UserSystem:
         WHERE user_id = $1
         """
         async with self.database as db:
-            if data := await db.execute_with_pool(
+            try:
+                data = await db.execute_with_pool(
                     query = sql,
                     params = (user_id,),
                     fetch_type = "one"
-                ):
-                return json.loads(data[0])
+                )
+            except Exception:
+                await db.add_user(
+                    user_id=user_id,
+                    nickname="NOT_SET"
+                )
+                data = await db.execute_with_pool(
+                    query = sql,
+                    params = (user_id,),
+                    fetch_type = "one"
+                )
+
+            if data:
+                raw_info = data[0]
+                parsed = json.loads(raw_info) if isinstance(raw_info, str) else raw_info
+                self._cache_put(user_id, parsed)
+                return parsed
         
-        await self.database.add_user(#没有先添加一个占位符
-            user_id=user_id,
-            nickname="NOT_SET"
-        )
-        return self.base_json_data.copy()
+        self._cache_put(user_id, self.base_json_data)
+        return self.base_json_data
             
                         
     async def save_user_info(self, user_id: int, info: Dict[str, Any]) -> None:
         """
-        保存或更新用户信息到数据库。
+        保存或更新用户信息到数据库，并同步更新进程内 LRU 缓存。
         
         使用PostgreSQL的UPSERT操作（ON CONFLICT）：
         - 如果user_id不存在，则插入新记录
@@ -202,15 +240,6 @@ class UserSystem:
             
         Returns:
             None: 该函数不返回任何值
-            
-        Raises:
-            DatabaseError: 数据库操作失败时抛出
-            ValueError: 参数无效时抛出
-            
-        Note:
-            - 使用CURRENT_TIMESTAMP自动设置更新时间
-            - info字典将被序列化后存储到数据库
-            - 使用参数化查询防止SQL注入
         """
         sql = """
         INSERT INTO user_info (user_id, info)
@@ -223,5 +252,6 @@ class UserSystem:
         async with self.database as db:
             await db.execute_with_pool(
                 query = sql,
-                params = (int(user_id), json.dumps(info))
+                params = (user_id, json.dumps(info))
             )
+        self._cache_put(user_id, info)

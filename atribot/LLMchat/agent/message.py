@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Literal, Optional
 
+from atribot.common_utils.message_utils import estimate_message_tokens
+
 if TYPE_CHECKING:
     from atribot.LLMchat.agent.context.context import BaseContext
 
@@ -152,6 +154,16 @@ class BaseMessage(ABC):
         """
         pass
 
+    def estimate_tokens(self) -> int:
+        """获取当前消息的估算 Token 数（带内部缓存）
+
+        Returns:
+            int: 单条消息估算 Token 数
+        """
+        if self._cached_tokens is None:
+            self._cached_tokens = estimate_message_tokens(self.to_openai_dict())
+        return self._cached_tokens
+
 
 @dataclass(slots=True)
 class SystemMessage(BaseMessage):
@@ -159,6 +171,7 @@ class SystemMessage(BaseMessage):
     role: Literal["system"] = "system"
     content: str = ""
     _cached_openai_dict: Dict[str, Any] = field(init=False)
+    _cached_tokens: Optional[int] = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         self._cached_openai_dict = {"role": self.role, "content": self.content}
@@ -173,12 +186,13 @@ class UserMessage(BaseMessage):
     role: Literal["user"] = "user"
     content: str | List[MessageSegment] = field(default_factory=list)
     _cached_openai_dict: Dict[str, Any] = field(init=False)
+    _cached_tokens: Optional[int] = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         self.refresh_cache()
 
     def refresh_cache(self) -> UserMessage:
-        """刷新内部缓存的 OpenAI 格式字典"""
+        """刷新内部缓存的 OpenAI 格式字典与 Token 估算缓存"""
         if isinstance(self.content, str):
             self._cached_openai_dict = {"role": self.role, "content": self.content}
         else:
@@ -186,6 +200,7 @@ class UserMessage(BaseMessage):
                 "role": self.role,
                 "content": [seg.to_dict() for seg in self.content]
             }
+        self._cached_tokens = None
         return self
 
     def to_openai_dict(self) -> Dict[str, Any]:
@@ -201,6 +216,7 @@ class UserMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(TextSegment(text))
+        self._cached_tokens = None
         return self
 
     def add_image_url(self, url: str, detail: str = "auto") -> UserMessage:
@@ -214,6 +230,7 @@ class UserMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(ImageURLSegment(url=url, detail=detail))
+        self._cached_tokens = None
         return self
 
     def add_image_base64(
@@ -230,6 +247,7 @@ class UserMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(ImageBase64Segment(data=data, mime=mime, detail=detail))
+        self._cached_tokens = None
         return self
 
     def add_audio(self, data: str, fmt: str = "wav") -> UserMessage:
@@ -243,6 +261,7 @@ class UserMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(AudioSegment(data=data, fmt=fmt))
+        self._cached_tokens = None
         return self
 
     def add_video_url(self, url: str) -> UserMessage:
@@ -255,6 +274,7 @@ class UserMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(VideoURLSegment(url=url))
+        self._cached_tokens = None
         return self
 
     def add_video_base64(self, data: str, mime: str = "video/mp4") -> UserMessage:
@@ -268,6 +288,7 @@ class UserMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(VideoBase64Segment(data=data, mime=mime))
+        self._cached_tokens = None
         return self
 
     def add_file(self, url: str, mime: str = "") -> UserMessage:
@@ -281,6 +302,7 @@ class UserMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(FileSegment(url=url, mime=mime))
+        self._cached_tokens = None
         return self
 
     def add_segment(self, segment: MessageSegment) -> UserMessage:
@@ -293,6 +315,7 @@ class UserMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(segment)
+        self._cached_tokens = None
         return self
 
     def clear(self) -> UserMessage:
@@ -302,6 +325,7 @@ class UserMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content = []
+        self._cached_tokens = None
         return self
 
 
@@ -314,6 +338,7 @@ class AssistantMessage(BaseMessage):
     extra_content: Optional[Dict[str, Any]] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
     _cached_openai_dict: Dict[str, Any] = field(init=False)
+    _cached_tokens: Optional[int] = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         res: Dict[str, Any] = {"role": self.role}
@@ -342,12 +367,13 @@ class ToolMessage(BaseMessage):
     role: Literal["tool"] = "tool"
     content: str | List[MessageSegment] = field(default_factory=list)
     _cached_openai_dict: Dict[str, Any] = field(init=False)
+    _cached_tokens: Optional[int] = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         self.refresh_cache()
 
     def refresh_cache(self) -> None:
-        """刷新内部缓存的 OpenAI 格式字典"""
+        """刷新内部缓存的 OpenAI 格式字典与 Token 估算缓存"""
         res: Dict[str, Any] = {
             "role": self.role,
             "tool_call_id": self.tool_call_id,
@@ -359,6 +385,7 @@ class ToolMessage(BaseMessage):
         else:
             res["content"] = [seg.to_dict() for seg in self.content]
         self._cached_openai_dict = res
+        self._cached_tokens = None
 
     def to_openai_dict(self) -> Dict[str, Any]:
         return self._cached_openai_dict
@@ -373,6 +400,7 @@ class ToolMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(TextSegment(text))
+        self._cached_tokens = None
         return self
 
     def add_image_url(self, url: str, detail: str = "auto") -> ToolMessage:
@@ -386,6 +414,7 @@ class ToolMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(ImageURLSegment(url=url, detail=detail))
+        self._cached_tokens = None
         return self
 
     def add_image_base64(
@@ -402,6 +431,7 @@ class ToolMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(ImageBase64Segment(data=data, mime=mime, detail=detail))
+        self._cached_tokens = None
         return self
 
     def add_audio(self, data: str, fmt: str = "wav") -> ToolMessage:
@@ -415,6 +445,7 @@ class ToolMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(AudioSegment(data=data, fmt=fmt))
+        self._cached_tokens = None
         return self
 
     def add_video_url(self, url: str) -> ToolMessage:
@@ -427,6 +458,7 @@ class ToolMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(VideoURLSegment(url=url))
+        self._cached_tokens = None
         return self
 
     def add_video_base64(self, data: str, mime: str = "video/mp4") -> ToolMessage:
@@ -440,6 +472,7 @@ class ToolMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(VideoBase64Segment(data=data, mime=mime))
+        self._cached_tokens = None
         return self
 
     def add_file(self, url: str, mime: str = "") -> ToolMessage:
@@ -453,6 +486,7 @@ class ToolMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(FileSegment(url=url, mime=mime))
+        self._cached_tokens = None
         return self
 
     def add_segment(self, segment: MessageSegment) -> ToolMessage:
@@ -465,6 +499,7 @@ class ToolMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content.append(segment)
+        self._cached_tokens = None
         return self
 
     def clear(self) -> ToolMessage:
@@ -474,6 +509,7 @@ class ToolMessage(BaseMessage):
             Self,用于链式调用
         """
         self.content = []
+        self._cached_tokens = None
         return self
 
 

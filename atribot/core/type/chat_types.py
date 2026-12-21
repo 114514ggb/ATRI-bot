@@ -243,8 +243,8 @@ class GroupContext:
     """消息列表"""
     group_max_record: int
     """群维持的消息数量"""
-    last_msg_at: float = field(default=time.time(), init=False)
-    """群最后一次添加消息的时间"""
+    last_msg_at: float = field(default_factory=time.time, init=False)
+    """群最后一次添加消息/活跃的时间戳(time.time)"""
 
     chat_context: ChatContext
     """群LLM聊天上下文"""
@@ -355,8 +355,8 @@ class PrivateContext:
     """消息列表"""
     async_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     """异步锁"""
-    last_msg_at: float = field(default=time.monotonic(), init=False)
-    """最后一次消息的使用时间"""
+    last_msg_at: float = field(default_factory=time.time, init=False)
+    """最后一次消息/活跃的时间戳(time.time)"""
     time_window: TimeWindow = field(init=False)
     """统计近期消息数量的窗口对象"""
     IS_SUMMARIZING: bool = field(default=False, init=False)

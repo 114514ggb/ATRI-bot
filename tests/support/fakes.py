@@ -386,7 +386,7 @@ class FakeModelApi:
         return await self._respond(
             "generate_text_tools",
             model,
-            {"messages": messages, "tools": tools, "user_id": user_id},
+            {"messages": messages, "tools": tools},
             headers=headers,
             user_id=user_id,
         )

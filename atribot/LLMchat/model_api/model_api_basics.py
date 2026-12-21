@@ -68,6 +68,7 @@ class model_api_basics(ABC):
             api_key = "", 
             base_url = "",
             extra_headers: Mapping[str, Any] | None = None,
+            extra_body: Mapping[str, Any] | None = None,
             **kwargs
         ):
         super().__init__(**kwargs)
@@ -82,6 +83,8 @@ class model_api_basics(ABC):
         self.api_key = api_key
         self.extra_headers: dict[str, Any] = dict(extra_headers or {})
         """配置的自定义请求头"""
+        self.extra_body: dict[str, Any] = dict(extra_body or {})
+        """配置的自定义聊天请求体字段"""
     
     @abstractmethod
     async def close(self) -> None:

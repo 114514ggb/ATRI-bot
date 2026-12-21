@@ -9,7 +9,10 @@ import pytest
 from fastapi import HTTPException
 
 from atribot.common_utils.api_identity import session_uuid_for_user
-from atribot.common_utils.llm_request_headers import resolve_request_headers
+from atribot.common_utils.llm_request_headers import (
+    resolve_request_body,
+    resolve_request_headers,
+)
 from atribot.LLMchat.model_api.ai_connection_manager import ai_api_connection
 from atribot.LLMchat.model_api.llm_api_account_pool import ai_api_account_pool
 from atribot.LLMchat.model_api.universal_async_llm_api import universal_ai_api
@@ -133,6 +136,19 @@ def test_supplier_config_validation_accepts_headers_and_rejects_bad_shape() -> N
         "models": {},
     }
     _validate_supplier_config({"api": [{**base, "headers": {"x-opencode-session": "{{session_uuid}}"}}]})
+    _validate_supplier_config(
+        {
+            "api": [
+                {
+                    **base,
+                    "extra_body": {
+                        "user_id": "{{user_id}}",
+                        "provider_options": {"session": "{{session_uuid}}", "cache": True},
+                    },
+                }
+            ]
+        }
+    )
 
     with pytest.raises(HTTPException):
         _validate_supplier_config({"api": [{**base, "headers": ["bad"]}]})
@@ -140,6 +156,133 @@ def test_supplier_config_validation_accepts_headers_and_rejects_bad_shape() -> N
         _validate_supplier_config({"api": [{**base, "headers": {"": "v"}}]})
     with pytest.raises(HTTPException):
         _validate_supplier_config({"api": [{**base, "headers": {"X": {"nested": 1}}}]})
+    with pytest.raises(HTTPException):
+        _validate_supplier_config({"api": [{**base, "extra_body": ["bad"]}]})
+    with pytest.raises(HTTPException):
+        _validate_supplier_config({"api": [{**base, "extra_body": {"  ": "v"}}]})
+
+
+def test_resolve_body_expands_placeholders_and_skips_missing_user() -> None:
+    extra_body = {
+        "user_id": "{{user_id}}",
+        "user": "{{session_uuid}}",
+        "static_flag": True,
+        "static_num": 42,
+        "empty_str": "",
+        "none_val": None,
+        "nested": {
+            "session": "{{session_uuid}}",
+            "tag": "chat",
+        },
+        "nested_only_placeholder": {
+            "uid": "{{user_id}}",
+        },
+        "items": ["{{user_id}}", "fixed"],
+    }
+
+    resolved = resolve_request_body(extra_body, user_id="u_99")
+    assert resolved == {
+        "user_id": "u_99",
+        "user": session_uuid_for_user("u_99"),
+        "static_flag": True,
+        "static_num": 42,
+        "nested": {
+            "session": session_uuid_for_user("u_99"),
+            "tag": "chat",
+        },
+        "nested_only_placeholder": {
+            "uid": "u_99",
+        },
+        "items": ["u_99", "fixed"],
+    }
+
+    without_user = resolve_request_body(extra_body)
+    assert without_user == {
+        "static_flag": True,
+        "static_num": 42,
+        "nested": {"tag": "chat"},
+        "items": ["fixed"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_universal_api_omits_user_id_by_default_and_merges_extra_body_for_chat_only() -> None:
+    api = universal_ai_api(api_key="k", base_url="http://example.test/v1")
+
+    seen_bodies: list[dict[str, Any]] = []
+
+    class _Response:
+        status = 200
+
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+            self.content = self._iter_sse()
+
+        async def _iter_sse(self):
+            yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n'
+            yield b"data: [DONE]\n"
+
+        async def json(self) -> dict[str, Any]:
+            if "input" in self._payload:
+                return {"data": [{"embedding": [0.1, 0.2]}]}
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+        async def __aenter__(self) -> "_Response":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    class _Session:
+        def post(self, url: str, **kwargs: Any) -> _Response:
+            body = dict(kwargs.get("json") or {})
+            seen_bodies.append(body)
+            return _Response(body)
+
+    api.client = _Session()  # type: ignore[assignment]
+
+    # 1. 未配置 extra_body 时：即使传了 user_id，请求体默认也不带 user_id
+    await api.generate_text_tools(model="m", messages=[], tools=[], user_id="u_7")
+    assert "user_id" not in seen_bodies[-1]
+
+    await api.generate_text_lightweight(model="m", messages=[], user_id="u_7")
+    assert "user_id" not in seen_bodies[-1]
+
+    await api.generate_json_ample(model="m", remainder={"messages": []}, user_id="u_7")
+    assert "user_id" not in seen_bodies[-1]
+
+    await api.generate_json_ample_stream(model="m", remainder={"messages": []}, user_id="u_7")
+    assert "user_id" not in seen_bodies[-1]
+
+    # 2. 配置 extra_body 后：聊天请求注入解析后的字段，且不会覆盖 model 等显式字段
+    connection = ai_api_connection(
+        name="s",
+        base_url="http://example.test/v1",
+        api_key="k",
+        extra_body={
+            "user_id": "{{user_id}}",
+            "session": "{{session_uuid}}",
+            "model": "should-not-override",
+        },
+        connection_object=api,
+    )
+    assert api.extra_body == connection.extra_body
+
+    await api.generate_json_ample(model="real-model", remainder={"messages": []}, user_id="u_7")
+    assert seen_bodies[-1]["user_id"] == "u_7"
+    assert seen_bodies[-1]["session"] == session_uuid_for_user("u_7")
+    assert seen_bodies[-1]["model"] == "real-model"
+
+    await api.generate_json_ample_stream(model="real-model", remainder={"messages": []}, user_id="u_7")
+    assert seen_bodies[-1]["user_id"] == "u_7"
+    assert seen_bodies[-1]["session"] == session_uuid_for_user("u_7")
+    assert seen_bodies[-1]["model"] == "real-model"
+
+    # 3. 向量嵌入请求不注入 extra_body
+    vec = await api.generate_embedding_vector(model="embed-m", input="hello", user_id="u_7")
+    assert vec == [0.1, 0.2]
+    assert "user_id" not in seen_bodies[-1]
+    assert "session" not in seen_bodies[-1]
 
 
 class _RecordingApi:

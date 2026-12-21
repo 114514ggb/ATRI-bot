@@ -30,7 +30,7 @@ from .file.media_utils import (
 from .file.text_utils import download_text
 from .http_client import HTTPClient
 from .json_utils import extract_json_from_text
-from .llm_request_headers import resolve_request_headers
+from .llm_request_headers import resolve_request_body, resolve_request_headers
 from .message_utils import (
     AUDIO_TOKEN_ESTIMATE,
     FILE_TOKEN_ESTIMATE,
@@ -87,6 +87,7 @@ __all__ = [
     "is_qq",
     "poll_until_done",
     "private_api_user_id",
+    "resolve_request_body",
     "resolve_request_headers",
     "session_uuid_for_user",
     "sub_agent_api_user_id",

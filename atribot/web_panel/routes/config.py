@@ -451,6 +451,20 @@ def _validate_main_config(data: dict) -> None:
         raise HTTPException(status_code=400, detail=";".join(errors))
 
 
+def _is_valid_json_value(value: Any) -> bool:
+    """递归检查是否为合法的 JSON 值类型"""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return True
+    if isinstance(value, list):
+        return all(_is_valid_json_value(item) for item in value)
+    if isinstance(value, dict):
+        return all(
+            isinstance(k, str) and _is_valid_json_value(v)
+            for k, v in value.items()
+        )
+    return False
+
+
 def _validate_supplier_config(data: dict) -> None:
     api = data.get("api")
     if not isinstance(api, list) or not api:
@@ -475,6 +489,18 @@ def _validate_supplier_config(data: dict) -> None:
                     raise HTTPException(
                         status_code=400,
                         detail=f"api[{i}].headers.{key} 必须是字符串/数字/布尔或 null",
+                    )
+        extra_body = supplier.get("extra_body")
+        if extra_body is not None:
+            if not isinstance(extra_body, dict):
+                raise HTTPException(status_code=400, detail=f"api[{i}].extra_body 必须是对象")
+            for key, value in extra_body.items():
+                if not isinstance(key, str) or not key.strip():
+                    raise HTTPException(status_code=400, detail=f"api[{i}].extra_body 的键必须是非空字符串")
+                if not _is_valid_json_value(value):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"api[{i}].extra_body.{key} 必须是合法的 JSON 值",
                     )
 
 
@@ -537,6 +563,7 @@ async def api_get_supplier_config(_: None = Depends(_auth)) -> Dict[str, Any]:
                 "name": item.get("name", ""),
                 "base_url": item.get("base_url", ""),
                 "headers": item.get("headers") if isinstance(item.get("headers"), dict) else {},
+                "extra_body": item.get("extra_body") if isinstance(item.get("extra_body"), dict) else {},
                 "models": models,
             }
         )

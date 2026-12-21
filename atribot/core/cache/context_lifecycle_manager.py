@@ -18,83 +18,117 @@ class ContextContainer:
     chat_context: ChatContext
     """用于存储得上下文"""
     last_msg_at: float
-    """判断是否活跃的时间依据,应该是秒级别的time.monotonic()时间戳"""
+    """判断是否活跃的时间依据(秒级 time.time 时间戳)"""
 
 
 class ContextLifecycleManager:
     """用于管理上下文冷热分离的"""
     
-    def __init__(self, archival_after:float):
+    def __init__(self, archival_after: float, default_play_role: str = "none"):
         self.log: Logger = container.get_by_type(Logger).getChild("Cache")
         self.database:AsyncPostgreSQL = container.get("database")
         self.archival_after: float = archival_after
         """归档的时间，超过这个时间不活跃的会被归档"""
+        self.default_play_role: str = default_play_role
+        """默认扮演角色名，用于识别未自定义角色的纯空上下文"""
     
     async def conduct_data_persistence(self, management_context_dict:dict[int,ContextContainer], is_user_context:bool = True) -> None:
-        """检查然后对长时间没使用的上下文进行持久化
-        如果是user会获取user_id存到user,不是的话就获取group_id存在group
-        纯存储的是chat_context.messages这个列表,存储完成后又日志记录和对management_context_dict原有的进行移除
+        """检查然后对长时间没使用的上下文进行持久化与内存回收
+
+        - 超过 ``archival_after`` 未活跃时进入归档流程；
+        - 若 ``chat_context`` 自上次加载/保存以来未发生实质修改（或为从未落库的纯空上下文），
+          直接跳过数据库写入并安全移出内存；
+        - 若存在未保存修改，则持久化至数据库并标记保存时间戳，确认归档期间未恢复活跃后移出内存。
 
         Args:
             management_context_dict (dict[int,ContextContainer]): 管理上下文的字典
             is_user_context (bool): 是否是user上下文,
         """
-        current_time = time.monotonic()
+        current_time = time.time()
         keys_to_remove: list[int] = []
+        kind_label = "User" if is_user_context else "Group"
 
         for key, container_data in list(management_context_dict.items()):
-            
-            if current_time - container_data.last_msg_at > self.archival_after:
-                
-                context_obj = container_data.chat_context
-                messages = context_obj.to_history_dicts()
-                total_tokens = context_obj.get_reference_tokens()
-                play_role = context_obj.play_role
-                target_id = container_data.user_id if is_user_context else container_data.group_id
-                
-                success = False
+            if current_time - container_data.last_msg_at <= self.archival_after:
+                continue
 
-                if is_user_context:
-                    success = await self.save_user_context(target_id, messages, total_tokens, play_role)
+            context_obj = container_data.chat_context
+            target_id = container_data.user_id if is_user_context else container_data.group_id
+
+            if not context_obj.needs_persistence(self.default_play_role):
+                if time.time() - container_data.last_msg_at > self.archival_after:
+                    keys_to_remove.append(key)
+                    self.log.debug(f"上下文无变更，直接释放内存: {kind_label} {target_id}")
+                continue
+
+            snapshot_ts = context_obj.last_modified_at
+            messages = context_obj.to_history_dicts()
+            total_tokens = context_obj.get_reference_tokens()
+            play_role = context_obj.play_role
+
+            if is_user_context:
+                success = await self.save_user_context(target_id, messages, total_tokens, play_role)
+            else:
+                success = await self.save_group_context(target_id, messages, total_tokens, play_role)
+
+            if success:
+                context_obj.mark_persisted(snapshot_ts)
+                if (
+                    time.time() - container_data.last_msg_at > self.archival_after
+                    and not context_obj.needs_persistence(self.default_play_role)
+                ):
+                    keys_to_remove.append(key)
+                    self.log.info(f"上下文归档成功: {kind_label} {target_id}")
                 else:
-                    success = await self.save_group_context(target_id, messages, total_tokens, play_role)
-                
-                if success:
-                    if time.monotonic() - container_data.last_msg_at > self.archival_after:
-                        keys_to_remove.append(key)
-                        self.log.info(f"上下文归档成功: {'User' if is_user_context else 'Group'} {target_id}")
-                    else:
-                        self.log.info(f"归档期间 {'User' if is_user_context else 'Group'} {target_id} 变为活跃状态，跳过内存移除")
-                else:
-                    self.log.warning(f"上下文持久化失败: {'User' if is_user_context else 'Group'} {target_id}, 保留在内存中")
+                    self.log.info(f"归档期间 {kind_label} {target_id} 变为活跃或产生新修改，跳过内存移除")
+            else:
+                self.log.warning(f"上下文持久化失败: {kind_label} {target_id}, 保留在内存中")
 
         for k in keys_to_remove:
             management_context_dict.pop(k, None)
     
     async def backup_data(self, management_context_dict: dict[int, ContextContainer], is_user_context: bool = True) -> dict[int, bool]:
-        """对现有的上下文进行批量存储（只保存备份，不删除类里面的缓存）
+        """对现有已修改的上下文进行批量存储（只保存脏数据备份，不删除内存缓存）
 
         Args:
             management_context_dict (dict[int,ContextContainer]): 管理上下文的字典
             is_user_context (bool): 是否是user上下文
 
         Returns:
-            dict[int, bool]: 每个 ID 对应的保存结果，True 表示成功，False 表示失败
+            dict[int, bool]: 本次实际触发保存的 ID 对应的保存结果，True 表示成功，False 表示失败
         """
-        contexts_to_save: list[tuple[int, list[dict[str, Any]], int, str | None]] = [
-            (
-                container_data.user_id if is_user_context else container_data.group_id,
-                container_data.chat_context.to_history_dicts(),
-                container_data.chat_context.get_reference_tokens(),
-                container_data.chat_context.play_role,
+        contexts_to_save: list[tuple[int, list[dict[str, Any]], int, str | None]] = []
+        pending_snapshots: dict[int, tuple[ChatContext, float]] = {}
+
+        for container_data in management_context_dict.values():
+            context_obj = container_data.chat_context
+            if not context_obj.needs_persistence(self.default_play_role):
+                continue
+            target_id = container_data.user_id if is_user_context else container_data.group_id
+            contexts_to_save.append(
+                (
+                    target_id,
+                    context_obj.to_history_dicts(),
+                    context_obj.get_reference_tokens(),
+                    context_obj.play_role,
+                )
             )
-            for container_data in management_context_dict.values()
-        ]
-        
+            pending_snapshots[target_id] = (context_obj, context_obj.last_modified_at)
+
+        if not contexts_to_save:
+            return {}
+
         if is_user_context:
-            return await self.batch_save_user_contexts(contexts_to_save)
+            results = await self.batch_save_user_contexts(contexts_to_save)
         else:
-            return await self.batch_save_group_contexts(contexts_to_save)
+            results = await self.batch_save_group_contexts(contexts_to_save)
+
+        for target_id, ok in results.items():
+            if ok and target_id in pending_snapshots:
+                ctx_obj, snap = pending_snapshots[target_id]
+                ctx_obj.mark_persisted(snap)
+
+        return results
 
     async def flush_all_contexts(
         self,

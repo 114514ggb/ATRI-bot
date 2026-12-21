@@ -1139,8 +1139,6 @@ class LLMCoordinator():
             payload["tools"] = tools
         if request.parameter:
             payload.update(request.parameter)
-        if request.user_id:
-            payload["user_id"] = request.user_id
         return payload
 
     def _handle_tool_search_request(

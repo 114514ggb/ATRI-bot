@@ -6,7 +6,7 @@ import re
 import shutil
 from logging import Logger
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
 
 from mcp.types import CallToolResult
 
@@ -725,6 +725,8 @@ class ToolCalls(ServiceBase):
         self._executor = ToolExecutionEngine(self.log)
         self._deferred_prompt_cache: Dict[str, str] = {}
         """待发现工具提示词段落缓存"""
+        self._change_listeners: List[Callable[[], None]] = []
+        """工具或预设变更回调订阅列表"""
         self._tool_path: Path = tool_path
         """本地工具根目录"""
 
@@ -828,6 +830,34 @@ class ToolCalls(ServiceBase):
         args: dict = json.loads(arguments_str)
         return await func_tool.execute(message_data=message_data, **args)
 
+    def on_tools_changed(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """订阅工具或预设变更事件
+
+        当本地工具重载、MCP 工具同步、预设重载或预设工具增删时触发回调。
+
+        Args:
+            callback: 无参同步回调函数
+
+        Returns:
+            取消订阅函数
+        """
+        if callback not in self._change_listeners:
+            self._change_listeners.append(callback)
+
+        def _unsubscribe() -> None:
+            if callback in self._change_listeners:
+                self._change_listeners.remove(callback)
+
+        return _unsubscribe
+
+    def _notify_tools_changed(self) -> None:
+        """通知所有已注册的工具变更订阅者（单个回调异常仅记日志）"""
+        for callback in list(self._change_listeners):
+            try:
+                callback()
+            except Exception as e:
+                self.log.error(f"工具变更回调执行失败 ({callback!r}): {e}", exc_info=True)
+
     async def _on_mcp_tools_changed(
         self, server_name: str | None, mcp_func_list: List[FunctionTool]
     ) -> None:
@@ -835,6 +865,7 @@ class ToolCalls(ServiceBase):
         self._registry.sync_mcp_tools(mcp_func_list, server_name=server_name)
         self._schema_cache.build_tool_description_cache(self._registry.func_list)
         self._deferred_prompt_cache.clear()
+        self._notify_tools_changed()
         self.log.info(
             f"MCP 工具已同步 (server={server_name}, total={len(self._registry.func_list)})"
         )
@@ -1029,6 +1060,8 @@ class ToolCalls(ServiceBase):
     def build_tool_description_cache(self) -> None:
         """重建工具描述缓存"""
         self._schema_cache.build_tool_description_cache(self._registry.func_list)
+        self._deferred_prompt_cache.clear()
+        self._notify_tools_changed()
 
     def _load_sandbox_tools(self) -> None:
         """加载/重载沙盒依赖工具（run_python_code / run_command / send_file / add_file）
@@ -1078,10 +1111,11 @@ class ToolCalls(ServiceBase):
         # 预设重解析（ToolSet 持有 LocalTool 引用，需重绑到新对象）
         config = container.get("config")
         self._preset_manager.presets.clear()
-        self.load_presets_from_config(config.tool_presets)
+        self.load_presets_from_config(config.tool_presets, _notify=False)
 
-        # 重建 schema 缓存
+        # 重建 schema 缓存后再统一触发一次通知（确保订阅者读取到新 schema）
         self._schema_cache.build_tool_description_cache(self._registry.func_list)
+        self._notify_tools_changed()
 
         return [
             t.name for t in self._registry.func_list if not isinstance(t, MCPTool)
@@ -1090,16 +1124,24 @@ class ToolCalls(ServiceBase):
     def register_preset(self, preset_name: str, toolset: ToolSetModel) -> None:
         """注册一个工具预设组"""
         self._preset_manager.register_preset(preset_name, toolset)
+        self._deferred_prompt_cache.clear()
+        self._notify_tools_changed()
 
     def remove_preset(self, preset_name: str) -> None:
         """删除一个工具预设组"""
         self._preset_manager.remove_preset(preset_name)
+        self._deferred_prompt_cache.clear()
+        self._notify_tools_changed()
 
-    def load_presets_from_config(self, presets_config: Dict[str, Any]) -> None:
+    def load_presets_from_config(
+        self, presets_config: Dict[str, Any], *, _notify: bool = True
+    ) -> None:
         """从配置字典批量加载预设组（先清空，保证被删掉的预设不残留）"""
         self._preset_manager.presets.clear()
         self._preset_manager.load_presets_from_config(presets_config, self._registry)
         self._deferred_prompt_cache.clear()
+        if _notify:
+            self._notify_tools_changed()
 
     def _on_presets_config_changed(self, presets_config: Any) -> None:
         """`tool_presets` 配置段变更回调（WebUI 保存后立即生效）"""
@@ -1114,6 +1156,8 @@ class ToolCalls(ServiceBase):
         """
         await self._preset_manager.modify_preset_tools(preset_name, op, tools, group=group)
         self._schema_cache.build_tool_description_cache(self._registry.func_list)
+        self._deferred_prompt_cache.clear()
+        self._notify_tools_changed()
 
     @property
     def presets(self) -> Dict[str, ToolSetModel]:

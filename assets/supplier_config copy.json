@@ -4,6 +4,9 @@
             "name":"deepseek",
             "base_url":"https://api.deepseek.com/chat/completions",
             "api_key":"sk-114514",
+            "extra_body": {
+                "user_id": "{{user_id}}"
+            },
             "models":{
                 "deepseek-chat": {
                     "visual_sense": false,

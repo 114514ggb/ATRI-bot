@@ -227,8 +227,6 @@ class SubAgentRunner(BaseAgentRunner):
                 }
                 if tools is not None:
                     payload["tools"] = tools
-                if self.agent_data.user_id:
-                    payload["user_id"] = self.agent_data.user_id
                 api_reply = await model_api.generate_json_ample(
                     model=model,
                     remainder=payload,
@@ -285,8 +283,6 @@ class SubAgentRunner(BaseAgentRunner):
         }
         if tools is not None:
             payload["tools"] = tools
-        if self.agent_data.user_id:
-            payload["user_id"] = self.agent_data.user_id
 
         accumulator = StreamAccumulator(step_index=self._step_index)
 

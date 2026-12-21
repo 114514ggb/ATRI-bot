@@ -122,7 +122,10 @@ class ChatManager(ServiceBase):
         """配置文件里的是否启用群信息提取白名单(非动态)"""
         self.user_global_context: bool = True
         """群聊是否复用用户的私聊上下文(model.connect.user_global_context)"""
-        self.lifecycle_manager = ContextLifecycleManager(archival_after = archival_after)
+        self.lifecycle_manager = ContextLifecycleManager(
+            archival_after=archival_after,
+            default_play_role=default_play_role,
+        )
         """用于持久化上下文的,生命周期管理器"""
         self.turns = ChatTurnManager(self.log)
         """聊天轮次调度器"""
@@ -197,6 +200,9 @@ class ChatManager(ServiceBase):
         self.max_context_tokens = max_ctx
         self.max_output_tokens = max_out
 
+        if isinstance(section.get("playRole"), str) and section["playRole"].strip():
+            self.default_play_role = section["playRole"].strip()
+            self.lifecycle_manager.default_play_role = self.default_play_role
         if isinstance(section.get("ai_max_record"), int) and not isinstance(section.get("ai_max_record"), bool):
             self.LLM_max_record = section["ai_max_record"]
         if isinstance(section.get("private_max_record"), int) and not isinstance(section.get("private_max_record"), bool):
@@ -403,6 +409,7 @@ class ChatManager(ServiceBase):
                 max_output_tokens = self.max_output_tokens,
                 play_role = play_role,
                 api_total_tokens = stored_tokens or None,
+                persisted_in_db = stored is not None,
             )
             
             private_example = self.private_dict[user_id] = \
@@ -439,6 +446,7 @@ class ChatManager(ServiceBase):
                 max_output_tokens = self.max_output_tokens,
                 play_role = play_role,
                 api_total_tokens = stored_tokens or None,
+                persisted_in_db = stored is not None,
             )
             
             group_example = self.group_dict[group_id] = \
@@ -465,6 +473,7 @@ class ChatManager(ServiceBase):
             group_id: 群组ID
             context: 要存储的上下文对象
         """
+        context.mark_modified()
         (await self.get_group_context(group_id)).chat_context = context
 
 
@@ -475,6 +484,7 @@ class ChatManager(ServiceBase):
             user_id: 用户ID
             context: 要存储的上下文对象
         """
+        context.mark_modified()
         (await self.get_private_context(user_id)).chat_context = context
     
     async def get_group_messages_str(self, group_id: int) -> str:
@@ -745,11 +755,14 @@ class ChatManager(ServiceBase):
         async with group_context.async_lock:
             if role_key in self.play_role_list:
                 group_context.chat_context.play_role = role_key
+                group_context.chat_context.mark_modified()
             else:
                 raise ValueError("指定了不存在的角色键名!")
             
         await self.reset_group_chat(group_id)
-        await self.lifecycle_manager.save_group_role(group_id, role_key)
+        snapshot_ts = group_context.chat_context.last_modified_at
+        if await self.lifecycle_manager.save_group_context(group_id, [], 0, role_key):
+            group_context.chat_context.mark_persisted(snapshot_ts)
         self.log.info(f"已设置群{group_id}的角色为: {role_key}")
 
     async def set_private_role(self, user_id: int, role_key: str) -> None:
@@ -764,11 +777,14 @@ class ChatManager(ServiceBase):
         async with private_context.async_lock:
             if role_key in self.play_role_list:
                 private_context.chat_context.play_role = role_key
+                private_context.chat_context.mark_modified()
             else:
                 raise ValueError("指定了不存在的角色键名!")
             
         await self.reset_private_chat(user_id)
-        await self.lifecycle_manager.save_user_role(user_id, role_key)
+        snapshot_ts = private_context.chat_context.last_modified_at
+        if await self.lifecycle_manager.save_user_context(user_id, [], 0, role_key):
+            private_context.chat_context.mark_persisted(snapshot_ts)
         self.log.info(f"已设置user:{user_id}的聊天角色为: {role_key}")
     
     async def get_group_role_str(self, group_id: int) -> str:
@@ -793,7 +809,12 @@ class ChatManager(ServiceBase):
         async with group_context.async_lock:
             group_context.chat_context.play_role = self.default_play_role
             group_context.chat_context.clear()
-            await self.lifecycle_manager.save_group_role(group_id, self.default_play_role)
+            group_context.chat_context.mark_modified()
+            snapshot_ts = group_context.chat_context.last_modified_at
+            if await self.lifecycle_manager.save_group_context(
+                group_id, [], 0, self.default_play_role
+            ):
+                group_context.chat_context.mark_persisted(snapshot_ts)
             self.log.info(f"已清除群{group_id}的自定义角色，恢复为默认角色")
     
     

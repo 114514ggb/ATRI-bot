@@ -142,4 +142,5 @@ async def api_persona_set_default(body: PersonaDefaultBody, _: None = Depends(_a
     manager = _chat_manager()
     if manager:
         manager.default_play_role = body.key
+        manager.lifecycle_manager.default_play_role = body.key
     return {"status": "ok", "default": body.key}

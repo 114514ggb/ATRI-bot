@@ -80,7 +80,8 @@ async def test_request_json_runs_full_group_chat_flow(
         first_payload = bot.model_api.calls[0]["payload"]
         assert bot.model_api.calls[0]["model"] == snapshot.model
         assert first_payload["tools"] == snapshot.tools
-        assert first_payload["user_id"] == snapshot.user_id
+        assert "user_id" not in first_payload
+        assert bot.model_api.calls[0]["user_id"] == snapshot.user_id
         assert first_payload["messages"][0]["role"] == "system"
         assert first_payload["messages"][1] == snapshot.messages[1]
         assert first_payload["messages"][-1]["role"] == "user"

@@ -153,6 +153,12 @@ class ChatBasics(ABC):
         """工具预设名"""
         self._tool_chat_type: str
         """会话场景"""
+        self._cached_toolset_template: ToolSet | None = None
+        """当前预设与会话场景下的工具集模板缓存"""
+        self._cached_tool_names: tuple[str, ...] = ()
+        """模板工具集的名称元组快照"""
+        self._cached_tools_offset: int = 0
+        """模板工具集对应的 OpenAI Schema Token 估算值缓存"""
 
         self.model_api = None
         """当前生效的模型 API 实例"""
@@ -171,6 +177,7 @@ class ChatBasics(ABC):
 
         self._apply_model_config()
         self.config.on_change("model", self._on_model_config_changed)
+        self.tool_calls.on_tools_changed(self._invalidate_toolset_cache)
 
         self.decision_function:Dict[str,Coroutine[Dict]] = {
             "speak" : self.reply_conduct,
@@ -179,23 +186,48 @@ class ChatBasics(ABC):
             # "use_tools" : self.use_tools_conduct,
         }
 
-    def _prepare_round_toolset(self) -> ToolSet:
-        """为当前对话轮次现取工具集合（不缓存模板快照）
+    def _invalidate_toolset_cache(self) -> None:
+        """工具或预设发生变更时清空模板缓存，下一轮自动重建"""
+        self._cached_toolset_template = None
+        self._cached_tool_names = ()
+        self._cached_tools_offset = 0
 
-        resolve_toolset 每次返回全新对象，可安全地被 enable_deferred_tools 修改；
-        因此重载工具、预设增删、沙盒启停等变化下一轮即生效。
+    def _ensure_toolset_cache(self) -> ToolSet:
+        """确保工具集模板与默认 Token 偏移缓存已就绪并返回模板"""
+        if self._cached_toolset_template is None:
+            template = self.tool_calls.resolve_toolset(
+                preset=self._tool_preset_name, chat_type=self._tool_chat_type
+            )
+            tools = self.tool_calls.get_openai(toolset=template) or []
+            self._cached_toolset_template = template
+            self._cached_tool_names = tuple(template.names())
+            self._cached_tools_offset = estimate_tools_tokens(tools)
+        return self._cached_toolset_template
+
+    def _estimate_toolset_tokens(self, round_toolset: ToolSet) -> int:
+        """获取工具集的 Token 估算值"""
+        self._ensure_toolset_cache()
+        if tuple(round_toolset.names()) == self._cached_tool_names:
+            return self._cached_tools_offset
+        tools = self.tool_calls.get_openai(toolset=round_toolset) or []
+        return estimate_tools_tokens(tools)
+
+    def _prepare_round_toolset(self) -> ToolSet:
+        """为当前对话轮次返回工具集合独立副本（基于回调刷新的缓存模板）
+
+        每次仅对缓存模板执行浅拷贝 ``.copy()``，可安全地被 ``enable_deferred_tools``
+        在本轮内原地增补工具；重载工具、预设增删、MCP 同步或沙盒启停时由
+        ``ToolCalls.on_tools_changed`` 回调自动失效并在下一轮重建。
 
         Returns:
-            本轮工具集合
+            本轮工具集合独立副本
         """
-        return self.tool_calls.resolve_toolset(
-            preset=self._tool_preset_name, chat_type=self._tool_chat_type
-        )
+        return self._ensure_toolset_cache().copy()
 
     def _apply_model_config(self) -> bool:
         """按 `_model_scope` 读取供应商/模型并刷新请求模板
 
-        热更新时若新配置指向未加载的供应商/模型（supplier_config.json 的改动需重启），
+        热更新时若新配置指向未加载的供应商/模型(supplier_config.json 的改动需重启），
         只告警并保留当前生效的模型，避免聊天直接失败。
 
         Returns:
@@ -308,8 +340,7 @@ class ChatBasics(ABC):
             GenerationRequestSimplify: 可直接交由 ``LLMCoordinator`` 执行的请求对象
         """
         static_prompt = self._build_static_system_prompt()
-        tools = self.tool_calls.get_openai(toolset=round_toolset) or []
-        tools_offset = estimate_tools_tokens(tools)
+        tools_offset = self._estimate_toolset_tokens(round_toolset)
         async with shared_context.async_lock:
             shared_context.static_prompt = static_prompt
             shared_context.token_offset = tools_offset
@@ -358,8 +389,7 @@ class ChatBasics(ABC):
             shared.append(stored_user)
             shared.extend(stored_steps)
             if round_toolset is not None:
-                tools = self.tool_calls.get_openai(toolset=round_toolset) or []
-                shared.token_offset = estimate_tools_tokens(tools)
+                shared.token_offset = self._estimate_toolset_tokens(round_toolset)
             shared.update_api_tokens(response.metadata)
 
     async def _finish_turn(

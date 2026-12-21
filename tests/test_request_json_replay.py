@@ -75,7 +75,8 @@ def _assert_first_payload(
             assert payload[key] is False
         else:
             assert payload[key] == value
-    assert payload["user_id"] == snapshot.user_id
+    assert "user_id" not in payload
+    assert call["user_id"] == snapshot.user_id
 
 
 def test_request_snapshot_is_complete(snapshot: RequestSnapshot) -> None:
