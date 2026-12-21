@@ -599,6 +599,7 @@ class FakeToolCalls(ToolCalls):
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self._change_listeners: list[Any] = []
         self._fake_executor = ToolExecutionEngine(
             logging.getLogger("atri-bot.TestToolExec")
         )
