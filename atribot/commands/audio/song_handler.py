@@ -62,7 +62,6 @@ async def handle_song_command(
         command = cmd_system.command_registry['song']
         usage_string = command.get_usage_string()
         help_message = (
-            f"🎶 点歌姬已就绪 🎶\n"
             f"用法: {usage_string}\n"
             f"示例:\n"
             f"  /song 喀秋莎  (播放歌曲)\n"

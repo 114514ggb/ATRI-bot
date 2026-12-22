@@ -252,6 +252,6 @@ class UserSystem:
         async with self.database as db:
             await db.execute_with_pool(
                 query = sql,
-                params = (user_id, json.dumps(info))
+                params = (user_id, json.dumps(info, ensure_ascii=False))
             )
         self._cache_put(user_id, info)

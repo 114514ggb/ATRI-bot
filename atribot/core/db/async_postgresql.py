@@ -6,7 +6,7 @@ from typing import List, Literal, Optional, Tuple, overload
 import asyncpg
 from asyncpg import Record
 from asyncpg.exceptions import (
-    CharacterNotInRepertoireError,
+    DataError,
     ForeignKeyViolationError,
     UniqueViolationError,
 )
@@ -331,12 +331,12 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
         """执行单条语句；仅当因非法字符编码错误失败时，清洗参数后重试一次"""
         try:
             return await self._dispatch_execute(conn, query, args, fetch_type)
-        except CharacterNotInRepertoireError as e:
+        except (DataError, UnicodeEncodeError) as e:
             cleaned_args, removed = sanitize_db_params(args)
             if removed == 0:
                 raise
             self.log.warning(
-                f"检测到非法字符导致执行失败，已清洗 {removed} 个字符并重试: {query[:200]}"
+                f"检测到非法字符导致执行失败，已清洗 {removed} 处非法码点并重试: {query[:200]}"
             )
             self.log.debug(f"清洗后参数: {cleaned_args} (原始错误: {e})")
             return await self._dispatch_execute(conn, query, cleaned_args, fetch_type)
@@ -350,12 +350,12 @@ class AsyncPostgreSQL(AsyncDatabaseBase, ServiceBase):
         """批量执行；仅当因非法字符编码错误失败时，清洗全部参数后重试一次"""
         try:
             await conn.executemany(query, args_list)
-        except CharacterNotInRepertoireError as e:
+        except (DataError, UnicodeEncodeError) as e:
             cleaned_list, removed = sanitize_db_params(args_list)
             if removed == 0:
                 raise
             self.log.warning(
-                f"检测到非法字符导致批量执行失败，已清洗 {removed} 个字符并重试: {query[:200]}"
+                f"检测到非法字符导致批量执行失败，已清洗 {removed} 处非法码点并重试: {query[:200]}"
             )
             self.log.debug(f"清洗后参数: {cleaned_list} (原始错误: {e})")
             await conn.executemany(query, cleaned_list)

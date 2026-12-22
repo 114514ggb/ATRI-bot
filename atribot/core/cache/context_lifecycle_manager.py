@@ -233,7 +233,7 @@ class ContextLifecycleManager:
                 context_data = EXCLUDED.context_data,
                 total_tokens = EXCLUDED.total_tokens
             """
-            params = (int(user_id), json.dumps(context_data), total_tokens)
+            params = (user_id, json.dumps(context_data, ensure_ascii=False), total_tokens)
         else:
             sql = """
             INSERT INTO chat_context (user_id, group_id, context_data, total_tokens, play_role, last_updated)
@@ -244,7 +244,7 @@ class ContextLifecycleManager:
                 total_tokens = EXCLUDED.total_tokens,
                 play_role = EXCLUDED.play_role
             """
-            params = (int(user_id), json.dumps(context_data), total_tokens, play_role)
+            params = (user_id, json.dumps(context_data, ensure_ascii=False), total_tokens, play_role)
         
         try:
             async with self.database as db:
@@ -321,7 +321,7 @@ class ContextLifecycleManager:
                 context_data = EXCLUDED.context_data,
                 total_tokens = EXCLUDED.total_tokens
             """
-            params = (int(group_id), json.dumps(context_data), total_tokens)
+            params = (group_id, json.dumps(context_data, ensure_ascii=False), total_tokens)
         else:
             sql = """
             INSERT INTO chat_context (user_id, group_id, context_data, total_tokens, play_role, last_updated)
@@ -332,7 +332,7 @@ class ContextLifecycleManager:
                 total_tokens = EXCLUDED.total_tokens,
                 play_role = EXCLUDED.play_role
             """
-            params = (int(group_id), json.dumps(context_data), total_tokens, play_role)
+            params = (group_id, json.dumps(context_data, ensure_ascii=False), total_tokens, play_role)
         
         try:
             async with self.database as db:
@@ -467,7 +467,7 @@ class ContextLifecycleManager:
         """
         
         args_list = [
-            (int(user_id), json.dumps(context_data), total_tokens, play_role)
+            (user_id, json.dumps(context_data, ensure_ascii=False), total_tokens, play_role)
             for user_id, context_data, total_tokens, play_role in user_contexts
         ]
         
@@ -518,7 +518,7 @@ class ContextLifecycleManager:
         """
 
         args_list = [
-            (int(group_id), json.dumps(context_data), total_tokens, play_role)
+            (group_id, json.dumps(context_data, ensure_ascii=False), total_tokens, play_role)
             for group_id, context_data, total_tokens, play_role in group_contexts
         ]
         
