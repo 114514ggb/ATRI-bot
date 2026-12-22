@@ -12,6 +12,7 @@ from atribot.common_utils import (
     download_text,
     estimate_tools_tokens,
     extract_json_from_text,
+    private_api_user_id,
     url_to_audio_mp3,
     url_to_image_jpeg,
     url_to_video_mp4,
@@ -1792,6 +1793,7 @@ class PrivateChat(ChatBasics):
             event=latest,
             round_toolset=round_toolset,
             handle=handle,
+            api_user_id=private_api_user_id(user_id),
         )
 
         dispatch_state = _ActionDispatchState(turn=handle)
@@ -1909,6 +1911,7 @@ class PrivateChat(ChatBasics):
             event=event,
             round_toolset=round_toolset,
             handle=handle,
+            api_user_id=private_api_user_id(user_id),
         )
 
         dispatch_state = _ActionDispatchState(turn=handle)
