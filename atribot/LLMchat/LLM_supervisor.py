@@ -68,7 +68,7 @@ from atribot.LLMchat.model_api.model_api_basics import model_api_basics
 from atribot.LLMchat.token.usage_utils import accumulate_usage, normalize_usage
 from atribot.LLMchat.turn_manager import TurnPreempted
 
-_MAX_TOOL_ROUNDS = 15
+_MAX_TOOL_ROUNDS = 20
 """工具调用最大轮数，防止无限循环"""
 
 _MAX_EMPTY_RETRIES = 3

@@ -452,8 +452,6 @@ class _AggregationSlot[T]:
     """已累积的消息列表,按时间升序"""
     timer: asyncio.TimerHandle | None = None
     """当前计时的定时器句柄,新消息到达时会被替换"""
-    draining: bool = False
-    """是否有串行消费者在处理该 key 的批次"""
 
 
 class MessageAggregationWindow[T]:
@@ -461,13 +459,13 @@ class MessageAggregationWindow[T]:
 
     同一 key 的消息持续到达会不断重置计时窗口并被累积;
     超过 window_seconds 无新消息、缓冲达到 max_buffer_size
-    或被手动 flush 时,把整批消息连同关闭原因交给 on_flush 回调。
-    回调执行期间该 key 新到的消息会并入缓冲,等回调完成后立即
-    作为下一轮整批处理——同一 key 的回调始终串行,不会并发
+    或被手动 flush 时,原子摘出当前整批消息并关闭该窗口,
+    在独立的内部任务中交给 on_flush 回调处理。
+    窗口关闭后若再次调用 add(),将开启全新的计时窗口,不会在旧回调结束时被 0 秒立即排空
 
     Usage:
         需在事件循环内调用 add();回调在独立的内部任务中执行,
-        不会阻塞其他 key 的窗口计时
+        不会阻塞窗口计时
     """
 
     __slots__ = ("window_seconds", "max_buffer_size", "on_flush", "_flushing_tasks", "_slots")
@@ -496,9 +494,6 @@ class MessageAggregationWindow[T]:
             on_flush: 窗口关闭回调,接收 (key, 整批消息, 关闭原因)
             window_seconds: 无新消息多久后关闭窗口,单位秒,必须为正数
             max_buffer_size: 单批条数上限,达到后立即触发;None 表示不限制
-
-        Raises:
-            ValueError: window_seconds 非正数,或 max_buffer_size 非正整数
         """
         self.window_seconds = window_seconds
         self.max_buffer_size = max_buffer_size
@@ -520,17 +515,14 @@ class MessageAggregationWindow[T]:
 
         slot.buffer.append(item)
 
-        if slot.draining:
-            return
-
         if self.max_buffer_size is not None and len(slot.buffer) >= self.max_buffer_size:
-            self._start_drain(key, slot, WindowCloseReason.CAPACITY)
+            self._trigger_flush(key, slot, WindowCloseReason.CAPACITY)
             return
 
         if slot.timer is not None:
             slot.timer.cancel()
         slot.timer = asyncio.get_running_loop().call_later(
-            self.window_seconds, self._on_window_elapsed, key, slot
+            self.window_seconds, self._trigger_flush, key, slot, WindowCloseReason.TIMEOUT
         )
 
     def flush(self, key: Hashable, reason: WindowCloseReason = WindowCloseReason.MANUAL) -> list[T] | None:
@@ -541,14 +533,10 @@ class MessageAggregationWindow[T]:
             reason: 触发原因,默认 MANUAL
 
         Returns:
-            调用时刻的缓冲快照(即将被处理);key 不存在、缓冲为空或正在消费中返回 None
+            调用时刻的缓冲快照(即将被处理);key 不存在或缓冲为空时返回 None
         """
         slot = self._slots.get(key)
-        if slot is None or slot.draining or not slot.buffer:
-            return None
-        snapshot = list(slot.buffer)
-        self._start_drain(key, slot, reason)
-        return snapshot
+        return self._trigger_flush(key, slot, reason) if slot is not None else None
 
     def cancel(self, key: Hashable) -> list[T] | None:
         """丢弃指定 key 的缓冲,不触发回调
@@ -561,7 +549,7 @@ class MessageAggregationWindow[T]:
             return None
         if slot.timer is not None:
             slot.timer.cancel()
-        return slot.buffer if slot.buffer else None
+        return slot.buffer or None
 
     def pending(self, key: Hashable) -> int:
         """返回指定 key 当前缓冲的消息条数"""
@@ -573,36 +561,26 @@ class MessageAggregationWindow[T]:
         for key in list(self._slots):
             self.cancel(key)
 
-    def _on_window_elapsed(self, key: Hashable, slot: _AggregationSlot[T]) -> None:
-        """单 key 计时到期,启动串行消费(陈旧防护统一在 _start_drain 入口)"""
-        slot.timer = None
-        self._start_drain(key, slot, WindowCloseReason.TIMEOUT)
-
-    def _start_drain(self, key: Hashable, slot: _AggregationSlot[T], reason: WindowCloseReason) -> None:
-        """串行消费者"""
-        if self._slots.get(key) is not slot or slot.draining:
-            return
-        slot.draining = True
+    def _trigger_flush(
+        self, key: Hashable, slot: _AggregationSlot[T], reason: WindowCloseReason
+    ) -> list[T] | None:
+        """原子摘出当前 slot 的缓冲并派发独立回调任务"""
+        if self._slots.get(key) is not slot:
+            return None
+        del self._slots[key]
         if slot.timer is not None:
             slot.timer.cancel()
-            slot.timer = None
-        task = asyncio.get_running_loop().create_task(self._drain_routine(key, slot, reason))
+        if not slot.buffer:
+            return None
+        batch = slot.buffer
+        task = asyncio.get_running_loop().create_task(self._run_flush(key, batch, reason))
         self._flushing_tasks.add(task)
         task.add_done_callback(self._flushing_tasks.discard)
+        return batch
 
-    async def _drain_routine(self, key: Hashable, slot: _AggregationSlot[T], reason: WindowCloseReason) -> None:
-        """串行消费该key的批次"""
+    async def _run_flush(self, key: Hashable, batch: list[T], reason: WindowCloseReason) -> None:
+        """执行单批次 on_flush 回调"""
         try:
-            while self._slots.get(key) is slot:
-                if not slot.buffer:
-                    del self._slots[key]
-                    return
-                batch = slot.buffer
-                slot.buffer = []
-                try:
-                    await self.on_flush(key, batch, reason)
-                except Exception:
-                    #一批失败不中断循环,后续批次照常处理
-                    _logger.exception("聚合窗口 on_flush 回调执行失败(key=%r, 批次大小=%d)", key, len(batch))
-        finally:
-            slot.draining = False
+            await self.on_flush(key, batch, reason)
+        except Exception:
+            _logger.exception("聚合窗口 on_flush 回调执行失败(key=%r, 批次大小=%d)", key, len(batch))

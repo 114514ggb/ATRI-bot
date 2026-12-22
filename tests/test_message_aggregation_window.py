@@ -116,31 +116,36 @@ async def test_independent_keys_fire_on_their_own_timers():
 
 
 @pytest.mark.asyncio
-async def test_messages_during_callback_merge_into_next_round():
-    """回调执行期间的新消息并入缓冲,回调完成后立即触发下一轮(不并发、不等窗口)"""
-    flushed: list = []
+async def test_messages_after_flush_start_fresh_window():
+    """当前窗口关闭进入回调后,再次 add 会开启全新的聚合窗口重新计时(不 0 秒立即排空)"""
+    flushed: list[tuple[list[str], WindowCloseReason]] = []
     first_started = asyncio.Event()
     release_first = asyncio.Event()
 
     async def on_flush(key, items, reason):
-        flushed.append(list(items))
+        flushed.append((list(items), reason))
         if len(flushed) == 1:
             first_started.set()
             await release_first.wait()
 
-    window = MessageAggregationWindow(on_flush=on_flush, window_seconds=0.05)
+    window = MessageAggregationWindow(on_flush=on_flush, window_seconds=0.12)
 
     window.add("u1", "a")
-    await asyncio.sleep(0.12)  #第一批(a)超时触发,回调卡在 wait
     await first_started.wait()
-    assert flushed == [["a"]]
+    assert flushed == [(["a"], WindowCloseReason.TIMEOUT)]
 
-    #回调执行期间的新消息:并入缓冲,不开新窗口也不触发新回调
     window.add("u1", "b")
-    window.add("u1", "c")
-    await asyncio.sleep(0.12)  #远超窗口时间,但消费者在跑,不会触发
-    assert flushed == [["a"]]
+    assert window.pending("u1") == 1
 
-    release_first.set()  #放行第一批回调
-    await asyncio.sleep(0.05)  #下一轮立即处理 bc,无需再等窗口时间
-    assert flushed == [["a"], ["b", "c"]]
+    # 旧回调结束瞬间,新窗口尚未满 0.12s,不应被 0 秒排空
+    release_first.set()
+    await asyncio.sleep(0.02)
+    assert flushed == [(["a"], WindowCloseReason.TIMEOUT)]
+    assert window.pending("u1") == 1
+
+    await asyncio.sleep(0.16)
+    assert flushed == [
+        (["a"], WindowCloseReason.TIMEOUT),
+        (["b"], WindowCloseReason.TIMEOUT),
+    ]
+    assert window.pending("u1") == 0

@@ -637,6 +637,9 @@ class ChatBasics(ABC):
             self.log.info(f"[{uid}]第{summary.step_index}步属于被抢占的轮次，跳过发送")
             return
 
+        if summary.is_final and turn is not None:
+            turn.phase = TurnPhase.FINISHING
+
         event.set_extra("chat_turn", turn)
 
         executed = False
@@ -1748,8 +1751,9 @@ class PrivateChat(ChatBasics):
         try:
             await self._generate_private_turn(handle, events, prompt, uid, user_id)
         finally:
-            with suppress(Exception):
-                await latest.send_client.set_input_status(user_id, 0)
+            if not handle.preempted:
+                with suppress(Exception):
+                    await latest.send_client.set_input_status(user_id, 0)
 
     async def _generate_private_turn(
         self,

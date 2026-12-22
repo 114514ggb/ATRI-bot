@@ -96,6 +96,10 @@ class ChatTurnManager:
         handle = self._handles.get(key)
         return handle is not None and handle.task is not None and not handle.task.done()
 
+    def get_phase(self, key: str) -> TurnPhase | None:
+        """返回指定上下文当前进行中轮次的阶段；空闲时返回 None"""
+        return self._handles[key].phase if self.is_busy(key) else None
+
     def is_current(self, handle: TurnHandle | None) -> bool:
         """句柄是否仍是该上下文当前有效的轮次（发送门）"""
         if handle is None:
@@ -122,7 +126,7 @@ class ChatTurnManager:
             inherited = ChatContext()
             user_message = ""
             stored_items: list[dict[str, Any]] = []
-            if previous is not None and self.is_busy(key):
+            if self.is_busy(key):
                 phase = previous.phase
                 inherited, user_message = await self._preempt(previous)
                 if phase is TurnPhase.REQUESTING:
