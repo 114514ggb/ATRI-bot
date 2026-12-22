@@ -23,6 +23,7 @@ Logo illustrated by [吖密](https://space.bilibili.com/1196260828)
 [![LuckyLillia](https://img.shields.io/badge/Backend-LuckyLillia-green.svg)](https://github.com/LLOneBot/LuckyLilliaBot)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Version](https://img.shields.io/badge/version-1.2.4-orange.svg)](./pyproject.toml)
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/114514ggb/ATRI-bot)
 
 </div>
 
@@ -34,20 +35,17 @@ Logo illustrated by [吖密](https://space.bilibili.com/1196260828)
 - [📖 Introduction](#-introduction)
 - [✨ Core Features](#-core-features)
   - [🧠 Deep LLM Chat Integration](#-deep-llm-chat-integration)
+  - [📦 Multi-Backend Code Sandbox & Background Shell Jobs](#-multi-backend-code-sandbox--background-shell-jobs)
   - [💻 Unix-like Command System](#-unix-like-command-system)
   - [🖥️ Web Admin Panel](#-web-admin-panel)
   - [🛠️ Other Practical Features](#-other-practical-features)
-- [🚀 Quick Start (How to Run)](#-quick-start-how-to-run)
-  - [1. Frontend Connection (LuckyLillia)](#1-frontend-connection-luckylillia)
-  - [2. Database Configuration (PostgreSQL)](#2-database-configuration-postgresql)
-  - [3. Model & Environment Configuration](#3-model--environment-configuration)
-  - [4. Start the Project](#4-start-the-project)
-  - [5. Run Tests](#5-run-tests)
-  - [6. Docker Deployment](#6-docker-deployment)
+- [🚀 Quick Start & Deployment Guides](#-quick-start--deployment-guides)
+  - [Minimal Quick Start](#minimal-quick-start)
+  - [📚 Deployment & Topic Guides](#-deployment--topic-guides)
 - [📂 Project Structure](#-project-structure)
 - [🏗️ Architecture Design](#-architecture-design)
   - [Message Flow Overview](#message-flow-overview)
-  - [🧠 LLM Chat Pipeline](#-llm-chat-pipeline)
+  - [🧠 LLM Orchestration & Turn Preemption](#-llm-orchestration--turn-preemption)
   - [💾 Memory System Design](#-memory-system-design)
 - [🤝 Contributing](#-contributing)
 - [📄 License](#-license)
@@ -61,14 +59,15 @@ Logo illustrated by [吖密](https://space.bilibili.com/1196260828)
 A personal hobby project created by a beginner learning (or rather, "combining the strengths of many" ✨) from various sources.
 It is primarily a **highly customized** learning-oriented project (focused on providing a deeply tailored group chat bot experience), shared here for exchange and learning purposes.
 
-You can learn the following technical practices from this project:
+You can explore the following technical practices in this repository:
 
-- **Complete LLM Chat Pipeline**: From prompt construction, Function Calling, MCP tool invocation, to structured JSON decision parsing.
-- **Two-tier Memory System**: Short-term sliding context + LLM compression summaries, and pgvector-based long-term vector memory.
-- **Hybrid RAG**: Vector retrieval + full-text search (pgroonga) dual-path recall, RRF fusion + time-decay scoring.
-- **Dependency Injection Architecture**: Singleton `DIContainer`-based service decoupling and management, fully asynchronous design.
+- **End-to-End LLM & Turn-Orchestration Pipeline**: From prompt assembly, streaming step-by-step Action dispatch, and Function Calling / MCP tool loops to **soft turn preemption and lossless cross-turn incremental context inheritance**.
+- **Multi-Backend Sandbox & Async Background Shell Jobs**: Supports Docker / Local / E2B sandboxes with automatic foreground-timeout promotion to background jobs, persistent logs, and debounced completion notifications.
+- **Evolving Two-Tier Memory System**: Token-budgeted short-term compression + multimodal folding, paired with pgvector long-term memory featuring **`add/update/overwrite/skip` conflict-resolution decisions**.
+- **Hybrid RAG**: Vector retrieval (`pgvector` HNSW) + full-text search (`pgroonga`) dual-path recall, RRF fusion + category-specific half-life decay.
+- **DI & Plugin Architecture**: Singleton `DIContainer` lifecycle management, `InboundPump`-decoupled multi-platform adapters, and hot-reloadable plugins/configs.
 
-The codebase is well-structured with detailed comments in core pipelines — suitable for those interested in "how to build an LLM Bot from scratch".
+The codebase is cleanly structured with detailed comments across core pipelines — ideal for anyone curious about building a resilient LLM Agent Bot from scratch.
 
 - [ATRI-bot Official Site: 亚托莉.top](https://亚托莉.top/)
 
@@ -76,261 +75,107 @@ The codebase is well-structured with detailed comments in core pipelines — sui
 
 ## ✨ Core Features
 
-A QQ Bot connected through **LuckyLillia** (a OneBot v11 backend), deeply customized for group chat scenarios, with full private chat support as well.
+A QQ Bot supporting both **OneBot v11** (LuckyLillia / SnowLuma recommended) and the **Official QQ Bot API v2 (`qqbot`)**, deeply tailored for group chats while providing full private chat support.
 
 ### 🧠 Deep LLM Chat Integration
-Fully self-implemented LLM chat pipeline with complete control from input processing to output response:
-- **Fully asynchronous & high concurrency**: The reply process is completely asynchronous, supporting key pool rotation, easily handling high-concurrency scenarios across multiple group chats.
-- **Self-controllable**: Supports function calling and **MCP (Model Context Protocol)** configuration. The model returns structured JSON decisions (`speak` / `update` / `silence`), and 18 built-in tools are available (web search, memory read/write, sandboxed Python/Shell execution, sub-agent, scheduled self-trigger, tool discovery, etc.), with `tool_search` discovering `deferred` tools on demand (see `config.tool_presets`).
-- **RAG Memory System**: Memory function based on RAG (Retrieval-Augmented Generation), supporting knowledge base Q&A, giving the bot "long-term memory".
-- **LaTeX formula rendering**: Formulas in replies (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) are automatically rendered as images before sending, so discussing math in chat doesn't mean a wall of raw source code.
-- **High availability design**: Implements fallback API response mechanism. If the primary model responds with an error, it automatically downgrades to other configured models (may be slower but ensures responses).
-- **Human-like interaction**:
-  - Naturally sends emojis/stickers.
-  - Simulates human speaking habits, supports segmented message sending.
-  - **Active topic participation**: Under certain conditions, it will attempt to actively reply to group messages and join conversations.
-  - **User profile maintenance**: Maintains User documents for embedding context, ensuring consistent attitude toward the same user.
-  - Supports basic functions like persona switching.
+
+A completely self-implemented LLM chat pipeline with fine-grained control over input perception, turn concurrency, and structured output:
+
+- **Fully Asynchronous & Per-Scope Models**: End-to-end async execution with multi-supplier API key pool rotation and dedicated model overrides for **group vs. private chats** (`model.group_chat` / `model.private_chat`).
+- **Streaming Step-by-Step Action Dispatch**: `LLMCoordinator.run()` is an async generator that emits a `StepSummary` at the end of **every reasoning step** (before running tools), allowing `chat.py` to immediately parse and dispatch structured JSON decisions (`speak` / `update` / `silence`) — enabling natural "reply first, then run tools" pacing instead of waiting for the entire loop to finish.
+- **Turn Preemption & Lossless Incremental Inheritance**: When a user sends follow-up messages while the bot is still thinking or calling tools, `ChatTurnManager` **soft-preempts** the active turn at safe step boundaries (saving tokens and avoiding half-written tool steps), **inherits completed tool steps and raw multimodal inputs untouched** into the new turn, and enforces an Epoch send-gate so stale turns never emit late replies.
+- **Rich Tool Ecosystem (21 Built-in Tools + MCP + Skills)**:
+  - **21 built-in Function Calling tools**: web search & extraction, long-term memory read/write, user profile queries, **7 sandbox code & shell job tools**, image/TTS voice/cloud music delivery, group ban moderation, **sub-agent delegation (`sub_agent`)**, **scheduled self-trigger (`schedule_self_trigger`)**, Agent Skills loader, and **`tool_search` on-demand discovery**.
+  - **Deferred tool discovery**: Low-frequency tools placed under `deferred` in `config.tool_presets` consume zero initial prompt tokens and are dynamically scored and activated mid-turn via `tool_search`.
+  - Native **MCP (Model Context Protocol)** client (`stdio`, `SSE`, and `streamable_http` with background auto-reconnect) plus modular **Agent Skills** (`SKILL.md`).
+- **Evolving Two-Tier Memory System**:
+  - *Short-term*: Per-group / per-user sliding `ChatContext` governed by **both turn count and conservative Token budgets**, automatically triggering LLM summarization when exceeded; caps historical raw media count and **folds tool-returned media into text placeholders** on commit so Base64 payloads never bloat history.
+  - *Long-term*: Extracted facts are matched against similar existing memories so the LLM can make **`add` / `update` / `overwrite` / `skip` merge decisions**; retrieval combines **pgvector HNSW + pgroonga full-text RRF fusion + importance/frequency/half-life decay**, backed by a 24h connected-graph clustering consolidator.
+- **User Profiles (`UserSystem`)**: Maintains structured JSON profiles (nickname, relationship, personality, recent topics, preferences) embedded in prompts and updated dynamically during chat.
+- **Resume-Capable High-Availability Fallback**: Stream interruptions discard partial dirty output and cleanly retry the step; if the primary model fails, `_request_model_with_fallback_` iterates through `standby_model` **resuming directly after already-completed tool steps**, while adapting or stripping multimodal parts according to each fallback model's `visual_sense` / `audio_sense` / `video_sense`.
+- **LaTeX Rendering & Human-like Interaction**:
+  - LaTeX formulas (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) are automatically rendered into images.
+  - Naturally sends local stickers, splits replies with typing delays, proactively joins group topics via hot-reloadable keywords (`initiative_chat_keyword_trigger`), and supports 19 built-in personas.
+
+### 📦 Multi-Backend Code Sandbox & Background Shell Jobs
+
+Equips the AI with a persistent session workspace and 7 unified `sandbox_tools` whose descriptions adapt dynamically to `backend × OS × shell`:
+
+- **Three Sandbox Backends**: Default isolated **`docker`** container (preinstalled scientific Python stack, `ffmpeg`, and CJK fonts), containerless **`local` (`none`)** host execution, and **`e2b`** cloud sandboxes.
+- **Async Background Shell Jobs (`ShellJobManager`)**: `run_command` supports immediate background execution or **automatic promotion to background upon foreground timeout (without killing the process)**, returning a `shell_id` with disk-persisted logs; the model can inspect output tails via `check_command`, terminate process trees via `kill_command`, and receive debounced completion notifications.
+- **Workspace File & Multimodal I/O**: Upload chat attachments into the workspace (`add_file`), send generated charts/files back to chat (`send_file`), and let multimodal models directly inspect workspace images/audio/video (`read_multimodal_content`).
 
 ### 💻 Unix-like Command System
-Features a usable command mechanism. Trigger by mentioning the bot followed by `/` in the group (e.g., `@atri-bot /help --list`—must use the actual QQ @, not plain text):
-- **Argument parsing**: Supports `-` and `--` argument styles with built-in type validation.
-- **Permission management**: Built-in permission system supporting blacklisting and granting admin rights. Can validate User permissions at any processing stage to reject unauthorized execution.
-- **Auto-generated help**: Simply use decorators in code and add argument descriptions to automatically generate detailed `--help` prompts.
+
+Trigger commands in groups by mentioning the bot followed by `/` (e.g., `@atri-bot /help --list`, using an actual QQ mention):
+
+- **Decorator-Driven & Auto `--help`**: Supports positional arguments, `-o/--opt` options, and boolean flags with type conversion, choices validation, and auto-generated help text.
+- **4-Tier Permissions & Hot-Reload**: Blacklist (0) / User (1) / Admin (2) / Root (3) authorization, plus `/reload` to clear module caches and hot-reload all commands online.
 
 ### 🖥️ Web Admin Panel
 
-A web admin panel runs as an in-process background task when the bot starts (same process, bound to `127.0.0.1`, route prefix `/admin/`; `web_panel.enable` is on by default; port and login token are configured in `config.web_panel`, port falls back to `5125` when unset, this repo uses `5308`). Panel failures do not affect the bot's main service:
+Runs as a managed in-process FastAPI background task (route prefix `/admin/`, isolated so panel errors never affect bot availability):
 
-- **Visual management**: Online config editing (model suppliers, MCP tools, etc.), database status, memory browsing, persona switching, log viewing, and more — all adapted for mobile browsers.
-- **Web chat**: A built-in chat page lets you talk to the bot directly in the browser, with multi-session management, streaming agent output, attachment uploads, and a dedicated `webui` tool preset (`default` loaded by default / `deferred` loaded on demand).
-- **Security**: the master token is only used at login to exchange a session token with a fixed lifetime (default 4 hours, adjustable via `web_panel.session_ttl_hours`, revocable via logout, with auto-logout in the WebUI on expiry); three consecutive login failures trigger a global lockout (starting at 10 minutes, doubling, capped at 24 hours) to prevent brute-force attacks.
+- **Visual Operations & Hot-Reload**: Online editor for `config.json`, suppliers, and MCP servers (with automatic `.bak` backups, rollback, and **zero-restart hot-reload** for models, whitelists, tool presets, keywords, and token budgets), DB inspector & SQL console, memory browser, persona switcher, live log stream, and an **interactive browser WebSocket sandbox terminal** — mobile-friendly out of the box.
+- **Multi-Session Web Chat**: Chat with the bot directly in your browser with multi-session management, live streaming reasoning/tool traces, file uploads, and a dedicated `webui` tool preset.
+- **Session Auth & Brute-Force Lockout**: Master token exchanges for a fixed-TTL in-memory session token at login (default 4h, revoked immediately on logout or token rotation); 3 consecutive failed logins trigger a global exponential lockout (10m doubling up to 24h).
 
 ### 🛠️ Other Practical Features
-- **Plugin system**: Plugins under `atribot/plugins/` are auto-loaded at startup, supporting message/notice/request event subscriptions and pipeline middleware, with explicit hot-reload (`PluginManager.reload_plugin`).
-- **Sub-agent collaboration**: The `sub_agent` tool can delegate complex multi-step tasks to an independent sub-agent (own toolset + LLM loop).
-- **Scheduled self-trigger**: The `schedule_self_trigger` tool lets the bot proactively start a new group chat thinking at a specified time.
-- **High-performance keyword matching**: Configuration files support keyword responses, using the **AC Automaton** algorithm underneath for millisecond-level response even with tens of thousands of entries.
-- **Group member change notifications**: Automatically notifies when someone joins or leaves the group.
-- **Poke interaction**: Reacts when poked, may even "poke back".
-- **Robust architecture**: Database uses connection pools, message reception introduces message queue mechanisms, maximizing stress resistance.
+
+- **Plugin System**: Auto-discovers plugins under `atribot/plugins/` with `@Plugin.on_message / on_notice / on_request` handlers, pipeline middleware, and `PluginManager.reload_plugin` hot-reloading.
+- **Deadlock-Free Inbound Decoupling**: Platform connections feed a bounded `InboundPump` so socket reader loops never block on business logic, eliminating OneBot `echo` response deadlocks during heavy operations.
+- **Sub-Agent & Scheduled Self-Trigger**: `sub_agent` delegates complex multi-step research to an isolated agent loop; `schedule_self_trigger` wakes the bot after a delay or schedule to initiate fresh group thoughts.
+- **Moderation & Social Reactions**: Millisecond **AC Automaton** keyword matching across tens of thousands of rules, member join/leave alerts, join-request approval, emoji-reaction mirroring, and poke-back interactions.
 
 ---
 
-## 🚀 Quick Start (How to Run)
+## 🚀 Quick Start & Deployment Guides
 
-> **Platform support**: Linux and Windows are both officially supported. The two required
-> PostgreSQL server extensions (`pgvector` / `pgroonga`) must be installed manually on Windows,
-> so **Docker Compose is the recommended path** (extensions come preinstalled), followed by
-> WSL2, and native Windows last. See the
-> [Windows deployment guide](atribot/docs/windows-deploy.md) for the full native-Windows steps,
-> sandbox backend choices, and troubleshooting.
->
-> To run the bot natively while keeping the database in a container:
-> `docker compose up -d db` → `uv sync` → `uv run main.py`.
+- **Prerequisites**: **Python `>=3.14`** (for host execution), **PostgreSQL 16+** (with server extensions `pgvector` and `pgroonga`), an accessible LLM API, and a chat protocol frontend (**LuckyLillia** recommended, or direct official QQ Bot `qqbot`).
+- **Platform Advice**: Officially supports **Linux** and **Windows**. Because building/installing PostgreSQL server extensions on native Windows takes extra effort, **Docker Compose is strongly recommended** (DB and extensions work out of the box), or run PostgreSQL in Docker (`docker compose up -d db`) while running the bot natively via `uv`.
 
-### 1. Frontend Connection (LuckyLillia)
-First, you need a frontend (a OneBot v11 backend) that can communicate with the QQ server. This project recommends **LuckyLillia**:
+### Minimal Quick Start
 
-**LuckyLillia**
-- [LuckyLillia Official Website](https://LuckyLillia.com)
-- [LuckyLillia Installation Guide](https://LuckyLillia.com/guide/choice_install)
-- [LuckyLillia Repository](https://github.com/LLOneBot/LuckyLilliaBot)
+**Option A: Docker Compose (Recommended)**
 
-After installation and QQ login, enable the **OneBot 11** plugin in LuckyLillia and add a **reverse WebSocket connection** at `ws://127.0.0.1:8888/websocket`. Use the same token as ATRI's `access_token`, and set `config.platforms.<name>.connection_type` to `WebSocket_server`.
-
-> Set `config.platforms.<name>.adapter` to `onebot` (server WS default path `/websocket`).
->
-> *Note: other OneBot v11 backends and the official QQ Bot API are also supported. Some upstream repositories may be unavailable for legal reasons; links are not provided here.*
-
-### 2. Database Configuration (PostgreSQL)
-The project only supports PostgreSQL.
-1.  **Install PostgreSQL**: Recommended a recent version. [Official Installation Docs](https://www.postgresql.org/download/)
-2.  **Install database extensions**:
-    - Must install the `pgvector` extension for vector search. [pgvector Extension](https://github.com/pgvector/pgvector)
-    - Must install the `pgroonga` extension for full-text search. [PGroonga Docs](https://pgroonga.github.io/)
-    > ⚠️ Both are **PostgreSQL server extensions**, not pip packages. On Windows, pgvector must be
-    > compiled with MSVC/nmake while PGroonga ships an official zip (see the
-    > [Windows deployment guide](atribot/docs/windows-deploy.md)).
-    > Without `pgroonga` the bot still starts (memory retrieval degrades to pure vector search),
-    > but the **init script aborts at `CREATE EXTENSION pgroonga`**, so the remaining tables are never created.
-3.  **Database initialization**:
-    The project provides an initialization SQL file: `docker/db/info.sql` (recommended, includes full schema and extension setup).  
-    Access the database (Linux example):
-    ```bash
-    sudo -u postgres psql
-    ```
-    Then execute the contents of `info.sql` in order to create the table structure.
-
-### 3. Model & Environment Configuration
-#### 🤖 Embedding Model
-It is recommended to use the local `dengcao/Qwen3-Embedding-0.6B:F16`. Paid API alternatives are also possible (only tested with Ollama).  
-Recommended deployment via [Ollama](https://ollama.com/):
 ```bash
-ollama run dengcao/Qwen3-Embedding-0.6B:F16
+# 1. Prepare config files & env vars (fill in LLM API keys, platform settings & a strong panel token)
+cp "assets/config copy.json" assets/config.json
+cp "assets/supplier_config copy.json" assets/supplier_config.json
+cp .env.docker.example .env
+
+# 2. (Optional) Build the default Docker code sandbox image once
+docker build -t atri-sandbox:latest -f atribot/LLMchat/sandbox/Dockerfile .
+
+# 3. Start PostgreSQL (with pgvector + pgroonga) and ATRI-bot
+docker compose up -d --build
+# Web Admin Panel (bound to 127.0.0.1 by default): http://localhost:5308/admin/
 ```
-> **Note**: If you change the Embedding model, previously built vector data needs to be rebuilt.
-#### 🗣️ Text-to-Speech (TTS) - Optional
-Supports integration with [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS) to enable the bot to send voice messages or invoke TTS via commands, with configurable parameters like speed and emotion. You will also need your own voice model.
-Reference audio paths are no longer hardcoded — configure them in `config.tts` (absolute paths recommended for cross-platform use):
-```json
-"tts": {
-    "api_url": "http://127.0.0.1:9880",
-    "emotions": {
-        "calm": {
-            "refer_wav_path": "D:/tts_reference/夏生さんが望むのでしたら.mp3",
-            "prompt_text": "夏生さんが望むのでしたら",
-            "prompt_language": "ja"
-        }
-    }
-}
-```
-If omitted, the built-in emotions (`高兴` / `机械` / `平静`) are used with reference audio resolved under `document/audio/tts_reference/`; missing files only produce a warning.
 
+**Option B: Local `uv` Execution (Great for dev/debugging; pair with `docker compose up -d db`)**
 
-#### 📦 Sandbox Environment (Optional)
-
-Equips the AI model with a default **code sandbox environment** to safely execute user-requested or self-generated code snippets. The default implementation uses a **Docker** 🐳-based sandbox (switchable via `sand_box.type` to local execution (`none` / `no_sandbox` / `local`) or the E2B cloud sandbox), supporting languages like Python, useful for code interpretation, data calculation, etc. The image (`sand_box.image`) ships with numpy/pandas/matplotlib/seaborn/opencv/scipy/sympy, ffmpeg and CJK fonts; tool descriptions adapt to backend/OS/shell, and `sand_box.tool_prompts` / `sand_box.tools` can override or disable individual tools.
-
-- **Extensibility**: To support other sandbox types (e.g., web sandbox, system command sandbox), inherit from the base class in `atribot/LLMchat/sandbox/sandbox_base.py` and implement the corresponding interface.
-- **File Operations**: Files visible in the AI context can be placed into the Python environment for simple processing.
-
-#### ⚙️ Configuration Files
-Before starting, ensure to check the  `assets` folder:
-1.  Refer to `assets\如何配置配置文件.md` (Chinese guide) for configuration details.
-2.  **Platform connection**: `config.platforms.<name>` configures the connection to the protocol backend (LuckyLillia recommended) (`adapter` is `onebot`, `connection_type` supports `WebSocket_client` / `WebSocket_server` / `http`, `access_token` must match the backend, `url` is the address; WS path defaults to `/websocket` and can be overridden via `ws_path`).
-3.  Configure `supplier_config.json` (model supplier settings).
-4.  Configure `config.json` (project basic settings).
-5.  **MCP Configuration**：Default path is `atribot\LLMchat\MCP\mcp_server.json`. Specific MCP tools can be toggled via `"active": false`; remote servers use SSE by default, set `"transport": "streamable_http"` to use Streamable HTTP.
-6.  Under root `document/`, you can add corresponding audio, emoji, and file configurations according to the project structure.
-7.  **Web admin panel**: `config.web_panel` controls the admin panel (`enable` on by default, `port` falls back to `5125` when unset (this repo uses `5308`), `access_token` is the master token / login credential — this repo ships a random strong default, replace it with your own before deployment; the master token can also be provided via the `ATRI_PANEL_TOKEN` env var).
-8.  **Path mapping**: When the bot and the protocol backend (e.g. LuckyLillia) run on different filesystems (e.g. bot in WSL, backend on Windows), configure a "local path prefix → backend path prefix" mapping in `file_path.path_mapping` (e.g. `"E:/": "/mnt/e/"`); `file://` paths are converted automatically when sending. Leave empty to disable.
-### 4. Start the Project
-The project requires **Python 3.14**. Using `uv` for package management is recommended.
-
-**Using uv (recommended):**
 ```bash
-# Enter the project root directory
+# Must be executed from the project root directory (Python >= 3.14)
 uv sync
 uv run main.py
+
+# Run the test suite
+uv run python -m pytest tests/ -q
 ```
 
-**Using pip:**
-Use `requirements-windows.txt`, `requirements-linux.txt`, or `requirements-macos.txt` for Windows / Linux / macOS respectively (they differ only in platform-specific packages such as `colorama` / `pywin32` / `tzdata`).
-```bash
-pip install -r requirements-windows.txt
-python main.py
-```
-> ⚠️ **Important**: Ensure you are in the project root directory when running these commands to avoid path errors.
-> ⚠️ **Python version**: 3.14 is required (`requires-python = ">=3.14"` in `pyproject.toml`).
-> Python 3.13 is rejected outright by `uv sync` / `pip install .`; do not bypass it with
-> `--ignore-requires-python`, or runtime behavior may diverge from CI.
+### 📚 Deployment & Topic Guides
 
-### 5. Run Tests
-The project uses `pytest` with async mode enabled by default.
-```bash
-# Using uv
-uv run pytest
+Detailed frontend setup, database initialization, Docker environment tables, cross-container/WSL path mapping, and troubleshooting live in dedicated guides:
 
-# Or directly
-python -m pytest tests/
-```
-
-### 6. Docker Deployment
-The repository includes a ready-to-run `Docker Compose` configuration that starts:
-- `atri-db`: PostgreSQL 18 based on the official Groonga image (`pgvector` + `pgroonga` ready)
-- `atri-bot`: ATRI main application container
-
-Before first use, ensure:
-1. Model API in `assets/supplier_config.json` is accessible.
-2. LuckyLillia can connect to `ws://host-ip:8888/websocket?access_token=your-token`.
-
-**Copy the environment file first:**
-```bash
-cp .env.docker.example .env
-```
-> **Note**: Check the ports and token settings in `.env` to match your LuckyLillia configuration.
-
-**Environment Variables** (`.env.docker.example`):
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `ATRI_DB_SUPERUSER_PASSWORD` | PostgreSQL superuser password | `180710` |
-| `ATRI_DB_NAME` | Application database name (written into `database.database` of the runtime config) | `atri` |
-| `ATRI_DB_APP_USER` | Application database user | `atri` |
-| `ATRI_DB_APP_PASSWORD` | Application database password | `180710` |
-| `ATRI_DB_PORT_FORWARD` | Host port for the database (bound to 127.0.0.1 only) | `5432` |
-| `ATRI_BOT_PORT` | Bot WebSocket service port | `8888` |
-| `ATRI_ACCESS_TOKEN` | OneBot backend connection token | `ATRI114514` |
-| `ATRI_NAPCAT_URL` | OneBot WebSocket URL (client mode only; legacy variable name retained) | `host.docker.internal:3001` |
-| `ATRI_PANEL_PORT` | Web admin panel port (inside the container equals the host mapping) | `5308` |
-| `ATRI_PANEL_TOKEN` | Web admin panel login credential (required for Docker; ⚠️ overridden by `web_panel.access_token`, see below) | empty |
-| `ATRI_SANDBOX_IMAGE` | AI sandbox image (build it manually first, see section 4) | `atri-sandbox:latest` |
-| `ATRI_APT_MIRROR` | Debian mirror used while building images (e.g. `mirrors.ustc.edu.cn` in China) | `deb.debian.org` |
-| `ATRI_PIP_INDEX_URL` | PyPI index used while building images | `https://pypi.org/simple` |
-| `ATRI_FILE_LOG` | `1` = also write file logs, `0` = stdout only | `1` |
-| `TZ` | Container timezone | `Asia/Shanghai` |
-
-Then start:
-```bash
-docker compose up -d --build
-```
-
-If you have run older database structures, it's recommended to clear old data volumes before rebuilding:
-```bash
-docker compose down -v
-docker compose up -d --build
-```
-
-View logs:
-```bash
-docker compose logs -f app
-docker compose logs -f db
-```
-
-**Running LuckyLillia in a container too**: follow the [official LuckyLillia installation guide](https://LuckyLillia.com/guide/choice_install) for Docker Compose or single-image deployment, and mount its data directory. Enable the OneBot 11 **reverse WebSocket connection** at `ws://atri-bot:8888/websocket`, using the same token as `ATRI_ACCESS_TOKEN` (ATRI runs in `WebSocket_server` mode). Complete the first login through the LuckyLillia WebUI (default `http://localhost:3080`) or container logs. If the backend and bot need to read each other's local media files, mount `document` at the same path in both containers.
-
-Stop and remove containers:
-```bash
-docker compose down
-```
-
-Connect to the database:
-```bash
-docker compose exec db psql -U postgres -d postgres
-```
-
-**Access the Web admin panel** (the container listens on `0.0.0.0`, port equals `ATRI_PANEL_PORT`):
-```
-http://localhost:5308/admin/
-```
-The login credential is `web_panel.access_token` in `assets/config.json` (this repo ships a random strong default — **replace it with your own before deploying**). To make `ATRI_PANEL_TOKEN` from `.env` effective, remove `access_token` from the config file first (it has higher priority). The panel no longer falls back to a platform `access_token`; when unconfigured every API returns 503. Login exchanges the credential for a session token with a fixed lifetime (default 4 hours, adjustable via `web_panel.session_ttl_hours`, 1-24 h); the WebUI logs out automatically on expiry, and logout or changing the credential invalidates all sessions immediately. Three consecutive wrong attempts trigger a global lockout (starting at 10 minutes, doubling, capped at 24 hours; the correct credential is rejected while locked). The host port mapping binds `127.0.0.1` only by default.
-
-**⚠️ Path mapping (required when the backend runs on the host)**: when sending local media, the bot hands the backend a `file://` path **inside the container** (e.g. `/app/document/...`), which the host backend cannot read. Configure `assets/config.json` on the host:
-```json
-"file_path": {
-    "path_mapping": {
-        "/app/document": "<absolute path of the host document directory>",
-        "/app/assets": "<absolute path of the host assets directory>"
-    }
-}
-```
-Typical symptoms without it: TTS voice, emoji, local images/files fail to send (the backend reports the file does not exist).
-
-**Stop & graceful shutdown**: the app container uses `stop_signal: SIGINT` (Python's graceful shutdown is wired to the Ctrl+C path; SIGTERM kills the process immediately) plus a 30s grace period:
-```bash
-docker compose stop app        # graceful stop (panel, DB pool and sandbox containers are cleaned up)
-docker compose down            # stop and remove containers
-docker compose down -v         # also remove the data volume (recreate the database)
-```
-
-Notes:
-- The container generates a runtime config based on `assets/config.json` without overwriting your local setup.
-- The database volume is mounted at `/var/lib/postgresql` (PostgreSQL 18 image `VOLUME`/`PGDATA` layout). Upgrading from the older compose file (which mounted `/var/lib/postgresql/data`) does not migrate data automatically — run `docker compose down -v` to recreate.
-- Host directories `assets/`, `document/`, `atribot/log/` and `temp/` are mounted into the container; file logs are written to `atribot/log/` (`ATRI_FILE_LOG=0` switches to stdout-only so Docker log rotation handles them).
-- The sandbox only overrides the image name, so build the sandbox image **manually first** (`docker build -t atri-sandbox:latest -f atribot/LLMchat/sandbox/Dockerfile .`). Without it the bot still starts, but AI code execution is unavailable. Compose mounts the Docker socket (`/var/run/docker.sock`), so the sandbox can talk to the host Docker daemon out of the box.
-- The image ships `uv` (for `uvx`) and Node.js (for `npx`), so stdio MCP servers work out of the box; use `docker build --build-arg WITH_NODE=0` to drop Node and shrink the image.
-- ⚠️ Security: the default credentials (DB `180710`, platform token `ATRI114514`, panel token `ATRI`) are public weak values — change them; mounting `/var/run/docker.sock` grants host root access to the container, so never expose the panel/ports to the public internet.
+| Guide | Scope & Contents |
+|-------|------------------|
+| 📘 **[Full Deployment & Operations Guide](./atribot/docs/deploy.en.md)** ([简体中文](./atribot/docs/deploy.md)) | **Primary deployment manual**: topology comparison, LuckyLillia setup, PostgreSQL extensions & schema, Embedding/TTS/Sandbox setup, Docker Compose reference & `path_mapping` |
+| 🪟 **[Windows Deployment Guide (CN)](./atribot/docs/windows-deploy.md)** | Comparing the 3 Windows paths, compiling/installing `pgvector` & `pgroonga` natively, and the hybrid "DB in Docker + native Windows Bot" workflow |
+| ⚙️ **[Configuration Reference (CN)](./assets/如何配置配置文件.md)** | Complete field dictionary for `config.json` & `supplier_config.json`, schema default auto-completion, and WebUI hot-reload coverage |
+| 🤖 **[Official QQ Bot Adapter (`qqbot`) (CN)](./atribot/docs/qqbot-adapter.md)** | Direct QQ Open Platform API v2 gateway setup without third-party clients, OpenID mapping, and platform capability notes |
+| 🐳 **[Sandbox Dockerfile Tutorial (CN)](./atribot/docs/沙盒Dockerfile教程.md)** | Building `atri-sandbox`, preinstalled scientific packages, custom image extensions, and FAQ |
+| 🔧 **[Authoring LLM Tools (CN)](./atribot/LLMchat/tools/README.md)** | Local Function Calling directory conventions, `message_data` injection, sandbox tool specs, and live reloading |
+| 🌐 **[Web Admin Panel API Docs (CN)](./atribot/web_panel/API.md)** | Admin panel HTTP / WebSocket endpoints, session authentication flow, and standalone `dev_server` mocking |
 
 ---
 ## 📂 Project Structure
@@ -352,55 +197,92 @@ ATRI-main/
 │  │  ├─bromidic/               # Image processing / token query & miscellaneous commands
 │  │  ├─interior/               # Internal management & status commands
 │  │  └─test/                   # Experimental / test commands
-│  ├─common_utils/              # Common utility functions
-│  │  └─file/                   # File, image, text processing tools
-│  ├─core/                      # Core architecture
-│  │  ├─cache/                  # Context cache & lifecycle management
-│  │  ├─command/                # Command system & permission management
-│  │  ├─db/                     # Database connection & data access
-│  │  ├─event_bus/              # Event bus (dispatch by PostType)
-│  │  ├─pipeline/               # Middleware pipeline (incl. group whitelist)
-│  │  ├─platform/               # Multi-platform adapter layer
-│  │  ├─network_connections/    # Legacy WebSocket client base (sending goes through SendClientBase / PlatformManager)
-│  │  └─type/                   # Core type definitions (event envelope / segments)
-│  ├─docs/                      # Development notes & documentation
-│  ├─LLMchat/                   # 🧠 LLM chat & Agent capabilities
-│  │  ├─character_setting/      # Character presets
-│  │  ├─discard_tools/          # Deprecated tools
-│  │  ├─MCP/                    # MCP protocol tools & configuration
-│  │  ├─memory/                 # Memory system
-│  │  ├─model_api/              # Model supplier interfaces
-│  │  ├─RAG/                    # Retrieval-Augmented Generation logic
-│  │  ├─sandbox/                # Sandbox
-│  │  ├─skills/                 # Skills prompt modules
-│  │  └─tools/                  # Function calling toolset (18 tools: 13 dir tools + sub_agent + 4 sandbox tools)
+│  ├─common_utils/              # Shared utility modules
+│  │  ├─cluster_utils.py        # Graph clustering & connected-component analysis
+│  │  ├─http_client.py          # Async HTTP client (hot-rebuilds pool on network changes)
+│  │  ├─json_utils.py           # JSON parsing, repair & serialization
+│  │  ├─net_utils.py            # System DNS probing, proxy & TCP connectors
+│  │  └─file/                   # File, image, audio/video & text utilities
+│  ├─core/                      # Core framework architecture
+│  │  ├─atri_config.py          # Config loader, auto-completion & on_change hot-reload
+│  │  ├─config_schema.py        # Single source of truth for config defaults (ConfigSchema)
+│  │  ├─logger.py               # Structured logging system
+│  │  ├─service_container.py    # Singleton DIContainer & ServiceBase lifecycle
+│  │  ├─time_trigger.py         # Scheduled task supervisor (delay / interval / cron)
+│  │  ├─cache/                  # Context cache (ChatManager), lifecycle & async MessageStore
+│  │  ├─command/                # Command parser, hot-reloader (CommandLoader) & 4-tier permissions
+│  │  ├─db/                     # Async PostgreSQL connection pool & data access
+│  │  ├─event_bus/              # Event bus (PostType + Rule priority dispatch)
+│  │  ├─pipeline/               # Middleware pipeline (incl. group WhitelistMiddleware)
+│  │  ├─platform/               # Multi-platform adapters (inbound.py pump / onebot / snowluma / qqbot)
+│  │  └─type/                   # Core types (atriMessageEvent envelope / segments / LLM dicts)
+│  ├─docs/                      # Deployment & topic guides (deploy.en.md / qqbot-adapter.md / ...)
+│  ├─LLMchat/                   # 🧠 LLM chat & Agent orchestration
+│  │  ├─chat.py                 # Group/private chat controller, step dispatch & fallback
+│  │  ├─context_hygiene.py      # Tool-step sanitization & boundary user-turn merging
+│  │  ├─emoji_system.py         # Local sticker/emoji management
+│  │  ├─hooks.py                # LLM lifecycle hooks (BaseLLMHooks)
+│  │  ├─initiative_chat.py      # Proactive group chat & keyword trigger decisions
+│  │  ├─LLM_supervisor.py       # Streaming async-generator coordinator & tool loop (LLMCoordinator)
+│  │  ├─media_context.py        # Model capability stripping & tool-media placeholder folding
+│  │  ├─media_processor.py      # Multimodal-to-text recognition cache
+│  │  ├─message_sender.py       # AI output formatting (LaTeX/stickers → CQ) & fallback delivery
+│  │  ├─prepare_model_prompt.py # System & incremental prompt builder
+│  │  ├─private_chat_trigger.py # Private chat whitelist & message aggregation window
+│  │  ├─turn_manager.py         # Per-context turn serialization, soft preemption & send-gate
+│  │  ├─token/                  # Token usage accounting (TokenManager)
+│  │  ├─agent/                  # Sub-agent runner & message context models
+│  │  ├─character_setting/      # Persona presets (19 built-in characters)
+│  │  ├─MCP/                    # MCP client & unified tool execution engine
+│  │  │  ├─mcp_tool_manager.py  # MCP server lifecycle & auto-reconnect queue
+│  │  │  ├─tool_calls.py        # Tool registry, presets & deferred tool scoring
+│  │  │  ├─tool_executor.py     # Batch execution engine (concurrency / semaphores / background)
+│  │  │  └─tool_model.py        # FunctionTool & ToolSet models
+│  │  ├─memory/                 # Two-tier memory & user profiles
+│  │  │  ├─memory_system.py     # Memory facade
+│  │  │  ├─memory_extractor.py  # Fact extraction & add/update/overwrite/skip merge decisions
+│  │  │  ├─memory_retriever.py  # pgvector + pgroonga hybrid recall & RRF scoring
+│  │  │  ├─memory_consolidator.py # Connected-graph clustering defragmentation & expiry cleanup
+│  │  │  └─user_info_system.py  # Structured JSON user profile store
+│  │  ├─model_api/              # OpenAI-compatible supplier clients & key-pool rotation
+│  │  ├─RAG/                    # Vector store (vector_store.py / MemoryCategory) & reranking
+│  │  ├─sandbox/                # Code sandbox backends (Docker / Local / E2B) & factory
+│  │  ├─skills/                 # Agent Skills YAML validator, parser & prompt loader
+│  │  └─tools/                  # Function calling toolset (21 built-in tools)
+│  │     ├─sandbox_tools/       # 7 sandbox tools (Python, async Shell jobs, file I/O, media read)
+│  │     ├─web_search/ & web_extract/       # Web search & content extraction
+│  │     ├─memory_search/ & memory_storage/ # Long-term memory query & write
+│  │     ├─get_user_info/ & get_stranger_info/ # Profile & user lookup
+│  │     ├─send_image_message/ & send_speech_message/ & send_cloud_music/ # Media delivery
+│  │     ├─set_group_ban/       # Group moderation
+│  │     ├─schedule_self_trigger/ # Scheduled proactive thinking
+│  │     ├─sub_agent/           # Isolated sub-agent delegation
+│  │     ├─load_skill_prompt/   # Agent Skills loader
+│  │     └─tool_search/         # On-demand deferred tool discovery
 │  ├─plugins/                   # 🔌 Plugin system
 │  │  ├─plugin.py               # Plugin base class (event / middleware decorators)
 │  │  ├─manager.py / loader.py / runtime.py / registry.py # Plugin management, loading (hot-reload) & runtime mounting
 │  │  ├─emoji_like/             # Message emoji mirror
-│  │  ├─group_manager/          # Group management + keyword replies + join approval
+│  │  ├─group_manager/          # Group management + AC-Automaton keyword replies + join approval
 │  │  └─poke_reaction/          # Poke feedback
 │  ├─log/                       # Runtime logs (daily rotation, 7 days)
 │  └─web_panel/                 # 🖥️ Web admin panel
 │     ├─panel_router.py         # Panel routing & static assets
-│     ├─deps.py                 # Auth / config shared dependencies
+│     ├─deps.py / session_store.py # Session token auth, lockout & shared dependencies
 │     ├─dev_server.py / API.md  # Dev server (mock env) & API docs
-│     ├─routes/                 # Backend endpoints (chat / config / database / memory / personas / ...)
+│     ├─routes/                 # 12+ route modules (chat / config / sandbox / terminal / memory / ...)
 │     ├─templates/              # Page templates
 │     └─static/                 # Frontend assets (JS / CSS)
 ├─docker/                       # 🐳 Docker resources
-│  ├─db/                        # Database init scripts & images
-│  └─python/                    # Python container environment
+│  ├─db/                        # Database init scripts (info.sql) & images
+│  └─python/                    # Container image & runtime config bootstrap
 ├─document/                     # 🎨 Runtime resource directory
-│  ├─audio/                     # Audio assets
+│  ├─audio/                     # Audio & TTS reference assets
 │  ├─file/                      # Generic text / file resources
-│  ├─img/                       # Image assets
-│  │  ├─ATRI_qrcode/            # QR code resources
-│  │  └─emojis/                 # Emoji/sticker directory
+│  ├─img/                       # Image & sticker directory (emojis/)
 │  ├─video/                     # Video assets
-│  ├─work/                      # Local sandbox (local backend) workspace
+│  ├─work/                      # Local sandbox (local backend) default workspace
 │  └─temp/                      # Temporary runtime files
-├─privacy/                      # Development notes & private files
 ```
 
 ---
@@ -410,150 +292,171 @@ ATRI-main/
 ### Message Flow Overview
 
 ```
-LuckyLillia / OneBot backend (QQ Client)
+OneBot v11 Backend (LuckyLillia / SnowLuma)  or  Official QQ Bot Gateway (qqbot)
       │  WebSocket / HTTP
       ▼
-Platform Adapter (OneBotAdapter, multi-platform)
+Platform Adapter (OneBotAdapter / QQBotAdapter)
+  └─ InboundPump bounded decoupling pump (reader loop only enqueues; prevents echo-reply deadlocks)
       │
       ▼
-MessageQueue (message queue)
+MessageQueue (global message queue)
       │
       ▼
-Pipeline (WhitelistMiddleware group whitelist filtering + ChatManager context injection)
+Pipeline (WhitelistMiddleware group filter + plugin middleware + ChatManager context injection)
       │
       ▼
-EventBus (dispatch by PostType)
+EventBus (concurrent dispatch by PostType + Rule.order / priority)
       │
-      ├──► Message storage listener (priority=101, MessageStore → message table)
-      ├──► AtCommandRule route  (@bot /cmd commands → CommandSystem)
-      ├──► Plugin event handlers (Plugin.on_message / on_notice, etc.)
-      └──► Chat route (priority=100: group initiativeChat / private privateChatTrigger → LLM decision)
+      ├──► Message storage listener (priority=101, MessageStore: immediate user/group upsert + batched messages)
+      ├──► AtCommandRule route      (order=10, priority=10: @bot /cmd → CommandSystem, stops propagation)
+      ├──► Plugin event handlers    (Plugin.on_message / on_notice / on_request, etc.)
+      └──► Chat route               (priority=100: group initiativeChat / private privateChatTrigger → LLM turn manager)
 ```
 
-Group chats are handled by `GroupChat`, private chats by `PrivateChat`. The command and chat routes are registered in `bot_framework._register_at_routes()`; the whitelist middleware and message storage are wired by `_register_message_storage()` (storage listener priority 101 runs before the chat route at 100); plugin handlers are auto-scanned and mounted by `PluginManager` at startup. `MessageStore` uses two paths: `users` / `user_group` are written immediately on first sight (foreign keys and later features need them), while `message` rows go through a bounded queue and are written in batches; overflow is dropped and counted, and the queue is flushed on shutdown.
+Group chats are handled by `GroupChat` and private chats by `PrivateChat`. Command and chat routes are wired in `bot_framework._register_at_routes()`, while `WhitelistMiddleware` and `MessageStore` are attached in `_register_message_storage()` (storage at priority 101 runs ahead of chat routing at 100).
 
-Besides the message backbone, the `web_panel/` module runs a visual admin & chat panel as an in-process background task (uvicorn bound to `127.0.0.1`, route prefix `/admin/`) — panel failures never affect the bot's main service.
+**Core Supporting Subsystems**:
+
+| Module | Role |
+|--------|------|
+| `PlatformManager` | Multi-platform adapter manager (OneBot / SnowLuma / `qqbot` side-by-side), owns MessageQueue + Pipeline + EventBus, and auto-fetches bot login info |
+| `atriConfig` & `ConfigSchema` | Typed config center: auto-populates defaults in memory, warns on unknown keys, and broadcasts `on_change` WebUI hot-reloads |
+| `ChatTurnManager` | Serializes turns per context key with soft preemption, lossless incremental context inheritance, and an Epoch send-gate |
+| `SandBox` & `ShellJobManager` | Docker / Local / E2B code sandboxes plus async background shell jobs with timeout promotion, disk logs, and debounced completion alerts |
+| `PluginManager` & `CommandLoader` | Dynamic plugin & command loaders supporting live module hot-reload and `/reload` command rescanning |
+| `TimeTriggerSupervisor` | Task scheduler supporting one-shot delays, fixed intervals, and Cron expressions |
+| `MediaProcessor` & `MessageSender` | Multimodal-to-text recognition cache and AI output formatter (LaTeX/stickers → CQ images with plain-text fallback) |
+| `PermissionsManagement` | 4-tier authorization (0 Blacklist → 1 User → 2 Admin → 3 Root) |
+| `web_panel/` Web Admin Panel | Managed in-process FastAPI server (`127.0.0.1`, `/admin/`) for hot config editing, streaming Web chat, and WebSocket sandbox terminal |
 
 ---
 
-### 🧠 LLM Chat Pipeline
+### 🧠 LLM Orchestration & Turn Preemption
 
-The core LLM chat pipeline resides in `atribot/LLMchat/` and follows a **fully asynchronous pipeline** design:
+The core chat pipeline in `atribot/LLMchat/` centers on **async streaming generators, immediate per-step action dispatch, soft turn preemption, and resume-capable fallback**.
+
+<div align="center">
+  <a href="./atribot/docs/llm_mermaid_flow.svg">
+    <img src="./atribot/docs/llm_mermaid_flow.svg" alt="ATRI-bot End-to-End Message Routing, Turn Preemption & Memory Flowchart" width="100%" />
+  </a>
+  <p><sub>💡 Click the diagram to open the lossless SVG vector view (message routing, ChatTurnManager soft preemption, LLMCoordinator streaming loop &amp; memory consolidation)</sub></p>
+</div>
 
 ```
 User Message (MessageEventEnvelope)
       │
       ▼
-chat.py → GroupChat.step()          ← Chat entry point
+chat.py → ChatTurnManager.submit(context_key)   ← Serializes per user:<uid> or group:<gid> & soft-preempts active turn
       │
-      ├─① prompt_structure()        Build prompt
-      │     ├─ Group chat history (recent message window)
-      │     ├─ User profile (UserSystem)
-      │     ├─ Recent memory snippets (MemorySystem.query_user_recently_memory)
-      │     ├─ Emoji prompts (EmojiCore)
-      │     └─ Skills prompts (SkillsManager)
+      ├─① Assemble Read-Only History + Incremental Turn (_build_increment_messages)
+      │     ├─ Read-only shared history: persona / recent group window / user profile / memories / stickers / Skills / deferred catalog
+      │     └─ If previous turn was preempted mid-request: losslessly merge inherited multimodal inputs & completed tool steps
       │
-      ├─② LLMCoordinator.run()      Dispatch model request
-      │     ├─ Primary model request (model_api)
-      │     └─ Function Calling loop (MCP/tools)
+      ├─② LLMCoordinator.run() Async Generator Loop (supports streaming deltas)
+      │     ├─ [Checkpoint A] Check preempt flag before issuing model request (exits early to save tokens)
+      │     ├─ Emit StepSummary ──► chat.py immediately parses JSON actions & checks Epoch send-gate:
+      │     │     ├─ "speak"   → MessageSender formats & delivers (LaTeX / stickers / segmented typing delay)
+      │     │     ├─ "update"  → UserSystem updates user profile asynchronously
+      │     │     └─ "silence" → Stay quiet
+      │     ├─ If Function Calling present: execute batch via ToolCalls.executor.execute_batch()
+      │     │     ├─ On tool_search → dynamically score & inject matching deferred tools into current ToolSet
+      │     │     └─ Atomically append full batch of tool results to turn history
+      │     └─ [Checkpoint B] Re-check preempt after full tool batch is recorded (never leaves orphan tool_calls)
       │
-      ├─③ Parse JSON response       Model outputs structured decisions
-      │     ├─ "speak"    → Send response via MessageSender (segmented / with emojis)
-      │     ├─ "update"   → Update user profile
-      │     ├─ "silence"  → No reply
-      │     └─ tool calls → Via Function Calling loop (MCP / local tools)
-      │
-      └─④ Post-processing
-            ├─ Context write-back (ChatManager)
-            └─ Trigger summarize_context() when context exceeds token limit
+      └─③ Finalize & Commit (_finish_turn)
+            ├─ Normal completion: verify send-gate → fold tool media Base64 (collapse_tool_media) → atomic commit to shared Context
+            ├─ Over turn count or Token budget: asynchronously trigger summarize_context() compression
+            └─ Preempted by new message (TurnPreempted): skip partial commit, sanitize tail & hand completed steps to next turn
 ```
 
-**High-Availability Fallback**: When the primary model API returns an error, `ChatBasics._request_model_with_fallback_` in `chat.py` (shared by `GroupChat` / `PrivateChat`) iterates through the `config.model.standby_model` list. For each standby model it reads `visual_sense` / `audio_sense` / `video_sense` and rebuilds the incremental prompt for that model's capabilities (live group messages + current message; rebuilt only when the increment contains media, cached per capability triple). Persisted history is not rebuilt: `chat.py` strips multimodal parts the target model does not support (replacing them with placeholder text) when building the request. Unknown standby suppliers/models are skipped instead of aborting the fallback loop.
-
-**Structured Output**: The model is instructed to return a JSON object (with an `actions` array), each item containing a `decision` field (`speak` / `update` / `silence`), making response behavior fully controllable and extensible.
+**Key Engineering Highlights**:
+- **Step-by-Step Action Dispatch**: Instead of staying silent until a multi-tool chain finishes, ATRI parses and dispatches `actions` JSON on every `StepSummary` right before tool execution (e.g., saying *"Let me run that script for you"* first, then executing `run_python_code`), falling back to a merged-forward message at the end only if zero valid JSON actions occurred across the entire run.
+- **Soft Preemption & Lossless Inheritance**: When a follow-up message arrives for the same context, the running turn is given an 8-second grace period (`PREEMPT_GRACE_SECONDS`) to exit cleanly at Checkpoint A or B rather than being abruptly cancelled mid-tool. `sanitize_tool_messages(drop_partial_tail=True)` drops any incomplete tail while passing **raw multimodal inputs + completed tool call steps** straight into the next turn; meanwhile `ChatTurnManager.is_current(handle)` acts as an **Epoch send-gate** blocking stale turns from sending late messages.
+- **Clean Stream Retry & Resume-on-Fallback**:
+  - *Stream interruptions*: Mid-stream disconnects discard partial text and partial `tool_calls` and retry the step cleanly (up to 3 times) so broken prefixes never pollute context.
+  - *Standby model continuation*: If retries are exhausted (`LLMSRequestFailed` with snapshot), `_request_model_with_fallback_` switches through `config.model.standby_model` **resuming right after already-completed tool steps**, while stripping or rebuilding multimodal inputs based on each standby model's `visual_sense` / `audio_sense` / `video_sense`.
 
 ---
 
 ### 💾 Memory System Design
 
-The memory system consists of two layers: **short-term context cache** and **long-term vector memory**.
+Memory is split into a **short-term sliding context (`ChatManager`)** and **long-term hybrid vector memory (`MemorySystem` + PostgreSQL)**:
 
-#### Short-term Context (ChatManager)
-- Each group/user maintains a sliding message window `Context`, directly embedded into each request's `messages` list.
-- When the context exceeds the token limit, `MemorySystem.summarize_context()` triggers LLM-based compression of older messages. The compressed summary is inserted as an `assistant` role message at the head of the context.
+#### Short-Term Context: Dual-Threshold Token Budget & Multimodal Folding
+- **Turn Count + Token Budget Compression**: Each group or user holds a `ChatContext` bounded by both turn limits (`ai_max_record` / `private_max_record`, `-1` for token-only) and token budgets (`max_context_tokens`, default 256k, reserving `max_output_tokens`, default 32k). Exceeding either threshold triggers `MemorySystem.summarize_context()` to compress older turns into a summary header.
+- **Media Quotas & Tool-Media Folding**: Historical raw media is capped by `history_image_limit` / `history_audio_limit` / `history_video_limit` (excess items or non-multimodal models fall back to cached `MediaProcessor` text descriptions / placeholders). Media returned by tools (such as `read_multimodal_content`) is visible during the active turn and automatically folded into text placeholders by `collapse_tool_media()` when committed to shared history.
 
-#### Long-term Vector Memory (MemorySystem + pgvector)
+#### Long-Term Vector Memory: Merge-Decision Extraction & Hybrid Recall
+
+Rather than blindly appending duplicate or contradictory facts, group memory extraction runs a **Recall Candidates → LLM Merge Decision → Batch Write/Update** pipeline (`extract_stored_group_message_advanced`):
 
 ```
-After chat ends
+Conversation / Group Message Window
       │
       ▼
-MemorySystem.extract_stored_group_message()
+① Initial LLM Fact Extraction (PURE_GROUP_FACT_RETRIEVAL_PROMPT / FACT_RETRIEVAL_PROMPT)
+      │  Produces candidate items: per-user events + group_topic (with category / importance / credibility / timestamp)
+      ▼
+② Per-Item Hybrid Recall of Similar Existing Memories (MemoryRetriever.hybrid_recall, Top-5 candidates)
       │
-      ├─ LLM Information Extraction (PURE_GROUP_FACT_RETRIEVAL_PROMPT)
-      │     └─ Output: structured JSON — per-user events + group topics
+      ▼
+③ LLM Conflict & Merge Decision (GROUP_MEMORY_DECISION_PROMPT)
+      ├─ "add"       → Brand-new fact; insert new memory row
+      ├─ "update"    → Complements/extends an existing memory; merge text & weights
+      ├─ "overwrite" → State changed / old fact outdated; replace target memory_id
+      └─ "skip"      → Duplicate or low-value noise; discard
       │
-      ├─ RAGManager.calculate_embedding()   Text → 1024-dim vector
-      │
-      └─ MemoryVectorStore.batch_add_memories()  Write to PostgreSQL atri_memory table
+      ▼
+④ RAGManager.calculate_embedding() (1024-dim) ──► Batch insert / update in PostgreSQL atri_memory
 ```
 
-**Memory Categories (MemoryCategory)**:
+**8 Memory Categories (`MemoryCategory`) & Half-Lives**:
 
 | Category | Meaning | Half-life |
 |----------|---------|-----------|
-| `preference` | User preferences | 90 days |
-| `fact` | Factual memory (default) | 90 days |
-| `experience` | Experiential memory | 60 days |
-| `emotion` | Emotional memory | 30 days |
-| `group_topic` | Group chat topics | 7 days |
-| `knowledge` | General knowledge | ~10 years |
-| `domain` | Domain expertise | ~10 years |
-| `guideline` | Behavioral guidelines | ~10 years |
+| `preference` | User preferences & habits | 90 days |
+| `fact` | Objective factual memory (default) | 90 days |
+| `experience` | Personal experiences & events | 60 days |
+| `emotion` | Emotional states & attitudes | 30 days |
+| `group_topic` | Recent group topics / memes | 7 days |
+| `knowledge` | General knowledge entries | ~10 years |
+| `domain` | Domain-specific expertise | ~10 years |
+| `guideline` | Behavioral guidelines & rules | ~10 years |
 
-**Hybrid Recall**: A single CTE-based SQL query performs both **vector retrieval** (pgvector cosine distance) and **full-text retrieval** (pgroonga), then fuses results via RRF (Reciprocal Rank Fusion), with final ranking by importance, access frequency, and time decay. Retrieval columns are indexed, keeping memory queries fast as data grows.
+**Hybrid Recall (`hybrid_recall`)**: A single CTE SQL query executes **pgvector HNSW cosine distance search** and **pgroonga full-text search** (Top-40 each), fuses rankings via RRF (Reciprocal Rank Fusion), and adds importance, logarithmic access-frequency boost, and category-specific exponential time decay (with optional `min_importance` / `min_credibility` filters):
 
 ```
-Query text
+Query Text
     │
-    ├─ pgvector vector path     (cosine distance, top 40 candidates)
-    ├─ pgroonga full-text path  (full-text score, top 40 candidates)
+    ├─ pgvector vector path     (HNSW cosine distance, Top-40 candidates)
+    ├─ pgroonga full-text path  (multilingual full-text score, Top-40 candidates)
     │
-    └─ RRF fusion
-           + importance / 10.0     × weight
-           + ln(1 + access_count)  × weight
-           + EXP(-λ × age_days)    × time decay (λ varies by category)
+    └─ RRF Rank Fusion
+           + importance / 10.0     × importance weight
+           + ln(1 + access_count)  × access frequency weight
+           + EXP(-λ × age_days)    × time decay (λ derived from category half-life)
            │
-           └─► Return Top-N memories
+           └─► Return Top-N relevant memories (optionally re-scored by Reranker)
 ```
 
-**Memory Auto-Update & Evolution (Memory Consolidator)**:
-The system not only supports writing and extraction, but also maintains fragmented pieces and resolves conflicting information continuously:
+**Scheduled Clustering Defragmentation (`MemoryConsolidator`)**:
+Alongside write-time merge decisions, a 24-hour background maintenance task is registered automatically at startup (and exposed manually via `cleanup_expired_memories()` / `consolidate_memories()`):
 
 ```
-Periodic maintenance / New memory extraction
+24h Scheduled Maintenance / Manual Trigger
       │
-      ▼
-Conflict Detection & Clustering (Cluster Utils)
+      ├─① Expiry Sweep: purge stale group topics & low-weight fragments past their category half-life
       │
-      ├─ Similarity graph construction (pgvector-based high-similarity edges)
-      ├─ Connected component clustering (group similar memories by user)
-      │
-      └─ Sequential safe processing
-             ├─ LLM content merging (resolve conflicts / expand information)
-             ├─ update_memory (inherit highest weights, update vectors)
-             └─ batch_delete (remove redundant fragments)
+      └─② Connected-Graph Clustering (Cluster Utils)
+             ├─ Query high-similarity pgvector edges to form same-user, same-category connected clusters
+             └─ Sequentially merge conflicting/redundant fragments via LLM → update primary vector & max weights → batch-delete redundant nodes
 ```
 
-- **Dynamic Memory Updates**: Beyond simple appending, when newly extracted memories conflict with or extend existing ones, the system invokes LLM to update content and attributes, breaking the append-only limitation.
-- **Background Defragmentation**: A scheduled maintenance task clusters recently active, highly similar memories using connected graph analysis, then safely merges and deduplicates them via LLM, preventing redundant information buildup; the facade also exposes `cleanup_expired_memories()` / `consolidate_memories()` for manual maintenance.
-- **Dynamic Cleanup**: Based on memory categories and their distinct half-life configurations, expired memories are automatically purged on schedule — highly active group topics and daily scattered memories lose relevance naturally.
-
-**User Profiles (UserSystem)**: A JSON profile document (name, relationship, personality, recent topics, style preferences, etc.) is maintained for each user and embedded into every conversation prompt, ensuring the bot's attitude toward the same user remains consistent. Profiles are automatically updated by the LLM after each conversation.
+**User Profiles (`UserSystem`)**: Stored separately from episodic memories, a structured JSON profile (preferred name, relationship, personality traits, recent topics, interaction style) is maintained per user, injected into system prompts, and updated live whenever the model emits an `"update"` decision.
 
 ---
 
-## 🤝  Contributing
+## 🤝 Contributing
 
 You are very welcome to contribute to this project! Whether it's reporting bugs, fixing code, or suggesting new features.
 Let's make ATRI smarter and cuter together!
