@@ -36,15 +36,85 @@ class MCPClient:
         self.tools: list["MCPTool"] = []  # 从服务器获取的工具列表（MCPTool 实例）
         self.server_errlogs: List[str] = []  # 服务器错误日志
 
-        # 重连支持
+        # 重连支持：每个连接会话由专属后台 Task 持有 AsyncExitStack，确保进栈与退栈始终在同一 Task 内
         self._mcp_server_config: dict | None = None  # 保存原始配置用于重连
         self._server_name: str | None = None  # 服务名称
         self._reconnect_lock = asyncio.Lock()  # 重连互斥锁
         self._reconnecting: bool = False  # 重连状态标记
-        self._old_exit_stacks: list[AsyncExitStack] = []  # 旧 exit_stack 延迟清理
+        self._holder_task: asyncio.Task | None = None
+        self._holder_stop: asyncio.Event | None = None
+
+    async def _open_session_in_stack(self, stack: AsyncExitStack, mcp_server_config: dict) -> mcp.ClientSession:
+        """在给定的 AsyncExitStack 内建立传输层与 ClientSession"""
+        cfg = mcp_server_config.copy()
+        if cfg.get("mcpServers"):
+            cfg = dict(cfg["mcpServers"][next(iter(cfg["mcpServers"]))])
+        else:
+            cfg = dict(cfg)
+        cfg.pop("active", None)
+
+        if "url" in cfg:
+            is_sse = cfg.get("transport") != "streamable_http"
+            if is_sse:
+                streams = await stack.enter_async_context(
+                    sse_client(
+                        url=cfg["url"],
+                        headers=cfg.get("headers", {}),
+                        timeout=cfg.get("timeout", 5),
+                        sse_read_timeout=cfg.get("sse_read_timeout", 60 * 5),
+                    )
+                )
+                session = await stack.enter_async_context(mcp.ClientSession(*streams))
+            else:
+                timeout = timedelta(seconds=cfg.get("timeout", 30))
+                sse_read_timeout = timedelta(seconds=cfg.get("sse_read_timeout", 60 * 5))
+                http_client = await stack.enter_async_context(
+                    create_mcp_http_client(
+                        headers=cfg.get("headers", {}),
+                        timeout=httpx2.Timeout(
+                            timeout.total_seconds(),
+                            read=sse_read_timeout.total_seconds(),
+                        ),
+                    )
+                )
+                read_s, write_s, _ = await stack.enter_async_context(
+                    streamable_http_client(
+                        url=cfg["url"],
+                        http_client=http_client,
+                        terminate_on_close=cfg.get("terminate_on_close", True),
+                    )
+                )
+                session = await stack.enter_async_context(
+                    mcp.ClientSession(read_stream=read_s, write_stream=write_s)
+                )
+        else:
+            server_params = mcp.StdioServerParameters(**cfg)
+            stdio_transport = await stack.enter_async_context(mcp.stdio_client(server_params))
+            session = await stack.enter_async_context(mcp.ClientSession(*stdio_transport))
+
+        await session.initialize()
+        return session
+
+    async def _stop_holder(self) -> None:
+        """通知当前会话持有 Task 在其自身协程内退栈关闭"""
+        stop_ev, task = self._holder_stop, self._holder_task
+        self._holder_stop = None
+        self._holder_task = None
+        self.session = None
+        if stop_ev is not None:
+            stop_ev.set()
+        if task is not None and not task.done():
+            if task is asyncio.current_task():
+                return
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=8.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
 
     async def connect_to_server(self, mcp_server_config: dict, name: str | None = None):
-        """连接到 MCP 服务器
+        """连接到 MCP 服务器（由专属后台 Task 持有上下文栈，彻底隔离 AnyIO Task 亲和性）
 
         如果 `url` 参数存在：
             1. 当 transport 指定为 `streamable_http` 时，使用 Streamable HTTP 连接方式
@@ -55,79 +125,43 @@ class MCPClient:
             mcp_server_config (dict): 服务器配置json
             name: MCP 服务名称，用于日志和重连标识
         """
-        # 保存配置用于重连
         self._mcp_server_config = mcp_server_config
         if name is not None:
             self._server_name = name
 
-        cfg = mcp_server_config.copy()
-        if cfg.get("mcpServers"):
-            cfg = dict(cfg["mcpServers"][next(iter(cfg["mcpServers"]))])
-        else:
-            cfg = dict(cfg)
-        cfg.pop("active", None)
+        await self._stop_holder()
 
-        if "url" in cfg:
-            is_sse = True
-            if cfg.get("transport") == "streamable_http":
-                is_sse = False
-            if is_sse:
+        ready_fut: asyncio.Future[mcp.ClientSession] = asyncio.get_running_loop().create_future()
+        stop_ev = asyncio.Event()
 
-                self._streams_context = sse_client(
-                    url=cfg["url"],
-                    headers=cfg.get("headers", {}),
-                    timeout=cfg.get("timeout", 5),
-                    sse_read_timeout=cfg.get("sse_read_timeout", 60 * 5),
-                )
-                streams = await self._streams_context.__aenter__()
+        async def _session_holder() -> None:
+            stack = AsyncExitStack()
+            self.exit_stack = stack
+            try:
+                session = await self._open_session_in_stack(stack, mcp_server_config)
+                if not ready_fut.done():
+                    ready_fut.set_result(session)
+                    await stop_ev.wait()
+            except BaseException as exc:
+                if not ready_fut.done():
+                    ready_fut.set_exception(exc)
+            finally:
+                try:
+                    await stack.aclose()
+                except Exception as close_err:
+                    self.log.debug(f"关闭 exit_stack 时出错: {close_err}")
 
-                self.session = await self.exit_stack.enter_async_context(
-                    mcp.ClientSession(*streams)
-                )
-            else:
-                timeout = timedelta(seconds=cfg.get("timeout", 30))
-                sse_read_timeout = timedelta(
-                    seconds=cfg.get("sse_read_timeout", 60 * 5)
-                )
-                http_client = await self.exit_stack.enter_async_context(
-                    create_mcp_http_client(
-                        headers=cfg.get("headers", {}),
-                        timeout=httpx2.Timeout(
-                            timeout.total_seconds(),
-                            read=sse_read_timeout.total_seconds(),
-                        ),
-                    )
-                )
-
-                self._streams_context = streamable_http_client(
-                    url=cfg["url"],
-                    http_client=http_client,
-                    terminate_on_close=cfg.get("terminate_on_close", True),
-                )
-                read_s, write_s, _ = await self.exit_stack.enter_async_context(
-                    self._streams_context
-                )
-
-                self.session = await self.exit_stack.enter_async_context(
-                    mcp.ClientSession(read_stream=read_s, write_stream=write_s)
-                )
-
-        else:
-            server_params = mcp.StdioServerParameters(
-                **cfg,
-            )
-
-            stdio_transport = await self.exit_stack.enter_async_context(
-                mcp.stdio_client(
-                    server_params
-                ),
-            )
-
-            self.session = await self.exit_stack.enter_async_context(
-                mcp.ClientSession(*stdio_transport)
-            )
-
-        await self.session.initialize()
+        holder_task = asyncio.create_task(
+            _session_holder(),
+            name=f"mcp-holder-{self._server_name or self.name or 'unnamed'}",
+        )
+        self._holder_task = holder_task
+        self._holder_stop = stop_ev
+        try:
+            self.session = await ready_fut
+        except BaseException:
+            await self._stop_holder()
+            raise
 
     async def list_tools_and_save(self) -> mcp.ListToolsResult:
         """从服务器获取工具列表并保存到实例变量（MCPTool 实例）"""
@@ -166,16 +200,6 @@ class MCPClient:
             self._reconnecting = True
             try:
                 self.log.info(f"正在尝试重连至 MCP 服务器 {self._server_name}...")
-
-                # 保留旧 exit_stack 供延迟清理，避免影响其他任务上下文
-                if self.exit_stack:
-                    self._old_exit_stacks.append(self.exit_stack)
-
-                # 置空旧会话
-                self.session = None
-
-                # 创建新 exit_stack 并重连
-                self.exit_stack = AsyncExitStack()
                 await self.connect_to_server(self._mcp_server_config, self._server_name)
                 await self.list_tools_and_save()
 
@@ -229,13 +253,8 @@ class MCPClient:
         return await _call_with_retry()
 
     async def cleanup(self):
-        """清理所有异步资源，包括重连过程中保留的旧 exit_stack"""
-        try:
-            await self.exit_stack.aclose()
-        except Exception as e:
-            self.log.debug(f"关闭当前 exit_stack 时出错: {e}")
-        # 旧 exit_stack 交给 GC 处理，仅清空引用
-        self._old_exit_stacks.clear()
+        """通知会话持有任务在其自身协程内安全退栈并释放子进程/连接"""
+        await self._stop_holder()
 
 
 class ToolManager(ServiceBase):
@@ -259,6 +278,8 @@ class ToolManager(ServiceBase):
         """MCP配置文件路径"""
         self._mcp_service_task: asyncio.Task | None = None
         """MCP 服务控制后台任务"""
+        self._client_tasks: Dict[str, asyncio.Task] = {}
+        """按服务名索引当前活跃的客户端 wrapper 任务"""
         self._wrapper_tasks: set[asyncio.Task] = set()
         """各客户端的初始化/终止 wrapper 任务，关闭时统一回收"""
         self._on_tools_changed: Callable[[str | None, List], None] | None = None
@@ -348,9 +369,37 @@ class ToolManager(ServiceBase):
 
     def _spawn_mcp_client_wrapper(self, name: str, cfg: dict, event: asyncio.Event) -> None:
         """创建客户端 wrapper 任务并登记，避免留下不受控的裸任务"""
+        self.mcp_client_event[name] = event
         task = asyncio.create_task(self._init_mcp_client_task_wrapper(name, cfg, event))
+        self._client_tasks[name] = task
         self._wrapper_tasks.add(task)
-        task.add_done_callback(self._wrapper_tasks.discard)
+
+        def _on_done(done_task: asyncio.Task) -> None:
+            self._wrapper_tasks.discard(done_task)
+            if self._client_tasks.get(name) is done_task:
+                self._client_tasks.pop(name, None)
+
+        task.add_done_callback(_on_done)
+
+    async def _stop_mcp_client_task(self, name: str) -> None:
+        """通知指定客户端 wrapper 退出，并在其自身 Task 内完成退栈清理"""
+        event = self.mcp_client_event.pop(name, None)
+        if event is not None:
+            event.set()
+        old_task = self._client_tasks.get(name)
+        if old_task is None or old_task.done():
+            if name in self.mcp_client_dict:
+                await self._terminate_mcp_client(name)
+            return
+
+        done, pending = await asyncio.wait({old_task}, timeout=self._CLEANUP_TIMEOUT)
+        if pending:
+            self.log.warning(
+                f"等待旧 MCP 客户端 {name} 退出超时({self._CLEANUP_TIMEOUT}s)，强制取消"
+            )
+            old_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await old_task
 
     @staticmethod
     def _drain_task_result(task: asyncio.Task) -> None:
@@ -419,9 +468,7 @@ class ToolManager(ServiceBase):
             if cfg.get("active", True) or name in extra:
                 if name in self.mcp_client_event or name in self.mcp_client_dict:
                     continue
-                event = asyncio.Event()
-                self._spawn_mcp_client_wrapper(name, cfg, event)
-                self.mcp_client_event[name] = event
+                self._spawn_mcp_client_wrapper(name, cfg, asyncio.Event())
 
         for name in extra:
             if name not in mcp_server_json_obj:
@@ -445,50 +492,59 @@ class ToolManager(ServiceBase):
             if data["type"] == "init":
                 if "name" in data:
                     name = data["name"]
-                    if name not in self.mcp_client_event:
-                        event = asyncio.Event()
-                        self._spawn_mcp_client_wrapper(name, data["cfg"], event)
-                        self.mcp_client_event[name] = event
+                    await self._stop_mcp_client_task(name)
+                    self._spawn_mcp_client_wrapper(name, data["cfg"], asyncio.Event())
                 else:
                     await self._init_mcp_clients(set(data.get("extra_servers") or ()))
             elif data["type"] == "terminate":
                 if "name" in data:
                     if data["name"] in self.mcp_client_event:
-                        self.mcp_client_event[data["name"]].set()
-                        self.mcp_client_event.pop(data["name"], None)
+                        self.mcp_client_event.pop(data["name"]).set()
                 else:
-                    for name in self.mcp_client_dict.keys():
-                        if name in self.mcp_client_event:
-                            self.mcp_client_event[name].set()
-                            self.mcp_client_event.pop(name, None)
+                    for name in list(self.mcp_client_event.keys()):
+                        self.mcp_client_event.pop(name).set()
 
     async def _init_mcp_client_task_wrapper(
         self, name: str, cfg: dict, event: asyncio.Event
     ) -> None:
-        """初始化 MCP 客户端的包装函数，用于捕获异常"""
+        """单个 MCP 客户端的独占生命周期任务（在同一 Task 内完成进栈与退栈）"""
+        client = await self._init_mcp_client(name, cfg, stop_event=event)
+        if client is None:
+            if self.mcp_client_event.get(name) is event:
+                self.mcp_client_event.pop(name, None)
+            return
         try:
-            await self._init_mcp_client(name, cfg)
             await event.wait()
             self.log.info(f"收到 MCP 客户端 {name} 终止信号")
-            await self._terminate_mcp_client(name)
-        except Exception as e:
-            import traceback
+        finally:
+            if self.mcp_client_event.get(name) is event:
+                self.mcp_client_event.pop(name, None)
+            await self._terminate_mcp_client(name, client=client)
 
-            traceback.print_exc()
-            self.log.error(f"初始化 MCP 客户端 {name} 失败: {e}")
-
-    async def _init_mcp_client(self, name: str, config: dict) -> None:
+    async def _init_mcp_client(
+        self,
+        name: str,
+        config: dict,
+        stop_event: asyncio.Event | None = None,
+    ) -> MCPClient | None:
         """初始化单个MCP客户端"""
-        try:
-            # 先清理之前的客户端，如果存在
-            if name in self.mcp_client_dict:
-                await self._terminate_mcp_client(name)
+        if name in self.mcp_client_dict:
+            await self._terminate_mcp_client(name)
 
-            mcp_client = MCPClient()
-            mcp_client.name = name
-            self.mcp_client_dict[name] = mcp_client
-            await mcp_client.connect_to_server(config)
+        mcp_client = MCPClient()
+        mcp_client.name = name
+        try:
+            await mcp_client.connect_to_server(config, name=name)
+            if stop_event is not None and stop_event.is_set():
+                await mcp_client.cleanup()
+                return None
+
             tools_res = await mcp_client.list_tools_and_save()
+            if stop_event is not None and stop_event.is_set():
+                await mcp_client.cleanup()
+                return None
+
+            self.mcp_client_dict[name] = mcp_client
             tool_names = [tool.name for tool in tools_res.tools]
 
             # 移除该MCP服务之前的工具（如有）
@@ -512,27 +568,28 @@ class ToolManager(ServiceBase):
 
             self.log.info(f"已连接 MCP 服务 {name}, Tools: {tool_names}")
             await self._notify_tools_changed(name)
-            return
+            return mcp_client
         except Exception as e:
-            import traceback
+            self.log.exception(f"初始化 MCP 客户端 {name} 失败: {e}")
+            await self._terminate_mcp_client(name, client=mcp_client)
+            return None
 
-            self.log.info(traceback.format_exc())
-            self.log.error(f"初始化 MCP 客户端 {name} 失败: {e}")
-            # 发生错误时确保客户端被清理
-            if name in self.mcp_client_dict:
-                await self._terminate_mcp_client(name)
+    async def _terminate_mcp_client(
+        self, name: str, client: MCPClient | None = None
+    ) -> None:
+        """关闭并清理MCP客户端"""
+        current = self.mcp_client_dict.get(name)
+        target = client or current
+        if target is None:
             return
 
-    async def _terminate_mcp_client(self, name: str) -> None:
-        """关闭并清理MCP客户端"""
-        if name in self.mcp_client_dict:
-            try:
-                # 关闭MCP连接
-                await self.mcp_client_dict[name].cleanup()
-                del self.mcp_client_dict[name]
-            except Exception as e:
-                self.log.info(f"清空 MCP 客户端资源 {name}: {e}。")
-            # 移除关联的 FunctionTool
+        is_registered = current is target
+        if is_registered:
+            self.mcp_client_dict.pop(name, None)
+
+        await target.cleanup()
+
+        if is_registered:
             self._mcp_func_list = [
                 f
                 for f in self._mcp_func_list

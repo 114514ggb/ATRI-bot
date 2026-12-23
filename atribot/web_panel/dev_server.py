@@ -108,7 +108,23 @@ def _prepare_files() -> Path:
         ]
     }
     (tmp / "supplier_config.json").write_text(json.dumps(supplier, ensure_ascii=False, indent=4), encoding="utf-8")
-    (tmp / "mcp_server.json").write_text(json.dumps({"mcpServers": {}}, ensure_ascii=False, indent=4), encoding="utf-8")
+    mcp_sample = {
+        "mcpServers": {
+            "weather": {
+                "command": "uvx",
+                "args": ["mcp-server-weather"],
+                "env": {"WEATHER_API_KEY": "dev-secret-key"},
+                "active": True,
+            },
+            "remote-fetch": {
+                "url": "http://127.0.0.1:8090/sse",
+                "transport": "sse",
+                "headers": {"Authorization": "Bearer dev-token"},
+                "active": False,
+            },
+        }
+    }
+    (tmp / "mcp_server.json").write_text(json.dumps(mcp_sample, ensure_ascii=False, indent=4), encoding="utf-8")
 
     # 品牌图：把项目 assets 下的 ATRI-bot 图带进开发环境，/api/panel/logo（登录页/侧栏/聊天页头像）可预览真实图片
     for cand in ("ATRI-bot.png", "ATRI-bot.jpg", "ATRI-bot.jpeg", "ATRI-bot.webp", "ATRI-bot.gif"):

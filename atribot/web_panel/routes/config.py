@@ -69,10 +69,14 @@ def mask_secrets(kind: str, data: dict) -> dict:
                 item["api_key"] = [_KEEP_SENTINEL] if isinstance(item["api_key"], list) else _KEEP_SENTINEL
     elif kind == "mcp":
         for server in (data.get("mcpServers") or {}).values():
-            if isinstance(server, dict) and isinstance(server.get("env"), dict):
-                for env_key, value in list(server["env"].items()):
-                    if value:
-                        server["env"][env_key] = _KEEP_SENTINEL
+            if not isinstance(server, dict):
+                continue
+            for secret_map_key in ("env", "headers"):
+                secret_map = server.get(secret_map_key)
+                if isinstance(secret_map, dict):
+                    for map_key, value in list(secret_map.items()):
+                        if value:
+                            secret_map[map_key] = _KEEP_SENTINEL
     return data
 
 
@@ -128,16 +132,30 @@ def restore_secrets(kind: str, new: dict, old: dict) -> None:
     elif kind == "mcp":
         old_servers = old.get("mcpServers") or {}
         for name, server in (new.get("mcpServers") or {}).items():
-            if not isinstance(server, dict) or not isinstance(server.get("env"), dict):
+            if not isinstance(server, dict):
                 continue
+            lookup_name = server.pop("__prev_name__", None)
             old_server = old_servers.get(name)
-            old_env = old_server.get("env") if isinstance(old_server, dict) and isinstance(old_server.get("env"), dict) else {}
-            for env_key, value in list(server["env"].items()):
-                if value != _KEEP_SENTINEL:
+            if not isinstance(old_server, dict) and isinstance(lookup_name, str) and lookup_name in old_servers:
+                old_server = old_servers.get(lookup_name)
+            for secret_map_key in ("env", "headers"):
+                secret_map = server.get(secret_map_key)
+                if not isinstance(secret_map, dict):
                     continue
-                if not old_env.get(env_key):
-                    raise HTTPException(400, f"mcpServers.{name}.env.{env_key} 是占位符但没有可还原的旧值,请填写真实值")
-                server["env"][env_key] = old_env[env_key]
+                old_map = (
+                    old_server.get(secret_map_key)
+                    if isinstance(old_server, dict) and isinstance(old_server.get(secret_map_key), dict)
+                    else {}
+                )
+                for map_key, value in list(secret_map.items()):
+                    if value != _KEEP_SENTINEL:
+                        continue
+                    if not old_map.get(map_key):
+                        raise HTTPException(
+                            400,
+                            f"mcpServers.{name}.{secret_map_key}.{map_key} 是占位符但没有可还原的旧值,请填写真实值",
+                        )
+                    secret_map[map_key] = old_map[map_key]
 
 
 def mask_text(kind: str, content: str, valid: bool) -> tuple:
@@ -596,25 +614,228 @@ async def api_save_supplier_config(body: ConfigBody, _: None = Depends(_auth)) -
     return {"status": "ok", "needs_restart": True, "backup": str(backup)}
 
 
+def _validate_mcp_config(data: dict) -> None:
+    """校验 mcp_server.json 结构"""
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        raise HTTPException(status_code=400, detail="mcpServers 必须是对象")
+
+    errors: List[str] = []
+    for name, server in servers.items():
+        if not isinstance(name, str) or not name.strip():
+            errors.append("mcpServers 的服务名必须是非空字符串")
+            continue
+        if not isinstance(server, dict):
+            errors.append(f"mcpServers.{name} 必须是对象")
+            continue
+
+        active = server.get("active", True)
+        if not isinstance(active, bool):
+            errors.append(f"mcpServers.{name}.active 必须是布尔值")
+
+        has_url = "url" in server
+        has_command = "command" in server
+        if not has_url and not has_command:
+            errors.append(f"mcpServers.{name} 必须配置 command（本地进程）或 url（远程服务）")
+            continue
+
+        if has_url:
+            url = server.get("url")
+            if not isinstance(url, str):
+                errors.append(f"mcpServers.{name}.url 必须是字符串")
+            elif active is not False:
+                if not url.strip():
+                    errors.append(f"mcpServers.{name} 已启用，url 不能为空")
+                elif not url.strip().lower().startswith(("http://", "https://")):
+                    errors.append(f"mcpServers.{name}.url 必须是 http:// 或 https:// 开头")
+
+            transport = server.get("transport")
+            if transport is not None and transport not in ("sse", "streamable_http"):
+                errors.append(f"mcpServers.{name}.transport 必须是 sse 或 streamable_http")
+
+            headers = server.get("headers")
+            if headers is not None:
+                if not isinstance(headers, dict):
+                    errors.append(f"mcpServers.{name}.headers 必须是对象")
+                else:
+                    for hk, hv in headers.items():
+                        if not isinstance(hk, str) or not hk.strip() or not isinstance(hv, str):
+                            errors.append(f"mcpServers.{name}.headers 的键值都必须是字符串")
+                            break
+
+            for tfield in ("timeout", "sse_read_timeout"):
+                tval = server.get(tfield)
+                if tval is not None and (
+                    isinstance(tval, bool) or not isinstance(tval, (int, float)) or tval <= 0
+                ):
+                    errors.append(f"mcpServers.{name}.{tfield} 必须是大于 0 的数字")
+        else:
+            cmd = server.get("command")
+            if not isinstance(cmd, str) or not cmd.strip():
+                errors.append(f"mcpServers.{name}.command 必须是非空字符串")
+
+            args = server.get("args")
+            if args is not None and (
+                not isinstance(args, list) or not all(isinstance(a, str) for a in args)
+            ):
+                errors.append(f"mcpServers.{name}.args 必须是字符串数组")
+
+            cwd = server.get("cwd")
+            if cwd is not None and not isinstance(cwd, str):
+                errors.append(f"mcpServers.{name}.cwd 必须是字符串")
+
+            env = server.get("env")
+            if env is not None:
+                if not isinstance(env, dict):
+                    errors.append(f"mcpServers.{name}.env 必须是对象")
+                else:
+                    for ek, ev in env.items():
+                        if not isinstance(ek, str) or not ek.strip() or not isinstance(ev, str):
+                            errors.append(f"mcpServers.{name}.env 的键值都必须是字符串")
+                            break
+
+    if errors:
+        raise HTTPException(status_code=400, detail="; ".join(errors))
+
+
+def _mcp_manager():
+    """惰性获取运行中的 ToolManager（服务名 MCP）；未启动或独立面板时返回 None"""
+    from atribot.core.service_container import container
+
+    if not container.exists("MCP"):
+        return None
+    try:
+        return container.get("MCP")
+    except Exception:
+        return None
+
+
+def _preset_mcp_servers() -> List[str]:
+    """提取当前 config.tool_presets 中显式引用的 MCP 服务名"""
+    from atribot.LLMchat.MCP.mcp_tool_manager import ToolManager
+
+    try:
+        presets = (_cfg()._raw_config or {}).get("tool_presets")
+        return sorted(ToolManager.collect_preset_mcp_servers(presets))
+    except Exception:
+        return []
+
+
+def _mcp_runtime_snapshot() -> Dict[str, Any]:
+    """从 ToolManager 现有字段直接汇总各 MCP 服务连接状态与已发现工具"""
+    mgr = _mcp_manager()
+    referenced = _preset_mcp_servers()
+    if mgr is None:
+        return {"available": False, "preset_referenced": referenced, "servers": {}}
+    try:
+        tools_by_server: Dict[str, List[str]] = {}
+        for tool in mgr.get_mcp_func_tools():
+            srv = getattr(tool, "mcp_server_name", None)
+            if srv:
+                tools_by_server.setdefault(srv, []).append(tool.name)
+
+        servers: Dict[str, Dict[str, Any]] = {}
+        all_names = set(mgr.mcp_client_dict.keys()) | set(mgr.mcp_client_event.keys())
+        for name in sorted(all_names):
+            client = mgr.mcp_client_dict.get(name)
+            tools = tools_by_server.get(name, [])
+            if client is not None and getattr(client, "session", None) is not None:
+                state = "running"
+            elif name in mgr.mcp_client_event:
+                state = "connecting"
+            else:
+                state = "stopped"
+            servers[name] = {"state": state, "tool_count": len(tools), "tools": tools}
+    except Exception as exc:
+        log.warning("读取 MCP 运行时状态失败: %s", exc)
+        servers = {}
+    return {"available": True, "preset_referenced": referenced, "servers": servers}
+
+
+def _strip_active(cfg: Any) -> dict:
+    out = dict(cfg) if isinstance(cfg, dict) else {}
+    out.pop("active", None)
+    return out
+
+
+def _sync_mcp_servers(before_data: dict, after_data: dict) -> bool:
+    """对比保存前后的 mcpServers，直接向 ToolManager.mcp_service_queue 投递 init / terminate"""
+    mgr = _mcp_manager()
+    if mgr is None or not hasattr(mgr, "mcp_service_queue"):
+        return False
+    try:
+        extra = set(_preset_mcp_servers())
+        before_servers = before_data.get("mcpServers") if isinstance(before_data, dict) else {}
+        after_servers = after_data.get("mcpServers") if isinstance(after_data, dict) else {}
+        before_servers = before_servers if isinstance(before_servers, dict) else {}
+        after_servers = after_servers if isinstance(after_servers, dict) else {}
+
+        desired = {
+            name: cfg
+            for name, cfg in after_servers.items()
+            if isinstance(cfg, dict) and (cfg.get("active", True) or name in extra)
+        }
+        running = set(mgr.mcp_client_event.keys()) | set(mgr.mcp_client_dict.keys())
+
+        for name in sorted(running - set(desired.keys())):
+            mgr.mcp_service_queue.put_nowait({"type": "terminate", "name": name})
+
+        for name, cfg in desired.items():
+            old_cfg = before_servers.get(name)
+            if name not in running or _strip_active(old_cfg) != _strip_active(cfg):
+                mgr.mcp_service_queue.put_nowait({"type": "init", "name": name, "cfg": cfg})
+        return True
+    except Exception as exc:
+        log.warning("MCP 配置热同步投递失败（重启后生效): %s", exc)
+        return False
+
+
 @router.get("/api/mcp_config")
 async def api_get_mcp_config(_: None = Depends(_auth)) -> Dict[str, Any]:
     path = _cfg().file_path.mcp_config
+    runtime = _mcp_runtime_snapshot()
     if not path.exists():
-        return {"content": "{\n    \"mcpServers\": {}\n}\n", "path": str(path), "valid": True, "exists": False, "masked": False}
+        return {
+            "content": "{\n  \"mcpServers\": {}\n}\n",
+            "path": str(path),
+            "valid": True,
+            "exists": False,
+            "masked": False,
+            "runtime": runtime,
+        }
     content, valid = _read_config_text(path)
     content, masked = mask_text("mcp", content, valid)
-    return {"content": content, "path": str(path), "valid": valid, "exists": True, "masked": masked}
+    return {
+        "content": content,
+        "path": str(path),
+        "valid": valid,
+        "exists": True,
+        "masked": masked,
+        "runtime": runtime,
+    }
 
 
 @router.post("/api/mcp_config")
 async def api_save_mcp_config(body: ConfigBody, _: None = Depends(_auth)) -> Dict[str, Any]:
     path = _cfg().file_path.mcp_config
+    before_mcp = _current_json(path)
     parsed = _parse_json_or_400(body.content)
     if _mask_secrets_enabled():
-        restore_secrets("mcp", parsed, _current_json(path))
+        restore_secrets("mcp", parsed, before_mcp)
+    else:
+        for server in (parsed.get("mcpServers") or {}).values():
+            if isinstance(server, dict):
+                server.pop("__prev_name__", None)
+    _validate_mcp_config(parsed)
     backup = _backup_file(path)
     _write_json(path, parsed)
-    return {"status": "ok", "needs_restart": True, "backup": str(backup)}
+    reloaded = _sync_mcp_servers(before_mcp, parsed)
+    return {
+        "status": "ok",
+        "needs_restart": not reloaded,
+        "hot_reloaded": reloaded,
+        "backup": str(backup),
+    }
 
 
 class RollbackBody(BaseModel):
@@ -640,15 +861,18 @@ async def api_config_rollback(body: RollbackBody, _: None = Depends(_auth)) -> D
     # 先取出当前内容,恢复备份后再把它写回 .bak,
     # 使 rollback 成为"当前 ↔ 备份"的切换,可以再次回滚撤销
     before = dict(cfg._raw_config)
+    before_mcp = _current_json(path) if body.target == "mcp" else {}
     previous = path.read_text(encoding="utf-8") if path.exists() else None
     shutil.copy2(backup, path)
     if previous is not None:
         backup.write_text(previous, encoding="utf-8")
     hot_reloaded = _hot_reload_main_config(before) if body.target == "config" else []
+    mcp_reloaded = _sync_mcp_servers(before_mcp, _current_json(path)) if body.target == "mcp" else False
     return {
         "status": "ok",
         "restored_from": str(backup),
-        "needs_restart": True,
+        "needs_restart": not mcp_reloaded if body.target == "mcp" else True,
+        "mcp_reloaded": mcp_reloaded,
         "presets_reloaded": "tool_presets" in hot_reloaded and _has_tool_calls_service(),
         "hot_reloaded": hot_reloaded,
     }

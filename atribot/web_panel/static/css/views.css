@@ -2286,3 +2286,101 @@
 
 .term-input:disabled { opacity: 0.45; cursor: not-allowed; }
 .term-input:disabled + .term-hl { opacity: 0.45; }
+
+/* ---------- MCP 配置视图 ---------- */
+
+.mcp-summary-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+  font-size: 13px;
+}
+
+.mcp-summary-bar > svg {
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.mcp-card.is-inactive {
+  opacity: 0.78;
+}
+
+.mcp-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 0 2px;
+}
+
+.mcp-card-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mcp-card-title > svg {
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.mcp-name-input {
+  width: auto;
+  min-width: 180px;
+  max-width: 280px;
+  padding: 5px 10px;
+  font-size: 14.5px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+}
+
+.mcp-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.mcp-active-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.mcp-tools-preview {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 6px 0 14px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.mcp-add-bar {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
