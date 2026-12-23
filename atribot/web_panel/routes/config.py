@@ -150,21 +150,35 @@ def mask_text(kind: str, content: str, valid: bool) -> tuple:
     return json.dumps(mask_secrets(kind, parsed), ensure_ascii=False, indent=2), True
 
 
-def _name_list(key: str, group: str, raw: Any, errors: List[str]) -> List[str]:
-    """取某个分组的工具名列表：缺省视为空列表,非字符串数组则记错并返回空列表"""
+def _name_list(key: str, group: str, raw: Any, errors: List[str]) -> tuple[List[str], bool]:
+    """校验某个分组的条目列表，返回 (普通工具名列表, 是否有任何有效条目/非空 mcp 引用)"""
     if raw is None:
-        return []
-    if isinstance(raw, list) and all(isinstance(name, str) for name in raw):
-        return raw
-    errors.append(f"tool_presets.{key}.{group} 必须是字符串数组")
-    return []
+        return [], False
+    if not isinstance(raw, list):
+        errors.append(f"tool_presets.{key}.{group} 必须是列表")
+        return [], False
+
+    names: List[str] = []
+    has_content = False
+    for item in raw:
+        if isinstance(item, str):
+            names.append(item)
+            has_content = True
+        elif isinstance(item, dict) and set(item.keys()) == {"mcp"} and isinstance(item["mcp"], list) and all(isinstance(s, str) for s in item["mcp"]):
+            if any(s.strip() for s in item["mcp"]):
+                has_content = True
+        else:
+            errors.append(
+                f'tool_presets.{key}.{group} 的元素必须是工具名字符串或 {{"mcp": ["服务名", ...]}}'
+            )
+            return [], False
+    return names, has_content
 
 
 def _validate_tool_presets(data: dict) -> List[str]:
-    """校验 tool_presets：每项须为 null / 字符串数组 / {default,deferred},且 tool_search 与 deferred 成对
+    """校验 tool_presets：每项须为 null / 列表 / {default,deferred},且 tool_search 与 deferred 成对
 
-    与前端 components/tool-preset-editor.js 的 validatePresetPairing 规则一致,
-    兜住源码模式手改、聊天页保存等多条写入路径。
+    列表元素支持工具名字符串或 {"mcp": ["服务名", ...]}。
     """
     presets = data.get("tool_presets")
     if presets is None:
@@ -179,17 +193,17 @@ def _validate_tool_presets(data: dict) -> List[str]:
         if isinstance(value, list):  # 单列表 = 只有默认组
             value = {"default": value}
         elif not isinstance(value, dict):
-            errors.append(f"tool_presets.{key} 必须是 null、字符串数组或 {{default, deferred}} 对象")
+            errors.append(f"tool_presets.{key} 必须是 null、列表或 {{default, deferred}} 对象")
             continue
 
         unknown = [group for group in value if group not in ("default", "deferred")]
         if unknown:
             errors.append(f"tool_presets.{key} 含未知分组: {', '.join(sorted(unknown))}")
-        default = _name_list(key, "default", value.get("default"), errors)
-        deferred = _name_list(key, "deferred", value.get("deferred"), errors)
-        if _TOOL_SEARCH_NAME in default and not deferred:
+        default_names, _ = _name_list(key, "default", value.get("default"), errors)
+        _, has_deferred = _name_list(key, "deferred", value.get("deferred"), errors)
+        if _TOOL_SEARCH_NAME in default_names and not has_deferred:
             errors.append(f"tool_presets.{key}：default 含 tool_search 但 deferred 为空,没有可发现的内容")
-        elif _TOOL_SEARCH_NAME not in default and deferred:
+        elif _TOOL_SEARCH_NAME not in default_names and has_deferred:
             errors.append(f"tool_presets.{key}：配置了 deferred 但 default 缺少 tool_search,这些工具无法被模型发现")
     return errors
 

@@ -62,16 +62,62 @@ export function setPresetChangeHandler(handler) {
 
 /* ---------- 取值形态判定 ---------- */
 
+/* 拆分列表中的普通工具名字符串与 {"mcp": [...]} 条目 */
+function splitPresetEntries(list) {
+  const tools = [];
+  const mcp = [];
+  let hasMcpObj = false;
+  if (!Array.isArray(list)) return { tools, mcp, hasMcpObj };
+  for (const item of list) {
+    if (typeof item === 'string') {
+      tools.push(item);
+    } else if (item && typeof item === 'object' && Array.isArray(item.mcp)) {
+      hasMcpObj = true;
+      for (const s of item.mcp) {
+        if (typeof s === 'string' && s.trim() && !mcp.includes(s.trim())) mcp.push(s.trim());
+      }
+    }
+  }
+  return { tools, mcp, hasMcpObj };
+}
+
+function composePresetEntries(tools, mcp, keepEmptyMcpObj = false) {
+  const res = [...tools];
+  if (mcp.length || keepEmptyMcpObj) res.push({ mcp: [...mcp] });
+  return res;
+}
+
 /* 工具预设取值 → UI 状态：
    null/缺省 = 不限制（全部工具）；数组 = 白名单；数组含 tool_search 或字典 = 默认+待发现 双列表 */
 function toolPresetState(value) {
-  if (value === null || value === undefined) return { isNull: true, isDict: false, def: [], deferred: [] };
-  if (Array.isArray(value)) {
-    return { isNull: false, isDict: value.includes('tool_search'), def: value, deferred: [] };
+  if (value === null || value === undefined) {
+    return { isNull: true, isDict: false, def: [], deferred: [], defMcp: [], deferredMcp: [], hasDefMcpObj: false, hasDeferredMcpObj: false };
   }
-  const def = Array.isArray(value.default) ? value.default : [];
-  const deferred = Array.isArray(value.deferred) ? value.deferred : [];
-  return { isNull: false, isDict: def.includes('tool_search') || deferred.length > 0, def, deferred };
+  if (Array.isArray(value)) {
+    const d = splitPresetEntries(value);
+    return {
+      isNull: false,
+      isDict: d.tools.includes('tool_search'),
+      def: d.tools,
+      deferred: [],
+      defMcp: d.mcp,
+      deferredMcp: [],
+      hasDefMcpObj: d.hasMcpObj,
+      hasDeferredMcpObj: false,
+    };
+  }
+  const d = splitPresetEntries(value.default);
+  const df = splitPresetEntries(value.deferred);
+  return {
+    isNull: false,
+    isDict: d.tools.includes('tool_search') || df.tools.length > 0 || df.mcp.length > 0,
+    def: d.tools,
+    deferred: df.tools,
+    defMcp: d.mcp,
+    deferredMcp: df.mcp,
+    hasDefMcpObj: d.hasMcpObj,
+    hasDeferredMcpObj: df.hasMcpObj,
+  };
 }
 
 /* ---------- 校验（两个视图共用同一套规则） ---------- */
@@ -83,12 +129,13 @@ function toolPresetState(value) {
 export function validatePresetPairing(key, value, label) {
   const errors = [];
   if (value === null || value === undefined) return errors; /* null/缺省 = 全部或无工具，不涉及 deferred */
-  const def = Array.isArray(value) ? value : Array.isArray(value.default) ? value.default : [];
-  const deferred = Array.isArray(value?.deferred) ? value.deferred : [];
+  const d = splitPresetEntries(Array.isArray(value) ? value : value.default);
+  const df = splitPresetEntries(Array.isArray(value) ? [] : value?.deferred);
+  const hasDeferred = df.tools.length > 0 || df.mcp.length > 0;
   const name = label || `${presetLabel(key)} ${key}`;
-  if (def.includes('tool_search') && deferred.length === 0) {
+  if (d.tools.includes('tool_search') && !hasDeferred) {
     errors.push(`${name}：待发现组为空，请添加工具或从默认组移除 tool_search`);
-  } else if (!def.includes('tool_search') && deferred.length > 0) {
+  } else if (!d.tools.includes('tool_search') && hasDeferred) {
     errors.push(`${name}：默认组缺少 tool_search，待发现工具将无法被搜索到`);
   }
   return errors;
@@ -133,7 +180,7 @@ export function renderToolPresetModule(key, value, opts = {}) {
   let st = toolPresetState(value);
   let notice = '';
   if (st.isNull && nullAsEmpty) {
-    st = { isNull: false, isDict: false, def: [], deferred: [] };
+    st = { isNull: false, isDict: false, def: [], deferred: [], defMcp: [], deferredMcp: [], hasDefMcpObj: false, hasDeferredMcpObj: false };
     notice = '<p class="field-desc">当前配置为 <code>null</code>（不限制 = 全部工具）。勾选并保存后会变为白名单模式。</p>';
   }
 
@@ -149,23 +196,55 @@ export function renderToolPresetModule(key, value, opts = {}) {
     ? `
       ${toolListHead('默认工具 default · 直接暴露给模型，可直接调用', `__tools.${key}.default`)}
       ${renderChips(`__tools.${key}.default`, 'str', st.def)}
+      <div class="field-label" style="margin:6px 0 4px">默认组 MCP 服务 <code>{"mcp": [...]}</code> · 按服务名整批启动并加入</div>
+      ${renderChips(`__tools.${key}.default.mcp`, 'str', st.defMcp)}
       ${toolListHead('待发现工具 deferred · 不直接暴露给模型', `__tools.${key}.deferred`)}
       ${renderChips(`__tools.${key}.deferred`, 'str', st.deferred)}
+      <div class="field-label" style="margin:6px 0 4px">待发现组 MCP 服务 <code>{"mcp": [...]}</code></div>
+      ${renderChips(`__tools.${key}.deferred.mcp`, 'str', st.deferredMcp)}
       <div class="field-desc">${helpFold(TOOL_SEARCH_HELP_LABEL, TOOL_SEARCH_RULES)}</div>`
     : `
       ${toolListHead('工具白名单 · 只有此处列出的工具会暴露给模型', `__tools.${key}`)}
       ${renderChips(`__tools.${key}`, 'str', st.def)}
+      <div class="field-label" style="margin:6px 0 4px">MCP 服务 <code>{"mcp": [...]}</code> · 按服务名整批启动并加入</div>
+      ${renderChips(`__tools.${key}.mcp`, 'str', st.defMcp)}
       <div class="field-desc">白名单为空 = 无可用工具；输入 <code>tool_search</code> 回车切换双列表模式。</div>`;
 
   /* 预设专属说明只在带「限制工具」开关时展示（聊天页弹窗没有该开关，避免误导） */
   const extraNote = withToggle ? lookup(PRESET_NOTES, key) : undefined;
 
-  return `<div class="field" data-tools-field="${escapeHtml(key)}">
+  return `<div class="field" data-tools-field="${escapeHtml(key)}" data-has-def-mcp="${st.hasDefMcpObj ? '1' : ''}" data-has-deferred-mcp="${st.hasDeferredMcpObj ? '1' : ''}">
     ${head}
     ${notice}
     ${extraNote ? `<p class="field-desc">${extraNote}</p>` : ''}
     <div class="tools-body"${st.isNull ? ' style="opacity:.4;pointer-events:none"' : ''}>${body}</div>
   </div>`;
+}
+
+/* 从预设模块 DOM 读取完整预设结构（保留 {"mcp": [...]} 对象） */
+export function readPresetFieldValue(wrap) {
+  if (!wrap) return undefined;
+  const key = wrap.dataset.toolsField;
+  const restrict = wrap.querySelector(`[data-tools-restrict="${key}"]`);
+  if (restrict && !restrict.checked) return null;
+
+  const hasDefMcpObj = wrap.dataset.hasDefMcp === '1';
+  const hasDeferredMcpObj = wrap.dataset.hasDeferredMcp === '1';
+  const defEl = wrap.querySelector(`[data-path="__tools.${key}.default"]`);
+  if (!defEl) {
+    const tools = readChips(wrap.querySelector(`[data-path="__tools.${key}"]`));
+    const mcp = readChips(wrap.querySelector(`[data-path="__tools.${key}.mcp"]`));
+    return composePresetEntries(tools, mcp, hasDefMcpObj);
+  }
+  const defTools = readChips(defEl);
+  const defMcp = readChips(wrap.querySelector(`[data-path="__tools.${key}.default.mcp"]`));
+  const deferredTools = readChips(wrap.querySelector(`[data-path="__tools.${key}.deferred"]`));
+  const deferredMcp = readChips(wrap.querySelector(`[data-path="__tools.${key}.deferred.mcp"]`));
+  const defList = composePresetEntries(defTools, defMcp, hasDefMcpObj);
+  const deferredList = composePresetEntries(deferredTools, deferredMcp, hasDeferredMcpObj);
+  return deferredTools.length || deferredMcp.length || hasDeferredMcpObj
+    ? { default: defList, deferred: deferredList }
+    : defList;
 }
 
 /* 就地重渲染某个预设模块（切换 白名单 ⇄ 双列表 模式时使用）
@@ -187,15 +266,22 @@ function afterToolChipRemoved(fieldWrap) {
   const defEl = fieldWrap.querySelector(`[data-path="__tools.${key}.default"]`);
   if (!defEl) return; /* 单列表模式，无需处理 */
   const defNames = readChips(defEl);
+  const defMcp = readChips(fieldWrap.querySelector(`[data-path="__tools.${key}.default.mcp"]`));
   const deferredNames = readChips(fieldWrap.querySelector(`[data-path="__tools.${key}.deferred"]`));
+  const deferredMcp = readChips(fieldWrap.querySelector(`[data-path="__tools.${key}.deferred.mcp"]`));
+  const hasDeferred = deferredNames.length > 0 || deferredMcp.length > 0;
   if (defNames.includes('tool_search')) {
-    if (deferredNames.length === 0) {
+    if (!hasDeferred) {
       toast('待发现组已空：请添加工具或移除 tool_search，否则无法保存', 'error', 6000);
     }
     return;
   }
-  if (deferredNames.length === 0) {
-    replaceModuleInPlace(fieldWrap, key, defNames);
+  if (!hasDeferred) {
+    replaceModuleInPlace(
+      fieldWrap,
+      key,
+      composePresetEntries(defNames, defMcp, fieldWrap.dataset.hasDefMcp === '1')
+    );
     toast('已切回工具白名单模式', 'info');
   } else {
     toast('缺少 tool_search，待发现工具将无法被发现', 'error');
@@ -233,7 +319,11 @@ function applyChips(path, names, root = document) {
 
   /* 白名单勾入 tool_search → 自动升级为「默认+待发现」双列表（与手动输入一致） */
   if (moduleKey && path === `__tools.${moduleKey}` && names.includes('tool_search')) {
-    replaceModuleInPlace(moduleField, moduleKey, { default: names, deferred: [] });
+    const defMcp = readChips(moduleField.querySelector(`[data-path="__tools.${moduleKey}.mcp"]`));
+    replaceModuleInPlace(moduleField, moduleKey, {
+      default: composePresetEntries(names, defMcp, moduleField.dataset.hasDefMcp === '1'),
+      deferred: [],
+    });
     toast('已切换双列表模式，请继续选择待发现工具', 'success');
     return;
   }
@@ -386,9 +476,14 @@ export function bindChipInteractions(root) {
     /* 白名单中输入 tool_search → 自动切换为「默认 + 待发现」双列表模式（只有这一个名字触发升级） */
     const toolMod = raw === TOOL_SEARCH_NAME ? /^__tools\.([^.]+)$/.exec(chipsEl.dataset.path || '') : null;
     if (toolMod) {
+      const moduleField = chipsEl.closest('[data-tools-field]');
       const defNames = readChips(chipsEl);
       if (!defNames.includes(TOOL_SEARCH_NAME)) defNames.push(TOOL_SEARCH_NAME);
-      replaceModuleInPlace(chipsEl.closest('[data-tools-field]'), toolMod[1], { default: defNames, deferred: [] });
+      const defMcp = readChips(moduleField?.querySelector(`[data-path="__tools.${toolMod[1]}.mcp"]`));
+      replaceModuleInPlace(moduleField, toolMod[1], {
+        default: composePresetEntries(defNames, defMcp, moduleField?.dataset.hasDefMcp === '1'),
+        deferred: [],
+      });
       toast('已切换双列表模式，可在待发现组中添加工具', 'success');
       return;
     }

@@ -149,7 +149,8 @@ async def sub_agent(...):
 工具不是全部直接暴露给模型。`assets/config.json` 的 `tool_presets` 为 `group_chat` / `private_chat` 各定义了两个集合（由 `ToolPresetManager` 管理）：
 
 - `default`：直接进入本轮请求的 tools schema；
-- `deferred`：只在提示词里列出名字，模型需要先调用 `tool_search` 按关键词发现后才会在本轮临时启用。
+- `deferred`：只在提示词里列出名字，模型需要先调用 `tool_search` 按关键词发现后才会在本轮临时启用；
+- 列表中除单个工具名外，还可写 `{"mcp": ["fetch"]}` 按 `mcp_server.json` 服务名启动并整批引入该 MCP 服务下的所有工具。
 
 管理入口：
 

@@ -63,7 +63,7 @@
     "推荐食谱-mcp": {
       "command": "npx",
       "args": ["-y", "howtocook-mcp"],
-      "active": false
+      "active": true
     }
   }
 }

@@ -85,6 +85,36 @@ async def run_async_code(message_data: MessageEventEnvelope):
     #     text=r"公式是：$$\sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}$$这个就是",
     # )
 
+    # import time
+    # from atribot.core.platform.onebot.message_event import OneBotMessageEvent
+    # from atribot.core.type.onebot_event_types import OneBotEvent
+    # from atribot.LLMchat.chat import PrivateChat
+
+    # target_qq = 2631018780  
+    # raw_event = OneBotEvent.from_dict({
+    #     "post_type": "message",
+    #     "message_type": "private",
+    #     "sub_type": "friend",
+    #     "time": int(time.time()),
+    #     "self_id": message_data.event.self_id,
+    #     "user_id": target_qq,
+    #     "message_id": 0,
+    #     "raw_message": "",
+    #     "message": [],
+    #     "sender": {"user_id": target_qq, "nickname": ""},
+    # })
+    # target_event = OneBotMessageEvent(
+    #     event=raw_event,
+    #     send_client=message_data.send_client,
+    #     source=message_data.source,
+    # )
+
+    # private_chat = container.get_by_type(PrivateChat)
+    # await private_chat.trigger_internal_thought(
+    #     custom_prompt="今天是这位朋友的生日(qq他自己写的不知道是不是真实的)，但是还是请以你平时的语气主动向他/她送上真诚可爱的生日祝福。",
+    #     event=target_event,
+    # )
+
     parts = message_data.event.pure_text.strip().split(None, 1)
     code = parts[1].strip() if len(parts) > 1 else ""
     if not code:

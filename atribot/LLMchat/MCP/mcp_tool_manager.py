@@ -268,8 +268,37 @@ class ToolManager(ServiceBase):
     def factory(cls, config: atriConfig) -> ToolManager:
         instance = cls(config.file_path.mcp_config)
         instance._mcp_service_task = asyncio.create_task(instance.mcp_service_selector())
-        instance.mcp_service_queue.put_nowait({"type": "init"})
+        instance.mcp_service_queue.put_nowait(
+            {
+                "type": "init",
+                "extra_servers": list(cls.collect_preset_mcp_servers(config.tool_presets)),
+            }
+        )
         return instance
+
+    @staticmethod
+    def collect_preset_mcp_servers(presets_config: Any) -> set[str]:
+        """提取 tool_presets 中所有 {"mcp": [...]} 引用的 MCP 服务名"""
+        servers: set[str] = set()
+        if not isinstance(presets_config, dict):
+            return servers
+
+        def _collect_from_list(entries: Any) -> None:
+            if not isinstance(entries, list):
+                return
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("mcp"), list):
+                    for s in entry["mcp"]:
+                        if isinstance(s, str) and s.strip():
+                            servers.add(s.strip())
+
+        for value in presets_config.values():
+            if isinstance(value, list):
+                _collect_from_list(value)
+            elif isinstance(value, dict):
+                _collect_from_list(value.get("default"))
+                _collect_from_list(value.get("deferred"))
+        return servers
 
     async def cleanup(self) -> None:
         """终止所有 MCP 客户端并回收控制任务"""
@@ -329,7 +358,38 @@ class ToolManager(ServiceBase):
         if not task.cancelled():
             task.exception()
 
-    async def _init_mcp_clients(self) -> None:
+    def _read_mcp_servers_config(self) -> Dict[str, Dict]:
+        """读取 mcp_server.json 中的 mcpServers 配置"""
+        mcp_json_file = os.path.join(self.mcp_path)
+        if not os.path.exists(mcp_json_file):
+            with open(mcp_json_file, "w", encoding="utf-8") as f:
+                json.dump(DEFAULT_MCP_CONFIG, f, ensure_ascii=False, indent=4)
+            self.log.info(f"未找到 MCP 服务配置文件，已创建默认配置文件 {mcp_json_file}")
+            return {}
+        with open(mcp_json_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("mcpServers", {}) if isinstance(data, dict) else {}
+
+    def ensure_servers_started(self, server_names: set[str] | List[str]) -> None:
+        """确保指定的 MCP 服务已启动（即使 mcp_server.json 中 active 为 false 也会按需启动）"""
+        if not server_names or not self.mcp_path:
+            return
+        try:
+            mcp_server_json_obj = self._read_mcp_servers_config()
+        except Exception as e:
+            self.log.warning(f"读取 MCP 配置文件失败: {e}")
+            return
+
+        for name in server_names:
+            if name in self.mcp_client_event or name in self.mcp_client_dict:
+                continue
+            cfg = mcp_server_json_obj.get(name)
+            if not isinstance(cfg, dict):
+                self.log.warning(f"工具预设引用了未在 mcp_server.json 中配置的 MCP 服务: '{name}'")
+                continue
+            self.mcp_service_queue.put_nowait({"type": "init", "name": name, "cfg": cfg})
+
+    async def _init_mcp_clients(self, extra_servers: set[str] | None = None) -> None:
         """读取 mcp_server.json 文件，初始化 MCP 服务列表。文件格式如下：
         ```
         {
@@ -348,24 +408,24 @@ class ToolManager(ServiceBase):
         }
         ```
         """
-        mcp_json_file = os.path.join(self.mcp_path)
-        if not os.path.exists(mcp_json_file):
-            # 配置文件不存在错误处理
-            with open(mcp_json_file, "w", encoding="utf-8") as f:
-                json.dump(DEFAULT_MCP_CONFIG, f, ensure_ascii=False, indent=4)
-            self.log.info(f"未找到 MCP 服务配置文件，已创建默认配置文件 {mcp_json_file}")
+        mcp_server_json_obj = self._read_mcp_servers_config()
+        if not mcp_server_json_obj:
             return
 
-        mcp_server_json_obj: Dict[str, Dict] = json.load(
-            open(mcp_json_file, "r", encoding="utf-8")
-        )["mcpServers"]
-
-        for name in mcp_server_json_obj.keys():
-            cfg = mcp_server_json_obj[name]
-            if cfg.get("active", True):
+        extra = extra_servers or set()
+        for name, cfg in mcp_server_json_obj.items():
+            if not isinstance(cfg, dict):
+                continue
+            if cfg.get("active", True) or name in extra:
+                if name in self.mcp_client_event or name in self.mcp_client_dict:
+                    continue
                 event = asyncio.Event()
                 self._spawn_mcp_client_wrapper(name, cfg, event)
                 self.mcp_client_event[name] = event
+
+        for name in extra:
+            if name not in mcp_server_json_obj:
+                self.log.warning(f"工具预设引用了未在 mcp_server.json 中配置的 MCP 服务: '{name}'")
 
     async def mcp_service_selector(self):
         """为了避免在不同异步任务中控制 MCP 服务导致的报错，整个项目统一通过这个 Task 来控制
@@ -384,11 +444,13 @@ class ToolManager(ServiceBase):
             data = await self.mcp_service_queue.get()
             if data["type"] == "init":
                 if "name" in data:
-                    event = asyncio.Event()
-                    self._spawn_mcp_client_wrapper(data["name"], data["cfg"], event)
-                    self.mcp_client_event[data["name"]] = event
+                    name = data["name"]
+                    if name not in self.mcp_client_event:
+                        event = asyncio.Event()
+                        self._spawn_mcp_client_wrapper(name, data["cfg"], event)
+                        self.mcp_client_event[name] = event
                 else:
-                    await self._init_mcp_clients()
+                    await self._init_mcp_clients(set(data.get("extra_servers") or ()))
             elif data["type"] == "terminate":
                 if "name" in data:
                     if data["name"] in self.mcp_client_event:

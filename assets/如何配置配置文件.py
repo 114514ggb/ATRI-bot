@@ -232,18 +232,20 @@
             "notify_debounce_ms":500#同会话后台任务完成自动通知(trigger_internal_thought)的防抖合并窗口(毫秒)
         }
     },
-    "tool_presets": {#各个聊天模块所使用的工具列表, 每一项对应 LLMchat/tools/ 下的一个工具目录名
+    "tool_presets": {#各个聊天模块所使用的工具列表, 列表元素可写单个工具名, 或写 {"mcp": ["fetch"]} 按 mcp_server.json 中的服务名整批启动并引入该服务下的所有工具
         # group_chat / private_chat / agency_Agent 三个模块都支持三种取值:
-        # 1) 列表(白名单): 只有列表内的工具会直接暴露给模型; 列表为空代表该模块没有任何工具
+        # 1) 列表(白名单): 只有列表内的工具(含 {"mcp": [...]} 展开的 MCP 工具)会直接暴露给模型; 列表为空代表该模块没有任何工具
         # 2) 字典: {"default": [...], "deferred": [...]} 拆分为"默认启用"与"待发现"两组 (如 group_chat)
         # 3) null: 不限制, 该模块直接使用全部已加载的工具 (不推荐, 很多工具是专有的)
         # 注意: 省略某个模块的键 != null, 省略后该模块等于没有工具(日志有警告), 想用全部工具必须显式写 null
+        # {"mcp": ["服务名"]}: 可放在单列表/default/deferred 中, 即使 mcp_server.json 里该服务 active 为 false 也会自动启动并加载其下的一批工具
         "group_chat": {#群聊使用的工具
             "default": [#默认直接暴露, 模型可直接调用
                 "web_search", "web_extract",
                 "memory_search", "memory_storage",
                 "load_skill_prompt", "get_user_info",
-                "tool_search"#用于发现并临时启用 deferred 中的工具,如果配置了deferred必须要配置这个工具不然发现不了
+                "tool_search",#用于发现并临时启用 deferred 中的工具,如果配置了deferred必须要配置这个工具不然发现不了
+                {"mcp": []}#填写 mcp_server.json 中的服务名(如 "fetch")即可启动并整批加入该 MCP 下的全部工具
             ],
             "deferred": [#待发现工具, 不会直接暴露; 模型可通过 tool_search 搜索后在本轮临时启用(仅本轮有效)
                 # 注意: tool_search 与 deferred 必须成对出现(WebUI保存时会校验):

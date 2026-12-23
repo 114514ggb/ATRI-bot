@@ -103,8 +103,8 @@ def _serialize_tool(tc, tool) -> Dict[str, Any]:
                     entry["presets"][preset_name] = "default"
             except Exception:
                 continue
-        for preset_name, deferred_names in (getattr(pm, "deferred", None) or {}).items():
-            if tool.name in deferred_names:
+        for preset_name in (getattr(pm, "deferred", None) or {}):
+            if tool.name in tc.get_preset_deferred_names(preset_name):
                 entry["presets"][preset_name] = "deferred"
     return entry
 

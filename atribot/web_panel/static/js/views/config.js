@@ -9,6 +9,7 @@ import * as kit from '../components/editor-kit.js';
 import {
   bindChipInteractions,
   readChips,
+  readPresetFieldValue,
   renderChips,
   renderToolPresetModule,
   setPresetChangeHandler,
@@ -324,15 +325,7 @@ function refreshPresetKeys() {
 function readPresetModule(key) {
   const wrap = document.querySelector(`[data-tools-field="${key}"]`);
   if (!wrap) return undefined; /* 未渲染：交给 buildPayload 保留原值 */
-  const restrict = wrap.querySelector(`[data-tools-restrict="${key}"]`);
-  if (restrict && !restrict.checked) return null; /* 限制关闭 = null = 全部工具 */
-  const defEl = wrap.querySelector(`[data-path="__tools.${key}.default"]`);
-  if (!defEl) return readChips(wrap.querySelector(`[data-path="__tools.${key}"]`)); /* 单列表白名单 */
-
-  /* deferred 为空时双列表等价于白名单，统一回写成列表，避免产生歧义配置 */
-  const deferred = readChips(wrap.querySelector(`[data-path="__tools.${key}.deferred"]`));
-  const def = readChips(defEl);
-  return deferred.length ? { default: def, deferred } : def;
+  return readPresetFieldValue(wrap);
 }
 
 function renderToolPresets() {

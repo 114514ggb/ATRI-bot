@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import importlib.util
 import json
@@ -6,7 +8,7 @@ import re
 import shutil
 from logging import Logger
 from pathlib import Path
-from typing import Any, Callable, Dict, List
+from typing import Any, Awaitable, Callable, Literal, TypeAlias, TypedDict
 
 from mcp.types import CallToolResult
 
@@ -15,8 +17,32 @@ from atribot.core.service_container import ServiceBase, container
 from atribot.core.type.bot_types import atriMessageEvent
 from atribot.LLMchat.MCP.mcp_tool_manager import ToolManager
 from atribot.LLMchat.MCP.tool_executor import ToolExecutionEngine
-from atribot.LLMchat.MCP.tool_model import FunctionTool, LocalTool, MCPTool
+from atribot.LLMchat.MCP.tool_model import FunctionTool, LocalTool
 from atribot.LLMchat.MCP.tool_model import ToolSet as ToolSetModel
+
+ChatScope: TypeAlias = Literal["group", "private", "both"]
+PresetGroup: TypeAlias = Literal["default", "deferred"]
+PresetOp: TypeAlias = Literal["add", "remove"]
+ToolHandler: TypeAlias = Callable[..., Awaitable[Any]]
+
+
+class MCPServerEntry(TypedDict):
+    """工具预设中按 MCP 服务名整批引入工具的配置项"""
+
+    mcp: list[str]
+
+
+PresetEntry: TypeAlias = str | MCPServerEntry
+
+
+class PresetDictConfig(TypedDict, total=False):
+    """拆分为默认组与待发现组的预设配置"""
+
+    default: list[PresetEntry]
+    deferred: list[PresetEntry]
+
+
+PresetConfigValue: TypeAlias = list[PresetEntry] | PresetDictConfig | None
 
 # 工具匹配评分权重
 SCORE_EXACT_NAME = 100      # 名称精确匹配
@@ -42,7 +68,7 @@ def score_tool(name: str, description: str, query: str) -> int:
         query: 搜索关键词
 
     Returns:
-        匹配分数,0 表示不匹配
+        匹配分数，0 表示不匹配
     """
     name_l = name.lower()
     desc_l = description.lower()
@@ -60,7 +86,6 @@ def score_tool(name: str, description: str, query: str) -> int:
     if q in desc_l:
         score += SCORE_DESC_CONTAINS
 
-    # 多词查询：每个词在名称中出现则按比例加分
     words = [w for w in re.split(r"[_\-.\s]+", q) if w]
     if len(words) > 1:
         matched = sum(1 for w in words if w in name_l)
@@ -71,28 +96,33 @@ def score_tool(name: str, description: str, query: str) -> int:
 
 
 class ToolRegistry:
-    """工具注册表"""
+    """本地与 MCP 工具注册表"""
 
-    _registry: list[tuple[dict, Any]] = []
+    _registry: list[tuple[dict[str, Any], ToolHandler]] = []
 
     def __init__(self, logger: Logger) -> None:
-        self.log = logger
-        self.func_list: List[FunctionTool] = []
+        """初始化工具注册表
+
+        Args:
+            logger: 日志记录器
+        """
+        self.log: Logger = logger
+        self.func_list: list[FunctionTool] = []
 
     def add_func(
         self,
         name: str,
-        func_args: Dict,
+        func_args: dict[str, Any],
         desc: str,
-        handler,
+        handler: ToolHandler,
         concurrent: bool = False,
         background: bool = False,
         active: bool = True,
-        chat_scope: str = "both",
+        chat_scope: ChatScope = "both",
         handler_module_path: str | None = None,
-        required: List[str] | None = None,
+        required: list[str] | None = None,
     ) -> None:
-        """添加本地函数调用工具
+        """添加本地函数调用工具（同名工具会被覆盖）
 
         Args:
             name: 函数名
@@ -102,7 +132,7 @@ class ToolRegistry:
             concurrent: 是否允许并发执行
             background: 是否为后台任务
             active: 是否启用
-            chat_scope: 适用会话场景,"group"/"private"/"both"
+            chat_scope: 适用会话场景，"group" / "private" / "both"
             handler_module_path: handler 所在模块路径
             required: 必填参数名列表，写入 parameters.required
         """
@@ -114,7 +144,7 @@ class ToolRegistry:
         }
         if required:
             params["required"] = required
-        _func = LocalTool(
+        tool = LocalTool(
             name=name,
             parameters=params,
             description=desc,
@@ -125,44 +155,99 @@ class ToolRegistry:
             chat_scope=chat_scope,
             handler_module_path=handler_module_path,
         )
-        self.func_list.append(_func)
-        self.log.info(f"添加本地函数调用工具: {name} (chat_scope={_func.chat_scope})")
+        self.func_list.append(tool)
+        self.log.info(f"添加本地函数调用工具: {name} (chat_scope={tool.chat_scope})")
+
+    def _add_from_tool_json(
+        self,
+        tool_json: dict[str, Any],
+        handler: ToolHandler,
+        handler_module_path: str | None = None,
+    ) -> None:
+        """按标准 ``tool_json`` 字典构造并注册本地工具
+
+        Args:
+            tool_json: 工具元数据字典
+            handler: 异步处理函数
+            handler_module_path: handler 所在模块路径
+        """
+        properties = tool_json.get("properties")
+        self.add_func(
+            name=tool_json["name"],
+            func_args={} if properties is None else properties,
+            desc=tool_json["description"],
+            handler=handler,
+            concurrent=tool_json.get("concurrent", False),
+            background=tool_json.get("background", False),
+            active=tool_json.get("active", True),
+            chat_scope=tool_json.get("chat_scope", "both"),
+            handler_module_path=handler_module_path,
+            required=tool_json.get("required"),
+        )
 
     def remove_func(self, name: str) -> None:
-        """按名称删除工具"""
-        for i, f in enumerate(self.func_list):
-            if f.name == name:
+        """按名称删除工具
+
+        Args:
+            name: 工具名称
+        """
+        for i, tool in enumerate(self.func_list):
+            if tool.name == name:
                 self.func_list.pop(i)
                 break
 
     def get_func(self, name: str) -> FunctionTool | None:
-        """按名称获取工具对象"""
-        for f in self.func_list:
-            if f.name == name:
-                return f
-        return None
-
-    def empty(self) -> bool:
-        """返回工具列表是否为空"""
-        return len(self.func_list) == 0
-
-    def sync_mcp_tools(
-        self, tools: List[FunctionTool], server_name: str | None = None
-    ) -> None:
-        """同步 MCP 工具
+        """按名称获取工具对象
 
         Args:
-            tools: 新的 MCP 工具列表
-            server_name: 指定服务名；为 None 时替换全部 MCP 工具
+            name: 工具名称
+
+        Returns:
+            匹配的工具对象，未找到时返回 ``None``
         """
-        if server_name is not None:
-            self.func_list = [
-                f
-                for f in self.func_list
-                if not (isinstance(f, MCPTool) and f.mcp_server_name == server_name)
-            ]
-        else:
-            self.func_list = [f for f in self.func_list if not isinstance(f, MCPTool)]
+        for tool in self.func_list:
+            if tool.name == name:
+                return tool
+        return None
+
+    def get_mcp_tools_by_server(self, server_name: str) -> list[FunctionTool]:
+        """按 MCP 服务名获取所属的全部工具
+
+        Args:
+            server_name: MCP 服务名称
+
+        Returns:
+            属于该 MCP 服务的工具列表
+        """
+        return [
+            tool
+            for tool in self.func_list
+            if tool.mcp_server_name == server_name
+        ]
+
+    def empty(self) -> bool:
+        """返回工具列表是否为空
+
+        Returns:
+            列表为空时返回 ``True``
+        """
+        return not self.func_list
+
+    def sync_mcp_tools(
+        self, tools: list[FunctionTool], server_name: str | None = None
+    ) -> None:
+        """同步 MCP 工具列表
+
+        ``ToolManager`` 在单个服务变更时也会传入全量 ``_mcp_func_list``，
+        因此统一保留本地工具（``mcp_server_name is None``）并替换为最新的 MCP 工具集合
+
+        Args:
+            tools: 最新的全量 MCP 工具列表
+            server_name: 触发本次变更的服务名（``None`` 表示全量同步）
+        """
+        self.func_list = [
+            tool for tool in self.func_list if tool.mcp_server_name is None
+        ]
         self.func_list.extend(tools)
 
     def get_files_in_folder(self, folder_path: str) -> None:
@@ -173,19 +258,16 @@ class ToolRegistry:
         - ``main`` (async function): 工具处理函数
 
         未导出 ``main`` / ``tool_json`` 的子目录（如改用装饰器注册的工具、
-        共享代码包）不会被注册，仅打印提示日志。
+        共享代码包）不会被注册，仅打印提示日志
 
         Args:
-            folder_path: 工具根目录
+            folder_path: 工具根目录路径
         """
-        default_module_name = "main"
-
         for name in sorted(os.listdir(folder_path)):
+            if name.startswith((".", "_")):
+                continue
             dir_path = os.path.join(folder_path, name)
             if not os.path.isdir(dir_path):
-                continue
-            if name.startswith(".") or name.startswith("_"):
-                # 隐藏/私有目录
                 continue
 
             file_path = os.path.join(dir_path, "__init__.py")
@@ -194,90 +276,63 @@ class ToolRegistry:
                 continue
 
             spec = importlib.util.spec_from_file_location(name, file_path)
-            if spec is None:
+            if spec is None or spec.loader is None:
                 self.log.error(f"导入模块{file_path} 失败！")
                 continue
 
             module = importlib.util.module_from_spec(spec)
-            if module is None:
-                self.log.error(f"获取模块{file_path}中的loader 失败！")
-                continue
-
             try:
                 spec.loader.exec_module(module)
             except Exception as e:
                 self.log.error(f"加载模块时发生错误：{e}")
                 continue
 
-            func = getattr(module, default_module_name, None)
+            module_dict = vars(module)
+            func = module_dict.get("main")
             if func is None:
                 self.log.warning(
-                    f"获取模块{file_path}中的函数{default_module_name} 失败！\n因为不一定会通过这种方式导入所以不一定会有问题"
+                    f"获取模块{file_path}中的函数main 失败！\n因为不一定会通过这种方式导入所以不一定会有问题"
                 )
                 continue
 
-            tool_json = getattr(module, "tool_json", None)
+            tool_json = module_dict.get("tool_json")
             if tool_json is None:
                 self.log.error(f"获取模块{file_path}中的函数tool_json 失败！")
                 continue
 
-            self.add_func(
-                name=tool_json["name"],
-                func_args={}
-                if tool_json.get("properties") is None
-                else tool_json["properties"],
-                desc=tool_json["description"],
-                handler=func,
-                concurrent=tool_json.get("concurrent", False),
-                background=tool_json.get("background", False),
-                active=tool_json.get("active", True),
-                chat_scope=tool_json.get("chat_scope", "both"),
-                handler_module_path=spec.origin,
-                required=tool_json.get("required"),
-            )
+            self._add_from_tool_json(tool_json, func, handler_module_path=spec.origin)
 
     def _load_registered_tools(self) -> None:
         """加载通过 ``@register`` / ``@register_tool`` 装饰器注册的工具"""
         for tool_json, func in self._registry:
-            self.add_func(
-                name=tool_json["name"],
-                func_args={}
-                if tool_json.get("properties") is None
-                else tool_json["properties"],
-                desc=tool_json["description"],
-                handler=func,
-                concurrent=tool_json.get("concurrent", False),
-                background=tool_json.get("background", False),
-                active=tool_json.get("active", True),
-                chat_scope=tool_json.get("chat_scope", "both"),
-                required=tool_json.get("required"),
-            )
+            self._add_from_tool_json(tool_json, func)
 
     @classmethod
-    def _store(cls, tool_json: dict, func: Any) -> None:
-        """按工具名幂等登记：全量重载会重新 exec 装饰器模块，避免同名条目累积"""
+    def _store(cls, tool_json: dict[str, Any], func: ToolHandler) -> None:
+        """按工具名幂等登记装饰器工具，避免全量重载时同名条目累积
+
+        Args:
+            tool_json: 工具元数据字典
+            func: 异步处理函数
+        """
         name = tool_json.get("name")
         cls._registry[:] = [e for e in cls._registry if e[0].get("name") != name]
         cls._registry.append((tool_json, func))
 
     @classmethod
-    def register(cls, tool_json: dict):
+    def register(
+        cls, tool_json: dict[str, Any]
+    ) -> Callable[[ToolHandler], ToolHandler]:
         """工具注册装饰器（完整 dict 参数）
 
-        用法::
+        Args:
+            tool_json: 包含 ``name``、``description``、``properties`` 等字段的工具定义字典
 
-            @ToolRegistry.register({
-                "name": "my_tool",
-                "description": "工具描述",
-                "properties": {
-                    "param": {"type": "string", "description": "参数描述"}
-                }
-            })
-            async def my_tool(param: str):
-                ...
+        Returns:
+            原样返回被装饰函数的注册装饰器
         """
 
-        def decorator(func: Any) -> Any:
+        def decorator(func: ToolHandler) -> ToolHandler:
             cls._store(tool_json, func)
             return func
 
@@ -288,28 +343,29 @@ class ToolRegistry:
         cls,
         name: str,
         description: str,
-        properties: dict | None = None,
+        properties: dict[str, Any] | None = None,
         concurrent: bool = False,
         background: bool = False,
         active: bool = True,
-        chat_scope: str = "both",
-        required: List[str] | None = None,
-    ):
-        """工具注册装饰器（便捷版）
+        chat_scope: ChatScope = "both",
+        required: list[str] | None = None,
+    ) -> Callable[[ToolHandler], ToolHandler]:
+        """工具注册装饰器（关键字参数便捷版）
 
-        用法::
+        Args:
+            name: 工具名称，全局唯一标识
+            description: 工具功能描述
+            properties: 工具参数 properties 字典
+            concurrent: 是否允许并发执行
+            background: 是否为后台任务
+            active: 是否启用
+            chat_scope: 适用会话场景
+            required: 必填参数名列表
 
-            @ToolRegistry.register_tool(
-                name="my_tool",
-                description="工具描述",
-                properties={
-                    "param": {"type": "string", "description": "参数描述"}
-                }
-            )
-            async def my_tool(param: str):
-                ...
+        Returns:
+            原样返回被装饰函数的注册装饰器
         """
-        tool_json = {
+        tool_json: dict[str, Any] = {
             "name": name,
             "description": description,
             "properties": properties or {},
@@ -320,48 +376,156 @@ class ToolRegistry:
         }
         if required:
             tool_json["required"] = required
-
-        def decorator(func: Any) -> Any:
-            cls._store(tool_json, func)
-            return func
-
-        return decorator
+        return cls.register(tool_json)
 
 
 class ToolPresetManager:
-    """工具预设组管理"""
+    """工具预设组管理与持久化"""
 
     def __init__(self, logger: Logger) -> None:
-        self.log = logger
-        self.presets: Dict[str, ToolSetModel] = {}
-        self.deferred: Dict[str, List[str]] = {}
-        """预设名 -> 待发现(deferred)工具名单（仅 dict 型预设存在）"""
+        """初始化预设管理器
+
+        Args:
+            logger: 日志记录器
+        """
+        self.log: Logger = logger
+        self.presets: dict[str, ToolSetModel] = {}
+        self.deferred: dict[str, list[PresetEntry]] = {}
+        """预设名 -> 待发现(deferred)配置项列表（仅 dict 型预设存在）"""
+        self._raw_presets_config: dict[str, PresetConfigValue] = {}
+        """最近一次加载的预设原始配置，供 MCP 工具异步就绪/重连时重新展开"""
         self._registry: ToolRegistry | None = None
         self._preset_lock = asyncio.Lock()
 
+    @staticmethod
+    def _split_preset_entries(
+        entries: list[PresetEntry],
+    ) -> tuple[list[str], list[str], bool]:
+        """拆分预设列表中的普通工具名与 ``{"mcp": [...]}`` 中的 MCP 服务名
+
+        Args:
+            entries: 预设配置项列表
+
+        Returns:
+            ``(普通工具名列表, MCP 服务名列表, 原列表是否显式包含 mcp 字典)`` 三元组
+        """
+        tool_names: list[str] = []
+        mcp_servers: list[str] = []
+        had_mcp_dict = False
+        for entry in entries:
+            if type(entry) is str:
+                if entry not in tool_names:
+                    tool_names.append(entry)
+            elif type(entry) is dict and "mcp" in entry:
+                had_mcp_dict = True
+                servers = entry["mcp"]
+                if type(servers) is list:
+                    for server in servers:
+                        if type(server) is str and (cleaned := server.strip()):
+                            if cleaned not in mcp_servers:
+                                mcp_servers.append(cleaned)
+        return tool_names, mcp_servers, had_mcp_dict
+
+    @staticmethod
+    def _compose_preset_entries(
+        tool_names: list[str], mcp_servers: list[str], had_mcp_dict: bool = False
+    ) -> list[PresetEntry]:
+        """将普通工具名与 MCP 服务名组装回配置文件列表格式
+
+        Args:
+            tool_names: 普通工具名列表
+            mcp_servers: MCP 服务名列表
+            had_mcp_dict: 原配置是否包含 ``{"mcp": [...]}`` 占位字典
+
+        Returns:
+            可写回 ``config.json`` 的预设条目列表
+        """
+        result: list[PresetEntry] = list(tool_names)
+        if mcp_servers or had_mcp_dict:
+            result.append({"mcp": list(mcp_servers)})
+        return result
+
+    def resolve_entries(
+        self,
+        entries: list[PresetEntry],
+        registry: ToolRegistry,
+        *,
+        warn_missing: bool = False,
+    ) -> list[FunctionTool]:
+        """将预设配置项列表（含工具名字符串与 ``{"mcp": [...]}``）解析为工具实例列表
+
+        Args:
+            entries: 预设配置项列表
+            registry: 工具注册表
+            warn_missing: 未找到工具或条目格式不支持时是否记录告警日志
+
+        Returns:
+            去重后的 ``FunctionTool`` 列表
+        """
+        resolved: list[FunctionTool] = []
+        seen: set[str] = set()
+        for entry in entries:
+            if type(entry) is str:
+                func_tool = registry.get_func(entry)
+                if func_tool is not None:
+                    if func_tool.name not in seen:
+                        resolved.append(func_tool)
+                        seen.add(func_tool.name)
+                elif warn_missing:
+                    self.log.warning(f"工具 '{entry}' 未在注册表中找到，跳过")
+            elif type(entry) is dict and type(entry.get("mcp")) is list:
+                for server_name in entry["mcp"]:
+                    if type(server_name) is str and (cleaned := server_name.strip()):
+                        for mcp_tool in registry.get_mcp_tools_by_server(cleaned):
+                            if mcp_tool.name not in seen:
+                                resolved.append(mcp_tool)
+                                seen.add(mcp_tool.name)
+            elif warn_missing:
+                self.log.warning(f"不支持的工具预设条目 '{entry!r}'，跳过")
+        return resolved
+
     def register_preset(self, preset_name: str, toolset: ToolSetModel) -> None:
-        """注册一个工具预设组"""
+        """注册一个工具预设组
+
+        Args:
+            preset_name: 预设组名称
+            toolset: 工具集合实例
+        """
         toolset.name = preset_name
         self.presets[preset_name] = toolset
         self.log.info(f"注册工具预设 '{preset_name}': {toolset.names()}")
 
     def remove_preset(self, preset_name: str) -> None:
-        """删除一个工具预设组"""
+        """删除一个工具预设组
+
+        Args:
+            preset_name: 预设组名称
+        """
         self.presets.pop(preset_name, None)
 
-    def load_presets_from_config(self, presets_config: Dict[str, Any], registry: "ToolRegistry") -> None:
+    def refresh_loaded_presets(self) -> None:
+        """在 MCP 工具异步同步后按原始预设配置重新展开预设组"""
+        if self._registry is None or not self._raw_presets_config:
+            return
+        self.presets.clear()
+        self.load_presets_from_config(self._raw_presets_config, self._registry)
+
+    def load_presets_from_config(
+        self, presets_config: dict[str, Any], registry: ToolRegistry
+    ) -> None:
         """从配置字典批量加载预设组
 
         兼容三种配置形式：
-        - 列表：``{"group_chat": ["tool_a", ...]}`` → 全部作为默认启用工具，无待发现
-        - 字典：``{"group_chat": {"default": [...], "deferred": [...]}}`` → 拆分为默认启用与待发现两组
-        - null:``{"group_chat": None}`` → 不限制，注册当前全部已加载工具（省略该键则不会注册，视为无工具）
+        - 列表：``{"group_chat": ["tool_a", {"mcp": ["fetch"]}]}`` → 全部作为默认启用工具
+        - 字典：``{"group_chat": {"default": [...], "deferred": [...]}}`` → 默认启用与待发现两组
+        - ``None``：``{"group_chat": None}`` → 不限制，注册当前全部已加载工具
 
         Args:
-            presets_config: 预设配置（见上方说明）
-            registry: 工具注册表，用于将工具名解析为 FunctionTool 实例
+            presets_config: ``config.tool_presets`` 配置字典
+            registry: 工具注册表，用于将工具名与 MCP 服务名解析为工具实例
         """
         self._registry = registry
+        self._raw_presets_config = dict(presets_config)
         self.deferred = {}
         for name, value in presets_config.items():
             if value is None:
@@ -371,99 +535,118 @@ class ToolPresetManager:
                 self.register_preset(name, toolset)
                 self.log.info(f"工具预设 '{name}' 为 null,已注册全部 {len(toolset)} 个已加载工具")
                 continue
-            if isinstance(value, dict):
-                default_names = value.get("default", [])
-                deferred_names = value.get("deferred", [])
-                if not isinstance(default_names, list) or not isinstance(deferred_names, list):
+            if type(value) is list:
+                default_entries: list[PresetEntry] = value
+            elif hasattr(value, "get"):
+                default_raw = value.get("default", [])
+                deferred_raw = value.get("deferred", [])
+                if type(default_raw) is not list or type(deferred_raw) is not list:
                     self.log.warning(f"工具预设 '{name}' 的 default/deferred 内容不是列表，将被跳过")
                     continue
-                self.deferred[name] = list(deferred_names)
-            elif isinstance(value, list):
-                default_names = value
+                default_entries = default_raw
+                self.deferred[name] = list(deferred_raw)
             else:
                 self.log.warning(f"工具预设 '{name}' 的内容不是列表或字典，将被跳过")
                 continue
+
             toolset = ToolSetModel()
-            for tool_name in default_names:
-                func_tool = registry.get_func(tool_name)
-                if func_tool is not None:
-                    toolset.add_tool(func_tool)
-                else:
-                    self.log.warning(f"工具 '{tool_name}' 未在注册表中找到，跳过")
+            for func_tool in self.resolve_entries(default_entries, registry, warn_missing=True):
+                toolset.add_tool(func_tool)
             self.register_preset(name, toolset)
         self.log.info(f"工具预设共加载 {len(self.presets)} 个")
 
     async def modify_preset_tools(
-        self, preset_name: str, op: str, tools: List[str], group: str = "default"
+        self,
+        preset_name: str,
+        op: PresetOp,
+        tools: list[str],
+        group: PresetGroup = "default",
     ) -> None:
-        """修改工具预设内的工具 (增/删)，并持久化到 config.json
+        """修改工具预设内的工具（增/删），并持久化到 ``config.json``
 
         Args:
             preset_name: 预设组名称（不可新建）
             op: ``"add"`` 添加工具（自动去重），``"remove"`` 移除工具
             tools: 要操作的工具名称列表
-            group: ``"default"`` 默认启用组；``"deferred"`` 待发现组。
+            group: ``"default"`` 默认启用组；``"deferred"`` 待发现组
                 两组互斥：把工具加入任一组时会自动从另一组移除
 
         Raises:
             ValueError: 预设名称不存在、操作类型/分组不支持，或配置文件中找不到预设信息
-            RuntimeError: ToolPresetManager 未绑定 ToolRegistry
+            RuntimeError: ``ToolPresetManager`` 未绑定 ``ToolRegistry``
         """
         if self._registry is None:
             raise RuntimeError("ToolPresetManager 未绑定 ToolRegistry，请先调用 load_presets_from_config")
+        if group not in ("default", "deferred"):
+            raise ValueError(f"不支持的预设分组: {group}")
+        if op not in ("add", "remove"):
+            raise ValueError(f"不支持的操作类型: {op}")
 
         async with self._preset_lock:
             if preset_name not in self.presets:
                 raise ValueError(f"预设 '{preset_name}' 不存在，禁止非法创建预设")
 
-            toolset = self.presets[preset_name]
-            deferred_names = self.deferred.setdefault(preset_name, [])
-            if group == "deferred":
-                if op == "add":
-                    for t in tools:
-                        if t not in deferred_names:
-                            deferred_names.append(t)
-                        toolset.remove_tool(t)  # 两组互斥
-                elif op == "remove":
-                    for t in tools:
-                        if t in deferred_names:
-                            deferred_names.remove(t)
-                else:
-                    raise ValueError(f"不支持的操作类型: {op}")
-            elif group == "default":
-                if op == "add":
-                    for t in tools:
-                        func_tool = self._registry.get_func(t)
-                        if func_tool is not None:
-                            toolset.add_tool(func_tool)
-                        else:
-                            self.log.warning(f"工具 '{t}' 未在注册表中找到，无法添加")
-                        if t in deferred_names:
-                            deferred_names.remove(t)  # 两组互斥
-                elif op == "remove":
-                    for t in tools:
-                        toolset.remove_tool(t)
-                else:
-                    raise ValueError(f"不支持的操作类型: {op}")
-            else:
-                raise ValueError(f"不支持的预设分组: {group}")
-
             config_path: Path = container.get("config").config_file_path
             with open(config_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+                data: dict[str, Any] = json.load(f)
 
             if "tool_presets" not in data or preset_name not in data["tool_presets"]:
                 raise ValueError(f"config.json 中找不到预设 '{preset_name}'")
 
-            if preset_name in self.deferred:
-                data["tool_presets"][preset_name] = {
-                    "default": toolset.names(),
-                    "deferred": list(self.deferred.get(preset_name, [])),
-                }
+            raw_preset = data["tool_presets"][preset_name]
+            is_dict_preset = type(raw_preset) is dict or preset_name in self.deferred or group == "deferred"
+            if type(raw_preset) is dict:
+                raw_def = list(raw_preset.get("default", []))
+                raw_deferred = list(raw_preset.get("deferred", []))
+            elif type(raw_preset) is list:
+                raw_def = list(raw_preset)
+                raw_deferred = list(self.deferred.get(preset_name, []))
             else:
-                data["tool_presets"][preset_name] = toolset.names()
+                raw_def = self.presets[preset_name].names()
+                raw_deferred = []
 
-            # 持久化
+            def_names, def_mcp, had_def_mcp = self._split_preset_entries(raw_def)
+            deferred_names, deferred_mcp, had_deferred_mcp = self._split_preset_entries(raw_deferred)
+
+            target_names, other_names = (
+                (deferred_names, def_names) if group == "deferred" else (def_names, deferred_names)
+            )
+            if op == "add":
+                for tool_name in tools:
+                    if group == "default" and self._registry.get_func(tool_name) is None:
+                        self.log.warning(f"工具 '{tool_name}' 未在注册表中找到，无法添加")
+                    elif tool_name not in target_names:
+                        target_names.append(tool_name)
+                    if tool_name in other_names:
+                        other_names.remove(tool_name)
+            else:
+                for tool_name in tools:
+                    if tool_name in target_names:
+                        target_names.remove(tool_name)
+
+            new_def_entries = self._compose_preset_entries(def_names, def_mcp, had_def_mcp)
+            new_deferred_entries = self._compose_preset_entries(
+                deferred_names, deferred_mcp, had_deferred_mcp
+            )
+
+            new_raw_value: PresetConfigValue
+            if is_dict_preset:
+                new_raw_value = {
+                    "default": new_def_entries,
+                    "deferred": new_deferred_entries,
+                }
+                self.deferred[preset_name] = list(new_deferred_entries)
+            else:
+                new_raw_value = new_def_entries
+
+            data["tool_presets"][preset_name] = new_raw_value
+            self._raw_presets_config[preset_name] = new_raw_value
+
+            toolset = ToolSetModel(name=preset_name)
+            for func_tool in self.resolve_entries(new_def_entries, self._registry):
+                toolset.add_tool(func_tool)
+            self.presets[preset_name] = toolset
+
             if config_path.exists():
                 shutil.copy2(config_path, config_path.with_suffix(config_path.suffix + ".bak"))
             with open(config_path, "w", encoding="utf-8") as f:
@@ -481,34 +664,33 @@ class ToolPresetManager:
             preset_name: 预设名称
 
         Returns:
-            工具集合，若预设不存在则返回 None
+            工具集合，若预设不存在则返回 ``None``
         """
         return self.presets.get(preset_name)
 
     def resolve_toolset(
         self,
         full_toolset: ToolSetModel,
-        names: List[str] | None = None,
+        names: list[str] | None = None,
         preset: str | None = None,
         chat_type: str | None = None,
     ) -> ToolSetModel:
-        """解析工具集合:preset 优先于 names,均未指定时返回全量集合
+        """解析工具集合：``preset`` 优先于 ``names``，均未指定时返回全量集合
 
         Args:
-            full_toolset: 全量工具集合（用于按 names 筛选）
+            full_toolset: 全量工具集合（用于按 ``names`` 筛选）
             names: 工具名称列表
             preset: 预设名称
-            chat_type: 会话场景("group"/"private"),指定后剔除不适用该场景的工具
+            chat_type: 会话场景（"group" / "private"），指定后剔除不适用该场景的工具
 
         Returns:
             解析后的工具集合
         """
         if preset is not None:
-            if toolset := self.presets.get(preset):
-                resolved = toolset
-            else:
+            if (toolset := self.presets.get(preset)) is None:
                 self.log.warning(f"工具预设 '{preset}' 不存在，将返回空工具集合")
                 return ToolSetModel()
+            resolved = toolset
         elif names is not None:
             resolved = full_toolset.filter_by_names(names)
         else:
@@ -520,117 +702,89 @@ class ToolPresetManager:
 
 
 class ToolSchemaCache:
-    """Schema 格式化与缓存"""
+    """工具 Schema 格式化与多协议缓存（OpenAI / Anthropic / Google GenAI）"""
 
     def __init__(self, logger: Logger) -> None:
-        self.log = logger
-        self._openai_cache: tuple[list, list] | None = None
-        self._anthropic_cache: list | None = None
-        self._google_cache: dict | None = None
+        """初始化 Schema 缓存器
 
-    def build_tool_description_cache(self, func_list: List[FunctionTool]) -> None:
-        """基于给定的工具列表构建三种 API 格式的 Schema 缓存"""
+        Args:
+            logger: 日志记录器
+        """
+        self.log: Logger = logger
+        self._openai_cache: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
+        self._anthropic_cache: list[dict[str, Any]] | None = None
+        self._google_cache: dict[str, Any] | None = None
+
+    def build_tool_description_cache(self, func_list: list[FunctionTool]) -> None:
+        """基于给定的工具列表构建三种 API 格式的 Schema 缓存
+
+        Args:
+            func_list: 已注册的工具对象列表（自动跳过 ``active=False`` 的工具）
+        """
+        active_set = ToolSetModel(tools=[tool for tool in func_list if tool.active])
         self._openai_cache = (
-            self._format_openai(func_list, omit_empty_parameter_field=False),
-            self._format_openai(func_list, omit_empty_parameter_field=True),
+            active_set.openai_schema(omit_empty_parameter_field=False),
+            active_set.openai_schema(omit_empty_parameter_field=True),
         )
-        self._anthropic_cache = self._format_anthropic(func_list)
-        self._google_cache = self._format_google(func_list)
+        self._anthropic_cache = active_set.anthropic_schema()
+        # Google 缓存需要保留多类型列表与 nullable 标记（区别于 ToolSet.google_schema 的单类型回退）
+        self._google_cache = self._format_google(active_set.tools)
         self.log.info("已缓存所有激活的 MCP 和本地工具描述")
 
     @staticmethod
-    def _format_openai(
-        func_list: List[FunctionTool], omit_empty_parameter_field: bool = False
-    ) -> list:
-        """转换为 OpenAI function calling 格式"""
-        _l = []
-        for f in func_list:
-            if not f.active:
-                continue
-            func_ = {
-                "type": "function",
-                "function": {
-                    "name": f.name,
-                    "description": f.description,
-                },
-            }
-            func_["function"]["parameters"] = f.parameters
-            if not f.parameters.get("properties") and omit_empty_parameter_field:
-                del func_["function"]["parameters"]
-            _l.append(func_)
-        return _l
+    def _format_google(func_list: list[FunctionTool]) -> dict[str, Any]:
+        """将激活工具列表转换为 Google GenAI API 声明格式
 
-    @staticmethod
-    def _format_anthropic(func_list: List[FunctionTool]) -> list:
-        """转换为 Anthropic API 格式"""
-        tools = []
-        for f in func_list:
-            if not f.active:
-                continue
-            tool = {
-                "name": f.name,
-                "description": f.description,
-                "input_schema": {
-                    "type": "object",
-                    "properties": f.parameters.get("properties", {}),
-                    "required": f.parameters.get("required", []),
-                },
-            }
-            tools.append(tool)
-        return tools
+        Args:
+            func_list: 已过滤为 ``active=True`` 的工具列表
 
-    @staticmethod
-    def _format_google(func_list: List[FunctionTool]) -> dict:
-        """转换为 Google GenAI API 格式"""
-
+        Returns:
+            包含 ``function_declarations`` 键的声明字典（无工具时为空字典）
+        """
         supported_types = {
             "string", "number", "integer", "boolean", "array", "object", "null",
         }
-        supported_formats = {
+        supported_formats: dict[str, set[str]] = {
             "string": {"enum", "date-time"},
             "integer": {"int32", "int64"},
             "number": {"float", "double"},
         }
+        copied_fields = (
+            "title", "description", "enum", "minimum", "maximum",
+            "maxItems", "minItems", "nullable", "required",
+        )
 
-        def convert_schema(schema: dict) -> dict:
+        def convert_schema(schema: dict[str, Any]) -> dict[str, Any]:
             if "anyOf" in schema:
                 return {"anyOf": [convert_schema(s) for s in schema["anyOf"]]}
 
             result: dict[str, Any] = {}
             schema_type = schema.get("type")
-            if isinstance(schema_type, list):
+            if type(schema_type) is list:
                 supported = [t for t in schema_type if t in supported_types]
                 if "null" in supported:
                     result["nullable"] = True
                     supported = [t for t in supported if t != "null"]
-                if len(supported) == 1:
-                    result["type"] = supported[0]
-                elif len(supported) > 1:
-                    result["type"] = supported
-                else:
-                    result["type"] = "null"
-            elif schema_type in supported_types:
+                result["type"] = (
+                    supported[0] if len(supported) == 1 else (supported or "null")
+                )
+            elif type(schema_type) is str and schema_type in supported_types:
                 result["type"] = schema_type
-                if "format" in schema and schema["format"] in supported_formats.get(
-                    schema_type, set()
-                ):
-                    result["format"] = schema["format"]
+                fmt = schema.get("format")
+                if fmt in supported_formats.get(schema_type, set()):
+                    result["format"] = fmt
             else:
                 result["type"] = "null"
 
-            for k in (
-                "title", "description", "enum", "minimum", "maximum",
-                "maxItems", "minItems", "nullable", "required",
-            ):
-                if k in schema:
-                    result[k] = schema[k]
+            for key in copied_fields:
+                if key in schema:
+                    result[key] = schema[key]
 
             if "properties" in schema:
-                properties = {}
+                properties: dict[str, Any] = {}
                 for key, value in schema["properties"].items():
                     prop_value = convert_schema(value)
-                    if "default" in prop_value:
-                        del prop_value["default"]
+                    prop_value.pop("default", None)
                     properties[key] = prop_value
                 if properties:
                     result["properties"] = properties
@@ -644,24 +798,26 @@ class ToolSchemaCache:
             {
                 "name": f.name,
                 "description": f.description,
-                **({"parameters": convert_schema(f.parameters)}),
+                "parameters": convert_schema(f.parameters),
             }
             for f in func_list
-            if f.active
         ]
-
-        declarations: dict[str, Any] = {}
-        if tools:
-            declarations["function_declarations"] = tools
-        return declarations
-
+        return {"function_declarations": tools} if tools else {}
 
     def get_openai(
         self,
         omit_empty_parameter_field: bool = False,
         toolset: ToolSetModel | None = None,
-    ) -> list:
-        """获取 OpenAI 格式工具描述，可按 ToolSet 过滤"""
+    ) -> list[dict[str, Any]]:
+        """获取 OpenAI 格式工具描述，可按 ``ToolSet`` 过滤
+
+        Args:
+            omit_empty_parameter_field: 无属性参数时是否省略 ``parameters`` 字段
+            toolset: 工具集合，为 ``None`` 时返回全量激活缓存
+
+        Returns:
+            OpenAI 函数调用格式的工具描述列表
+        """
         if self._openai_cache is None:
             return []
         cache_list = (
@@ -672,8 +828,17 @@ class ToolSchemaCache:
         names_set = {t.name for t in toolset}
         return [t for t in cache_list if t["function"]["name"] in names_set]
 
-    def get_anthropic(self, toolset: ToolSetModel | None = None) -> list:
-        """获取 Anthropic 格式工具描述，可按 ToolSet 过滤"""
+    def get_anthropic(
+        self, toolset: ToolSetModel | None = None
+    ) -> list[dict[str, Any]]:
+        """获取 Anthropic 格式工具描述，可按 ``ToolSet`` 过滤
+
+        Args:
+            toolset: 工具集合，为 ``None`` 时返回全量激活缓存
+
+        Returns:
+            Anthropic 格式的工具描述列表
+        """
         if self._anthropic_cache is None:
             return []
         if toolset is None:
@@ -681,76 +846,89 @@ class ToolSchemaCache:
         names_set = {t.name for t in toolset}
         return [t for t in self._anthropic_cache if t["name"] in names_set]
 
-    def get_google(self, toolset: ToolSetModel | None = None) -> dict:
-        """获取 Google GenAI 格式工具描述，可按 ToolSet 过滤"""
+    def get_google(self, toolset: ToolSetModel | None = None) -> dict[str, Any]:
+        """获取 Google GenAI 格式工具描述，可按 ``ToolSet`` 过滤
+
+        Args:
+            toolset: 工具集合，为 ``None`` 时返回全量激活缓存
+
+        Returns:
+            Google GenAI 格式的声明字典
+        """
         if self._google_cache is None:
             return {}
         if toolset is None:
             return self._google_cache
 
         names_set = {t.name for t in toolset}
-        declarations: dict[str, Any] = {}
-        if "function_declarations" in self._google_cache:
-            filtered = [
-                t
-                for t in self._google_cache["function_declarations"]
-                if t["name"] in names_set
-            ]
-            if filtered:
-                declarations["function_declarations"] = filtered
-        return declarations
+        filtered = [
+            t
+            for t in self._google_cache.get("function_declarations", ())
+            if t["name"] in names_set
+        ]
+        return {"function_declarations": filtered} if filtered else {}
 
 
 class ToolCalls(ServiceBase):
-    """工具调用"""
+    """工具调用服务门面：聚合工具注册表、预设管理、Schema 缓存与执行引擎"""
+
+    _tool_manager: ToolManager | None = None
 
     @classmethod
     def factory(cls, config: atriConfig) -> ToolCalls:
+        """由依赖注入容器构造 ``ToolCalls`` 服务实例并绑定配置热更新回调
+
+        Args:
+            config: 全局配置对象
+
+        Returns:
+            初始化完成的 ``ToolCalls`` 实例
+        """
         instance = cls(config.file_path.tool_calls)
-        instance._preset_manager.load_presets_from_config(
-            config.tool_presets, instance._registry
-        )
-        # 配置段变更时由回调重建预设，WebUI 保存后无需手动刷新
+        instance.load_presets_from_config(config.tool_presets, _notify=False)
         config.on_change("tool_presets", instance._on_presets_config_changed)
         return instance
 
     def __init__(self, tool_path: Path) -> None:
-        self.log: Logger = container.get_by_type(Logger).getChild("ToolCalls")
-        self._tool_manager: ToolManager = container.get("MCP")
+        """初始化工具调用服务，扫描本地工具、同步 MCP 工具并构建 Schema 缓存
 
-        # 子组件
+        Args:
+            tool_path: 本地工具根目录
+        """
+        self.log: Logger = container.get_by_type(Logger).getChild("ToolCalls")
+        self._tool_manager: ToolManager | None = container.get("MCP")
+
         self._registry = ToolRegistry(self.log)
         self._preset_manager = ToolPresetManager(self.log)
         self._schema_cache = ToolSchemaCache(self.log)
         self._executor = ToolExecutionEngine(self.log)
-        self._deferred_prompt_cache: Dict[str, str] = {}
-        """待发现工具提示词段落缓存"""
-        self._change_listeners: List[Callable[[], None]] = []
-        """工具或预设变更回调订阅列表"""
+        self._deferred_prompt_cache: dict[str, str] = {}
+        self._change_listeners: list[Callable[[], None]] = []
         self._tool_path: Path = tool_path
-        """本地工具根目录"""
 
-        self._registry.get_files_in_folder(
-            str(tool_path)
-        )
+        self._registry.get_files_in_folder(str(tool_path))
         self._registry._load_registered_tools()
         self._load_sandbox_tools()
 
-        # 同步 MCP 工具（可能尚未发现，后续通过回调增量更新）
         mcp_tools = self._tool_manager.get_mcp_func_tools()
         if mcp_tools:
             self._registry.sync_mcp_tools(mcp_tools, server_name=None)
 
-        # 构建初始缓存
         self._schema_cache.build_tool_description_cache(self._registry.func_list)
-
-        # 注册 MCP 工具变更回调
         self._tool_manager.set_on_tools_changed(self._on_mcp_tools_changed)
 
-
     @classmethod
-    def register(cls, tool_json: dict):
-        """工具注册装饰器"""
+    def register(
+        cls, tool_json: dict[str, Any]
+    ) -> Callable[[ToolHandler], ToolHandler]:
+        """工具注册装饰器（完整 dict 参数）
+
+        Args:
+            tool_json: 工具定义字典
+
+        Returns:
+            工具注册装饰器
+        """
         return ToolRegistry.register(tool_json)
 
     @classmethod
@@ -758,38 +936,32 @@ class ToolCalls(ServiceBase):
         cls,
         name: str,
         description: str,
-        properties: dict | None = None,
+        properties: dict[str, Any] | None = None,
         concurrent: bool = False,
         background: bool = False,
         active: bool = True,
-        chat_scope: str = "both",
-        required: List[str] | None = None,
-    ):
+        chat_scope: ChatScope = "both",
+        required: list[str] | None = None,
+    ) -> Callable[[ToolHandler], ToolHandler]:
         """工具注册装饰器（便捷版）
 
         Args:
             name: 工具名称，全局唯一标识
             description: 工具功能描述，供 LLM 理解工具用途
-            properties: 工具参数 properties 字典，默认为 None
-            concurrent: 是否允许并发执行，默认为 False
-            background: 是否为后台任务，默认为 False
-            active: 是否启用，默认为 True
-            required: 必填参数名列表，默认为 None
+            properties: 工具参数 properties 字典，默认为 ``None``
+            concurrent: 是否允许并发执行，默认为 ``False``
+            background: 是否为后台任务，默认为 ``False``
+            active: 是否启用，默认为 ``True``
+            chat_scope: 适用会话场景，默认为 ``"both"``
+            required: 必填参数名列表，默认为 ``None``
 
-        Usage::
-
-            @ToolCalls.register_tool(
-                name="my_tool",
-                description="工具描述",
-                properties={
-                    "param": {"type": "string", "description": "参数描述"}
-                }
-            )
-            async def my_tool(param: str):
-                ...
+        Returns:
+            工具注册装饰器
         """
         return ToolRegistry.register_tool(
-            name, description, properties,
+            name,
+            description,
+            properties,
             concurrent=concurrent,
             background=background,
             active=active,
@@ -797,43 +969,35 @@ class ToolCalls(ServiceBase):
             required=required,
         )
 
-
     async def calls(
-        self, tool_name: str, arguments_str: str, message_data: atriMessageEvent
+        self,
+        tool_name: str,
+        arguments_str: str,
+        message_data: atriMessageEvent | None,
     ) -> CallToolResult | Any:
-        """调用工具
+        """按工具名与 JSON 参数字符串执行工具
 
         Args:
             tool_name: 工具名
             arguments_str: JSON 字符串参数
-            message_data: 聊天消息事件上下文
+            message_data: 聊天消息事件上下文（面板独立测试时可为 ``None``）
 
         Returns:
             工具执行结果
 
         Raises:
-            Exception: 工具未找到
+            Exception: 工具未找到或执行异常
         """
         func_tool = self._registry.get_func(tool_name)
         if func_tool is None:
             raise Exception(f"Request function {tool_name} not found.")
-        return await self._execute_tool(func_tool, arguments_str, message_data)
-
-    async def _execute_tool(
-        self, func_tool: FunctionTool, arguments_str: str, message_data: atriMessageEvent
-    ) -> Any:
-        """统一工具执行分发 —— 委托给 func_tool.execute() 多态方法
-
-        - LocalTool: 调用 handler,自动注入 message_data
-        - MCPTool: 通过 MCP 客户端会话调用远程工具
-        """
-        args: dict = json.loads(arguments_str)
+        args: dict[str, Any] = json.loads(arguments_str)
         return await func_tool.execute(message_data=message_data, **args)
 
     def on_tools_changed(self, callback: Callable[[], None]) -> Callable[[], None]:
         """订阅工具或预设变更事件
 
-        当本地工具重载、MCP 工具同步、预设重载或预设工具增删时触发回调。
+        当本地工具重载、MCP 工具同步、预设重载或预设工具增删时触发回调
 
         Args:
             callback: 无参同步回调函数
@@ -858,20 +1022,39 @@ class ToolCalls(ServiceBase):
             except Exception as e:
                 self.log.error(f"工具变更回调执行失败 ({callback!r}): {e}", exc_info=True)
 
-    async def _on_mcp_tools_changed(
-        self, server_name: str | None, mcp_func_list: List[FunctionTool]
-    ) -> None:
-        """当 ToolManager 中 MCP 工具发生变更时触发"""
-        self._registry.sync_mcp_tools(mcp_func_list, server_name=server_name)
-        self._schema_cache.build_tool_description_cache(self._registry.func_list)
+    def _invalidate_and_notify(self, *, rebuild_schema: bool = False) -> None:
+        """统一清理待发现提示词缓存（可选重建 Schema 缓存）并通知订阅者
+
+        Args:
+            rebuild_schema: 是否同时重建三种协议的 Schema 缓存
+        """
+        if rebuild_schema:
+            self._schema_cache.build_tool_description_cache(self._registry.func_list)
         self._deferred_prompt_cache.clear()
         self._notify_tools_changed()
+
+    async def _on_mcp_tools_changed(
+        self, server_name: str | None, mcp_func_list: list[FunctionTool]
+    ) -> None:
+        """当 ``ToolManager`` 中 MCP 工具发生变更时同步注册表、预设与缓存
+
+        Args:
+            server_name: 变更的 MCP 服务名，``None`` 表示全量同步
+            mcp_func_list: 最新 MCP 工具列表
+        """
+        self._registry.sync_mcp_tools(mcp_func_list, server_name=server_name)
+        self._preset_manager.refresh_loaded_presets()
+        self._invalidate_and_notify(rebuild_schema=True)
         self.log.info(
             f"MCP 工具已同步 (server={server_name}, total={len(self._registry.func_list)})"
         )
 
     def _build_full_toolset(self) -> ToolSetModel:
-        """从当前注册表构建全量工具集合"""
+        """从当前注册表构建全量工具集合
+
+        Returns:
+            包含当前全部已注册工具的 ``ToolSet``
+        """
         toolset = ToolSetModel()
         for func_tool in self._registry.func_list:
             toolset.add_tool(func_tool)
@@ -880,17 +1063,17 @@ class ToolCalls(ServiceBase):
     def resolve_toolset(
         self,
         full_toolset: ToolSetModel | None = None,
-        names: List[str] | None = None,
+        names: list[str] | None = None,
         preset: str | None = None,
         chat_type: str | None = None,
     ) -> ToolSetModel:
-        """解析工具集合:preset 优先于 names,均未指定时返回全量集合
+        """解析工具集合：``preset`` 优先于 ``names``，均未指定时返回全量集合
 
         Args:
-            full_toolset: 全量工具集合（用于按 names 筛选），为 None 时自动从当前注册表构建
+            full_toolset: 全量工具集合（用于按 ``names`` 筛选），为 ``None`` 时从当前注册表构建
             names: 工具名称列表
             preset: 预设名称
-            chat_type: 会话场景("group"/"private"),指定后剔除不适用该场景的工具
+            chat_type: 会话场景（"group" / "private"），指定后剔除不适用该场景的工具
 
         Returns:
             解析后的工具集合
@@ -903,12 +1086,12 @@ class ToolCalls(ServiceBase):
         self,
         toolset: ToolSetModel | None = None,
         omit_empty_parameter_field: bool = False,
-    ) -> list:
-        """获取 OpenAI 格式工具描述，可按 ToolSet 过滤
+    ) -> list[dict[str, Any]]:
+        """获取 OpenAI 格式工具描述，可按 ``ToolSet`` 过滤
 
         Args:
-            toolset: 工具集合，为 None 时返回全量缓存
-            omit_empty_parameter_field: 是否省略空参数工具
+            toolset: 工具集合，为 ``None`` 时返回全量缓存
+            omit_empty_parameter_field: 是否省略空参数工具的 ``parameters`` 字段
 
         Returns:
             OpenAI 格式工具描述列表
@@ -920,57 +1103,82 @@ class ToolCalls(ServiceBase):
     def get_func_desc_openai_style(
         self,
         omit_empty_parameter_field: bool = False,
-        names: List[str] | None = None,
+        names: list[str] | None = None,
         preset: str | None = None,
         chat_type: str | None = None,
-    ) -> list:
-        """获取 OpenAI 格式工具描述，支持按 preset 或 names 过滤"""
-        full = self._build_full_toolset()
-        resolved = self._preset_manager.resolve_toolset(full, names, preset, chat_type)
+    ) -> list[dict[str, Any]]:
+        """获取 OpenAI 格式工具描述，支持按 ``preset`` 或 ``names`` 过滤
+
+        Args:
+            omit_empty_parameter_field: 是否省略空参数工具的 ``parameters`` 字段
+            names: 工具名称列表
+            preset: 预设名称
+            chat_type: 会话场景（"group" / "private"）
+
+        Returns:
+            OpenAI 格式工具描述列表
+        """
+        resolved = self.resolve_toolset(names=names, preset=preset, chat_type=chat_type)
         return self._schema_cache.get_openai(omit_empty_parameter_field, toolset=resolved)
 
     def get_func_desc_anthropic_style(
         self,
-        names: List[str] | None = None,
+        names: list[str] | None = None,
         preset: str | None = None,
         chat_type: str | None = None,
-    ) -> list:
-        """获取 Anthropic 格式工具描述，支持按 preset 或 names 过滤"""
-        full = self._build_full_toolset()
-        resolved = self._preset_manager.resolve_toolset(full, names, preset, chat_type)
+    ) -> list[dict[str, Any]]:
+        """获取 Anthropic 格式工具描述，支持按 ``preset`` 或 ``names`` 过滤
+
+        Args:
+            names: 工具名称列表
+            preset: 预设名称
+            chat_type: 会话场景（"group" / "private"）
+
+        Returns:
+            Anthropic 格式工具描述列表
+        """
+        resolved = self.resolve_toolset(names=names, preset=preset, chat_type=chat_type)
         return self._schema_cache.get_anthropic(toolset=resolved)
 
     def get_func_desc_google_genai_style(
         self,
-        names: List[str] | None = None,
+        names: list[str] | None = None,
         preset: str | None = None,
         chat_type: str | None = None,
-    ) -> dict:
-        """获取 Google GenAI 格式工具描述，支持按 preset 或 names 过滤"""
-        full = self._build_full_toolset()
-        resolved = self._preset_manager.resolve_toolset(full, names, preset, chat_type)
+    ) -> dict[str, Any]:
+        """获取 Google GenAI 格式工具描述，支持按 ``preset`` 或 ``names`` 过滤
+
+        Args:
+            names: 工具名称列表
+            preset: 预设名称
+            chat_type: 会话场景（"group" / "private"）
+
+        Returns:
+            Google GenAI 格式工具描述字典
+        """
+        resolved = self.resolve_toolset(names=names, preset=preset, chat_type=chat_type)
         return self._schema_cache.get_google(toolset=resolved)
 
     def get_deferred_tools(
         self, preset_name: str, chat_type: str | None = None
-    ) -> List[FunctionTool]:
-        """返回指定预设的待发现(deferred)工具列表
+    ) -> list[FunctionTool]:
+        """返回指定预设的待发现（deferred）工具列表
 
-        按预设配置的 deferred 名单从注册表解析，跳过未注册或未激活的工具；
-        指定 ``chat_type`` 时同时剔除不适用该场景的工具。
+        按预设配置的 deferred 名单从注册表解析（含 ``{"mcp": [...]}`` 展开），
+        跳过未注册或未激活的工具；指定 ``chat_type`` 时同时剔除不适用该场景的工具
 
         Args:
             preset_name: 预设名
-            chat_type: 会话场景("group"/"private"),None 表示不过滤
+            chat_type: 会话场景（"group" / "private"），``None`` 表示不过滤
 
         Returns:
             待发现且可用的工具列表
         """
-        names = self._preset_manager.deferred.get(preset_name, [])
+        entries = self._preset_manager.deferred.get(preset_name, [])
         tools = [
             t
-            for n in names
-            if (t := self._registry.get_func(n)) is not None and t.active
+            for t in self._preset_manager.resolve_entries(entries, self._registry)
+            if t.active
         ]
         if chat_type is not None:
             tools = [t for t in tools if t.chat_scope in ("both", chat_type)]
@@ -983,15 +1191,15 @@ class ToolCalls(ServiceBase):
         target_toolset: ToolSetModel,
         preset_name: str = "",
         chat_type: str | None = None,
-    ) -> List[FunctionTool]:
+    ) -> list[FunctionTool]:
         """搜索待发现工具并将命中项加入目标工具集合（本轮生效）
 
         Args:
             query: 搜索关键词
             limit: 最多启用工具数量
             target_toolset: 目标工具集合（本轮副本），命中工具将加入其中
-            preset_name: 预设名，用于定位待发现名单
-            chat_type: 会话场景("group"/"private"),None 表示不过滤
+            preset_name: 预设名，用于定位待发现名单；为空时检索全量激活工具
+            chat_type: 会话场景（"group" / "private"），``None`` 表示不过滤
 
         Returns:
             命中并已加入目标集合的工具列表
@@ -999,8 +1207,7 @@ class ToolCalls(ServiceBase):
         if preset_name:
             deferred_tools = self.get_deferred_tools(preset_name, chat_type)
         else:
-            full = self._build_full_toolset()
-            deferred_tools = [t for t in full if t.active]
+            deferred_tools = [t for t in self._build_full_toolset() if t.active]
             if chat_type is not None:
                 deferred_tools = [
                     t for t in deferred_tools if t.chat_scope in ("both", chat_type)
@@ -1026,7 +1233,7 @@ class ToolCalls(ServiceBase):
 
         Args:
             preset_name: 预设名
-            chat_type: 会话场景("group"/"private"),None 表示不过滤
+            chat_type: 会话场景（"group" / "private"），``None`` 表示不过滤
 
         Returns:
             提示词段落文本；无待发现工具时返回空字符串
@@ -1042,14 +1249,9 @@ class ToolCalls(ServiceBase):
             lines = [
                 "<待发现执行工具>",
                 "以下工具当前未直接暴露给你，但可以通过 tool_search 工具发现并在后续轮次中使用：",
-            ]
-            lines += [
-                f"{i + 1}. {t.name}: {t.description}"
-                for i, t in enumerate(deferred)
-            ]
-            lines += [
+                *(f"{i + 1}. {t.name}: {t.description}" for i, t in enumerate(deferred)),
                 "",
-                "如需其中某个工具，请先调用 tool_search。tool_search 只负责发现工具，不直接执行",
+                "如需其中某个工具，请先调用 tool_searchtool_search 只负责发现工具，不直接执行",
                 "</待发现执行工具>",
             ]
             text = "\n".join(lines)
@@ -1058,17 +1260,11 @@ class ToolCalls(ServiceBase):
         return text
 
     def build_tool_description_cache(self) -> None:
-        """重建工具描述缓存"""
-        self._schema_cache.build_tool_description_cache(self._registry.func_list)
-        self._deferred_prompt_cache.clear()
-        self._notify_tools_changed()
+        """重建工具描述缓存并通知订阅者"""
+        self._invalidate_and_notify(rebuild_schema=True)
 
     def _load_sandbox_tools(self) -> None:
-        """加载/重载沙盒依赖工具（run_python_code / run_command / send_file / add_file）
-
-        按当前沙盒环境重新生成 tool_json（描述与 active），并注册到注册表；
-        add_func 按工具名去重，因此初始化与 reload_local_tools 可重复调用。
-        """
+        """加载或重载沙盒依赖工具（按当前沙盒环境生成描述与启用状态）"""
         from atribot.LLMchat.tools.sandbox_tools import tools as sandbox_tools
         from atribot.LLMchat.tools.sandbox_tools.env import build_tool_json
 
@@ -1084,98 +1280,128 @@ class ToolCalls(ServiceBase):
                 required=tool_json.get("required"),
             )
 
-    def reload_local_tools(self) -> List[str]:
-        """全量重载本地工具（保留 MCP 工具）
+    def reload_local_tools(self) -> list[str]:
+        """全量重载本地工具（保留已连接的 MCP 工具）
 
         移除全部本地工具后重新扫描工具目录、重跑装饰器注册与沙盒工具注册，
-        再按 config 重新解析预设、重建 schema 缓存并清空待发现提示词缓存。
-        MCP 工具不参与重载（其有独立的增量同步/重连回调）。
+        再按当前配置重新解析预设、重建 Schema 缓存并通知订阅者
 
         Returns:
-            本次重载的本地工具名列表
+            本次重载后的本地工具名列表
         """
-        # 保留 MCP 工具，丢弃全部本地工具
         self._registry.func_list = [
-            t for t in self._registry.func_list if isinstance(t, MCPTool)
+            t for t in self._registry.func_list if t.mcp_server_name is not None
         ]
 
-        # 重扫目录工具
-        self._registry.get_files_in_folder(
-            str(self._tool_path)
-        )
-        # 装饰器注册的静态工具（sub_agent 等）
+        self._registry.get_files_in_folder(str(self._tool_path))
         self._registry._load_registered_tools()
-        # 沙盒依赖工具（按当前环境重新生成描述与 active）
         self._load_sandbox_tools()
 
-        # 预设重解析（ToolSet 持有 LocalTool 引用，需重绑到新对象）
-        config = container.get("config")
-        self._preset_manager.presets.clear()
+        config: atriConfig = container.get("config")
         self.load_presets_from_config(config.tool_presets, _notify=False)
-
-        # 重建 schema 缓存后再统一触发一次通知（确保订阅者读取到新 schema）
-        self._schema_cache.build_tool_description_cache(self._registry.func_list)
-        self._notify_tools_changed()
+        self._invalidate_and_notify(rebuild_schema=True)
 
         return [
-            t.name for t in self._registry.func_list if not isinstance(t, MCPTool)
+            t.name for t in self._registry.func_list if t.mcp_server_name is None
         ]
 
     def register_preset(self, preset_name: str, toolset: ToolSetModel) -> None:
-        """注册一个工具预设组"""
+        """注册一个工具预设组并刷新缓存
+
+        Args:
+            preset_name: 预设名称
+            toolset: 工具集合实例
+        """
         self._preset_manager.register_preset(preset_name, toolset)
-        self._deferred_prompt_cache.clear()
-        self._notify_tools_changed()
+        self._invalidate_and_notify()
 
     def remove_preset(self, preset_name: str) -> None:
-        """删除一个工具预设组"""
+        """删除一个工具预设组并刷新缓存
+
+        Args:
+            preset_name: 预设名称
+        """
         self._preset_manager.remove_preset(preset_name)
-        self._deferred_prompt_cache.clear()
-        self._notify_tools_changed()
+        self._invalidate_and_notify()
 
     def load_presets_from_config(
-        self, presets_config: Dict[str, Any], *, _notify: bool = True
+        self, presets_config: dict[str, Any], *, _notify: bool = True
     ) -> None:
-        """从配置字典批量加载预设组（先清空，保证被删掉的预设不残留）"""
+        """从配置字典批量加载预设组（先清空旧预设，并按需拉起引用的 MCP 服务）
+
+        Args:
+            presets_config: 预设配置字典
+            _notify: 是否触发工具变更通知回调
+        """
+        mcp_servers = ToolManager.collect_preset_mcp_servers(presets_config)
+        if mcp_servers and self._tool_manager is not None:
+            self._tool_manager.ensure_servers_started(mcp_servers)
         self._preset_manager.presets.clear()
         self._preset_manager.load_presets_from_config(presets_config, self._registry)
         self._deferred_prompt_cache.clear()
         if _notify:
             self._notify_tools_changed()
 
-    def _on_presets_config_changed(self, presets_config: Any) -> None:
-        """`tool_presets` 配置段变更回调（WebUI 保存后立即生效）"""
+    def _on_presets_config_changed(self, presets_config: dict[str, Any] | None) -> None:
+        """响应 ``tool_presets`` 配置段热更新回调
+
+        Args:
+            presets_config: 更新后的预设配置字典
+        """
         self.load_presets_from_config(presets_config or {})
 
     async def modify_preset_tools(
-        self, preset_name: str, op: str, tools: List[str], group: str = "default"
+        self,
+        preset_name: str,
+        op: PresetOp,
+        tools: list[str],
+        group: PresetGroup = "default",
     ) -> None:
-        """修改工具预设内的工具 (增/删)，并持久化到 config.json
+        """修改工具预设内的工具（增/删），并持久化到 ``config.json``
 
-        group 可选 ``"default"``（默认启用组）或 ``"deferred"``（待发现组），两组互斥。
+        Args:
+            preset_name: 预设组名称
+            op: 操作类型（``"add"`` 或 ``"remove"``）
+            tools: 工具名列表
+            group: 目标分组（``"default"`` 或 ``"deferred"``），两组互斥
         """
         await self._preset_manager.modify_preset_tools(preset_name, op, tools, group=group)
-        self._schema_cache.build_tool_description_cache(self._registry.func_list)
-        self._deferred_prompt_cache.clear()
-        self._notify_tools_changed()
+        self._invalidate_and_notify(rebuild_schema=True)
 
     @property
-    def presets(self) -> Dict[str, ToolSetModel]:
-        """工具预设字典"""
+    def presets(self) -> dict[str, ToolSetModel]:
+        """获取所有已注册的工具预设字典"""
         return self._preset_manager.presets
 
-    def get_preset_deferred_names(self, preset_name: str) -> List[str]:
-        """获取预设的待发现（deferred）工具名单；未配置时返回空列表"""
-        return list((self._preset_manager.deferred or {}).get(preset_name, []))
+    def get_preset_deferred_names(self, preset_name: str) -> list[str]:
+        """获取预设待发现（deferred）组展开后的工具名称列表
+
+        Args:
+            preset_name: 预设名称
+
+        Returns:
+            展开后的工具名列表（含尚未加载的普通工具名字符串）；未配置时返回空列表
+        """
+        entries = self._preset_manager.deferred.get(preset_name, [])
+        if not entries:
+            return []
+        resolved = [
+            t.name
+            for t in self._preset_manager.resolve_entries(entries, self._registry)
+        ]
+        for entry in entries:
+            if type(entry) is str and entry not in resolved:
+                resolved.append(entry)
+        return resolved
 
     @property
-    def func_list(self) -> List[FunctionTool]:
-        """当前所有已加载工具列表"""
+    def func_list(self) -> list[FunctionTool]:
+        """获取当前所有已加载的工具列表"""
         return self._registry.func_list
 
     @property
     def executor(self) -> ToolExecutionEngine:
-        """获取工具执行引擎实例"""
+        """获取工具批量执行引擎实例"""
         return self._executor
 
     def get_func(self, name: str) -> FunctionTool | None:
@@ -1185,6 +1411,6 @@ class ToolCalls(ServiceBase):
             name: 工具名称
 
         Returns:
-            工具对象，未找到时为 None
+            工具对象，未找到时为 ``None``
         """
         return self._registry.get_func(name)

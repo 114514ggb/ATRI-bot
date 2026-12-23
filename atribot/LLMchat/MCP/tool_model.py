@@ -62,6 +62,8 @@ class FunctionTool:
         """是否启用"""
         self.chat_scope: str = chat_scope if chat_scope in ("group", "private", "both") else "both"
         """适用会话场景:"group"(仅群聊)/"private"(仅私聊)/"both"(通用)"""
+        self.mcp_server_name: str | None = None
+        """所属 MCP 服务名称（本地工具为 None）"""
 
     async def execute(
         self, message_data: atriMessageEvent, **kwargs: Any
@@ -269,9 +271,7 @@ class ToolSet:
         """
         for i, existing_tool in enumerate(self.tools):
             if existing_tool.name == tool.name:
-                existing_active = bool(getattr(existing_tool, "active", True))
-                new_active = bool(getattr(tool, "active", True))
-                if new_active or not existing_active:
+                if tool.active or not existing_tool.active:
                     self.tools[i] = tool
                 return
         self.tools.append(tool)

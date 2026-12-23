@@ -182,7 +182,10 @@
                 "memory_storage",
                 "load_skill_prompt",
                 "tool_search",
-                "sub_agent"
+                "sub_agent",
+                {
+                    "mcp": []
+                }
             ],
             "deferred": [
                 "run_python_code",
@@ -197,7 +200,10 @@
                 "read_multimodal_content",
                 "send_image_message",
                 "send_speech_message",
-                "schedule_self_trigger"
+                "schedule_self_trigger",
+                {
+                    "mcp": []
+                }
             ]
         },
         "private_chat": [
@@ -205,7 +211,10 @@
             "memory_search",
             "load_skill_prompt",
             "tool_search",
-            "schedule_self_trigger"
+            "schedule_self_trigger",
+            {
+                "mcp": []
+            }
         ],
         "agency_Agent": [
             "run_command",
@@ -217,14 +226,20 @@
             "get_user_info",
             "memory_search",
             "web_search",
-            "web_extract"
+            "web_extract",
+            {
+                "mcp": []
+            }
         ],
         "webui": {
             "default": [
                 "web_search",
                 "tool_search",
                 "memory_search",
-                "get_user_info"
+                "get_user_info",
+                {
+                    "mcp": []
+                }
             ],
             "deferred": [
                 "run_python_code",
@@ -239,7 +254,10 @@
                 "send_image_message",
                 "send_speech_message",
                 "sub_agent",
-                "schedule_self_trigger"
+                "schedule_self_trigger",
+                {
+                    "mcp": []
+                }
             ]
         },
         "使用全部工具": null

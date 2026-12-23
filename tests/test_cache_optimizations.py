@@ -27,7 +27,7 @@ from atribot.LLMchat.MCP.tool_calls import (
     ToolRegistry,
     ToolSchemaCache,
 )
-from atribot.LLMchat.MCP.tool_model import LocalTool, ToolSet
+from atribot.LLMchat.MCP.tool_model import LocalTool, MCPTool, ToolSet
 from atribot.LLMchat.memory.user_info_system import MAX_CACHE_SIZE, UserSystem
 
 
@@ -189,6 +189,58 @@ async def test_round_toolset_cached_and_refreshed_on_callbacks(
     mcp_dummy = LocalTool(name="mcp_weather", description="天气", handler=lambda **_: None)
     await tc._on_mcp_tools_changed("weather_srv", [mcp_dummy])
     assert chat._cached_toolset_template is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_dict_preset_expands_and_starts_servers(tmp_path) -> None:
+    from atribot.LLMchat.MCP.mcp_tool_manager import ToolManager
+    from atribot.web_panel.routes.config import _validate_tool_presets
+
+    tc = _make_stub_tool_calls()
+    mcp_cfg_path = tmp_path / "mcp_server.json"
+    mcp_cfg_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "fetch": {
+                        "command": "uvx",
+                        "args": ["mcp-server-fetch"],
+                        "active": False,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tm = ToolManager(mcp_cfg_path)
+    tc._tool_manager = tm
+
+    presets_cfg = {
+        "group_chat": {
+            "default": ["web_search", "tool_search", {"mcp": ["fetch"]}],
+            "deferred": [{"mcp": ["maps"]}],
+        }
+    }
+    assert _validate_tool_presets({"tool_presets": presets_cfg}) == []
+    assert ToolManager.collect_preset_mcp_servers(presets_cfg) == {"fetch", "maps"}
+
+    tc.load_presets_from_config(presets_cfg)
+    queued = tm.mcp_service_queue.get_nowait()
+    assert queued["type"] == "init" and queued["name"] == "fetch"
+
+    fetch_t1 = MCPTool("fetch_url", "抓取网页", {}, None, None, "fetch")  # type: ignore[arg-type]
+    fetch_t2 = MCPTool("fetch_html", "抓取HTML", {}, None, None, "fetch")  # type: ignore[arg-type]
+    maps_t1 = MCPTool("maps_geo", "地理编码", {}, None, None, "maps")  # type: ignore[arg-type]
+
+    await tc._on_mcp_tools_changed("fetch", [fetch_t1, fetch_t2])
+    await tc._on_mcp_tools_changed("maps", [fetch_t1, fetch_t2, maps_t1])
+
+    assert tc.resolve_toolset(preset="group_chat").names() == [
+        "web_search",
+        "fetch_url",
+        "fetch_html",
+    ]
+    assert [t.name for t in tc.get_deferred_tools("group_chat")] == ["maps_geo"]
 
 
 # ---------- 2. ContextLifecycleManager 统一 time.time() 归档与按需存储 ----------
