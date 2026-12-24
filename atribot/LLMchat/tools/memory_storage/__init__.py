@@ -83,7 +83,7 @@ async def main(
         prefix = f"用户:{target_user_id}," if target_user_id else "知识库,"
         return (
             f"该记忆已存在({prefix}内容与现有记忆重复)，无需重复存储。"
-            f"如需修改或补充请使用对应的更新操作，避免浪费 token。"
+            f"如需修改或删除旧记忆，请通过 memory_search 查询对应的 memory_id 后使用 memory_update 工具更新"
         )
 
     return "存储记忆成功"

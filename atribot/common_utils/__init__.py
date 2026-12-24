@@ -28,6 +28,11 @@ from .file.media_utils import (
     url_to_video_mp4,
 )
 from .file.text_utils import download_text
+from .fulltext_query import (
+    build_pgroonga_query,
+    extract_fulltext_terms,
+    load_stopwords,
+)
 from .http_client import HTTPClient
 from .json_utils import extract_json_from_text
 from .llm_request_headers import resolve_request_body, resolve_request_headers
@@ -68,6 +73,7 @@ __all__ = [
     "MEMORY_GROUP_DECISION_API_USER_ID",
     "MEMORY_PRIVATE_API_USER_ID",
     "MEMORY_SUMMARIZE_API_USER_ID",
+    "build_pgroonga_query",
     "calculate_similarity",
     "compress_image",
     "convert_to_jpeg",
@@ -79,12 +85,14 @@ __all__ = [
     "estimate_tokens",
     "estimate_tools_tokens",
     "escape_cq_param",
+    "extract_fulltext_terms",
     "extract_json_from_text",
     "format_duration",
     "format_memory_records",
     "group_api_user_id",
     "HTTPClient",
     "is_qq",
+    "load_stopwords",
     "poll_until_done",
     "private_api_user_id",
     "resolve_request_body",

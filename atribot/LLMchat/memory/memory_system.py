@@ -1,3 +1,4 @@
+import time
 from collections.abc import Mapping
 from logging import Logger
 from typing import Any, Dict, List, Optional
@@ -230,6 +231,199 @@ class MemorySystem:
             update_stats=update_stats,
             headers=headers,
         )
+
+    async def vector_recall(
+        self,
+        query_text: str,
+        *,
+        limit: int = 10,
+        user_id: Optional[int] = None,
+        group_id: Optional[int] = None,
+        start_time: Optional[int] = None,
+        end_time: Optional[int] = None,
+        category: Optional[MemoryCategory] = None,
+        min_importance: int = 1,
+        min_credibility: int = 1,
+        only_knowledge_base: bool = False,
+        exclude_knowledge_base: bool = False,
+        vector_distance_threshold: float = 0.5,
+        vector_candidates: int = 40,
+        rrf_k: int = 60,
+        vector_weight: float = 1.0,
+        importance_weight: float = 0.4,
+        access_weight: float = 0.1,
+        time_decay_weight: float = 0.3,
+        update_stats: bool = False,
+        headers: Mapping[str, Any] | None = None,
+    ) -> list[Record]:
+        """纯语义向量检索接口，融合重要度与时间衰减评分。
+
+        Args:
+            query_text: 查询文本。
+            limit: 返回条数上限，默认 10。
+            user_id: 用户 ID 过滤条件。
+            group_id: 群组 ID 过滤条件。
+            start_time: 事件起始时间戳（Unix 秒，包含）。
+            end_time: 事件结束时间戳（Unix 秒，包含）。
+            category: 记忆分类过滤。
+            min_importance: 最低重要度阈值（1~10）。
+            min_credibility: 最低可信度阈值（1~10）。
+            only_knowledge_base: 是否仅检索知识库记忆。
+            exclude_knowledge_base: 是否排除知识库记忆。
+            vector_distance_threshold: 余弦距离上限，默认 0.5。
+            vector_candidates: 向量候选集大小下限，默认 40。
+            rrf_k: RRF 平滑常数，默认 60。
+            vector_weight: 向量排名得分权重，默认 1.0。
+            importance_weight: 重要度附加分权重，默认 0.4。
+            access_weight: 访问频次附加分权重，默认 0.1。
+            time_decay_weight: 时间衰减权重，默认 0.3。
+            update_stats: 是否更新命中记录的访问统计。
+            headers: 覆盖供应商配置的自定义请求头。
+
+        Returns:
+            list[Record]: 按综合向量评分降序排列的记忆记录列表。
+        """
+        return await self.retriever.vector_recall(
+            query_text=query_text,
+            limit=limit,
+            user_id=user_id,
+            group_id=group_id,
+            start_time=start_time,
+            end_time=end_time,
+            category=category,
+            min_importance=min_importance,
+            min_credibility=min_credibility,
+            only_knowledge_base=only_knowledge_base,
+            exclude_knowledge_base=exclude_knowledge_base,
+            vector_distance_threshold=vector_distance_threshold,
+            vector_candidates=vector_candidates,
+            rrf_k=rrf_k,
+            vector_weight=vector_weight,
+            importance_weight=importance_weight,
+            access_weight=access_weight,
+            time_decay_weight=time_decay_weight,
+            update_stats=update_stats,
+            headers=headers,
+        )
+
+    async def fulltext_recall(
+        self,
+        query_text: str,
+        *,
+        limit: int = 10,
+        user_id: Optional[int] = None,
+        group_id: Optional[int] = None,
+        start_time: Optional[int] = None,
+        end_time: Optional[int] = None,
+        category: Optional[MemoryCategory] = None,
+        min_importance: int = 1,
+        min_credibility: int = 1,
+        only_knowledge_base: bool = False,
+        exclude_knowledge_base: bool = False,
+        fulltext_candidates: int = 40,
+        rrf_k: int = 60,
+        fulltext_weight: float = 1.0,
+        importance_weight: float = 0.4,
+        access_weight: float = 0.1,
+        time_decay_weight: float = 0.3,
+        update_stats: bool = False,
+    ) -> list[Record]:
+        """纯全文关键词检索接口（PGroonga 分词 OR 查询），不调用 embedding。
+
+        Args:
+            query_text: 查询文本。
+            limit: 返回条数上限，默认 10。
+            user_id: 用户 ID 过滤条件。
+            group_id: 群组 ID 过滤条件。
+            start_time: 事件起始时间戳（Unix 秒，包含）。
+            end_time: 事件结束时间戳（Unix 秒，包含）。
+            category: 记忆分类过滤。
+            min_importance: 最低重要度阈值（1~10）。
+            min_credibility: 最低可信度阈值（1~10）。
+            only_knowledge_base: 是否仅检索知识库记忆。
+            exclude_knowledge_base: 是否排除知识库记忆。
+            fulltext_candidates: 全文候选集大小下限，默认 40。
+            rrf_k: RRF 平滑常数，默认 60。
+            fulltext_weight: 全文排名得分权重，默认 1.0。
+            importance_weight: 重要度附加分权重，默认 0.4。
+            access_weight: 访问频次附加分权重，默认 0.1。
+            time_decay_weight: 时间衰减权重，默认 0.3。
+            update_stats: 是否更新命中记录的访问统计。
+
+        Returns:
+            list[Record]: 按综合全文评分降序排列的记忆记录列表。
+        """
+        return await self.retriever.fulltext_recall(
+            query_text=query_text,
+            limit=limit,
+            user_id=user_id,
+            group_id=group_id,
+            start_time=start_time,
+            end_time=end_time,
+            category=category,
+            min_importance=min_importance,
+            min_credibility=min_credibility,
+            only_knowledge_base=only_knowledge_base,
+            exclude_knowledge_base=exclude_knowledge_base,
+            fulltext_candidates=fulltext_candidates,
+            rrf_k=rrf_k,
+            fulltext_weight=fulltext_weight,
+            importance_weight=importance_weight,
+            access_weight=access_weight,
+            time_decay_weight=time_decay_weight,
+            update_stats=update_stats,
+        )
+
+    async def update_memory(
+        self,
+        memory_id: int,
+        *,
+        event: str | None = None,
+        event_time: int | None = None,
+        category: MemoryCategory | None = None,
+        importance: int | None = None,
+        credibility: int | None = None,
+        headers: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """按 memory_id 更新已有记忆；若更新了 event 文本则自动重算语义向量。
+
+        Args:
+            memory_id: 目标记忆唯一 ID。
+            event: 新的记忆文本内容；为 ``None`` 时保留原文本且不重算向量。
+            event_time: 新的事件时间戳（Unix 秒）；当更新了 ``event`` 且未显式传入时默认取当前时间。
+            category: 新的记忆类型；为 ``None`` 时保持原值。
+            importance: 新的重要度（1~10）；为 ``None`` 时保持原值。
+            credibility: 新的可信度（1~10）；为 ``None`` 时保持原值。
+            headers: 覆盖供应商配置的自定义请求头。
+
+        Returns:
+            bool: 找到对应 ``memory_id`` 并更新成功时返回 ``True``，否则返回 ``False``。
+        """
+        event_vector = (
+            await self.rag.calculate_embedding(event, headers=headers, user_id=None)
+            if event is not None
+            else None
+        )
+        return await self.vector_store.update_memory(
+            memory_id,
+            event_time=int(time.time()) if (event is not None and event_time is None) else event_time,
+            event=event,
+            event_vector=event_vector,
+            category=category,
+            importance=importance,
+            credibility=credibility,
+        )
+
+    async def delete_memory(self, memory_id: int) -> bool:
+        """按 memory_id 删除单条记忆。
+
+        Args:
+            memory_id: 待删除记忆的唯一 ID。
+
+        Returns:
+            bool: 成功删除时返回 ``True``，目标不存在时返回 ``False``。
+        """
+        return await self.vector_store.delete_memory(memory_id)
 
     async def cleanup_expired_memories(self) -> None:
         """清理过期且低价值的记忆"""

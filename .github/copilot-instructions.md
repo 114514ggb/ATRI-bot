@@ -328,8 +328,8 @@ async def main(**kwargs) -> Any:
 - **沙盒工具硬约束**：工具模块顶层**禁止** `container.get("SandBox")` —— 工具模块经 `exec_module` 执行且异常会被静默吞掉，会导致工具整体消失；统一在 `sandbox_tools/runtime.py` 内惰性获取（`get_sandbox()` / `require_sandbox()`）
 - 刷新入口：`/tools reload`、Web 面板 `POST /api/tools/refresh` 与 `POST /api/sandbox/refresh-tools`；沙盒 start/stop/restart 后自动刷新
 
-**已内置工具（18 个）**：
-- 检索 / 记忆：`web_search`、`web_extract`、`memory_search`、`memory_storage`、`get_user_info`、`get_stranger_info`
+**已内置工具（19 个）**：
+- 检索 / 记忆：`web_search`、`web_extract`、`memory_search`、`memory_storage`、`memory_update`、`get_user_info`、`get_stranger_info`
 - 代码 / 沙盒：`run_python_code`（沙盒 Python）、`run_command`（沙盒 Shell）、`send_file`（沙盒内文件送出）、`add_file`（文件上传沙盒）
 - 消息 / 互动：`send_image_message`、`send_speech_message`（TTS）、`set_group_ban`、`send_cloud_music`
 - 调度 / 协作：`schedule_self_trigger`（定时自触发新群聊思考）、`sub_agent`（子代理）、`load_skill_prompt`、`tool_search`（deferred 工具动态发现，见下一节）

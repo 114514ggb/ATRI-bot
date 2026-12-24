@@ -255,6 +255,7 @@
                 "run_command", "check_command", "kill_command",
                 "send_file","add_file",
                 "send_image_message",
+                "memory_update",
                 "schedule_self_trigger", "sub_agent"
             ]
         },
@@ -269,6 +270,7 @@
                 "run_command", "check_command", "kill_command",
                 "send_file","add_file",
                 "send_image_message","send_speech_message",
+                "memory_update",
                 "schedule_self_trigger"
             ]
         },

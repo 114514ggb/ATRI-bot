@@ -1,4 +1,3 @@
-import datetime
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -12,6 +11,7 @@ from atribot.common_utils import (
     download_text,
     estimate_tools_tokens,
     extract_json_from_text,
+    format_memory_records,
     private_api_user_id,
     url_to_audio_mp3,
     url_to_image_jpeg,
@@ -662,10 +662,14 @@ class ChatBasics(ABC):
         uid: str,
         dispatch_state: _ActionDispatchState | None = None,
     ) -> None:
-        """没有任何一步解析出有效 action 时提示原文"""
+        """收尾提示：工具轮数耗尽时提示用户，或无任何有效 action 时发送兜底原文"""
         if not self.chat_manager.turns.is_current(
             dispatch_state.turn if dispatch_state else None
         ):
+            return
+
+        if response.tool_rounds_exhausted:
+            await event.deliver_merge_text(f"[{uid}]工具调用轮数过多，已强制结束")
             return
 
         if not (dispatch_state and dispatch_state.executed):
@@ -739,7 +743,7 @@ class ChatBasics(ABC):
 
         except LLMSRequestFailed as e:
             last_error = e
-            self.log.exception(f"[{uid}]{scene}调用工具中途出现了错误:{e}\n尝试备用api!")
+            self.log.exception(f"[{uid}]{scene}请求中途出现了错误:{e}\n尝试备用api!")
             request.generation_response = e.get_response()
 
         except Exception as e:
@@ -1162,25 +1166,37 @@ class ChatBasics(ABC):
             return
 
         message_builder.add_text(f"<current_user_info>{await self.user_system.get_user_info(event.user_id)}</current_user_info>")
+        await self._append_recent_memory_snippet(
+            message_builder, user_id=event.user_id, text=event.event.pure_text
+        )
 
-        if (
-            len(event.event.pure_text) >= 5
-            and (memory := [
-                (
-                    f"user:{r[0]}",
-                    f"group:{r[1]}",
-                    datetime.datetime.fromtimestamp(r[2]).strftime("%Y-%m-%d %H:%M:%S"),
-                    r[2],
-                    f"可信度:{r[3]}",
-                )
-                for r in await self.memory_system.query_user_recently_memory(
-                    user_id=event.user_id,
-                    text=event.event.pure_text,
-                    limit=10,
-                )
-            ])
+    async def _append_recent_memory_snippet(
+        self,
+        message_builder: Any,
+        *,
+        user_id: int | None,
+        text: str,
+        query_slice: int | None = None,
+    ) -> None:
+        """当输入纯文本达到长度阈值时，检索用户近期相关记忆并追加到消息构建器。
+
+        Args:
+            message_builder: 当前轮次的 LLM 消息构建器实例。
+            user_id: 当前发言用户的 QQ 号；为 ``None`` 时跳过检索。
+            text: 用于判断长度阈值并参与向量检索的纯文本内容。
+            query_slice: 可选，传入时仅截取 ``text[:query_slice]`` 作为检索查询词。
+        """
+        if len(text) < 5 or user_id is None:
+            return
+        query_text = text[:query_slice] if query_slice is not None else text
+        if recent_memories := await self.memory_system.query_user_recently_memory(
+            user_id=user_id,
+            text=query_text,
+            limit=10,
         ):
-            message_builder.add_text(f"以下是可能相关的最近记忆片段:<recent_memory_snippet>{memory}</recent_memory_snippet>")
+            message_builder.add_text(
+                f"以下是可能相关的最近记忆片段:<recent_memory_snippet>{format_memory_records(recent_memories)}</recent_memory_snippet>"
+            )
 
 
 class GroupChat(ChatBasics):
@@ -1990,26 +2006,9 @@ class PrivateChat(ChatBasics):
         
             #记忆检索
             combined_text = "".join(e.event.pure_text for e in events)
-            if (
-                len(combined_text) >= 5
-                and (memory := [
-                    (
-                        f"user:{r[0]}",
-                        f"group:{r[1]}",
-                        datetime.datetime.fromtimestamp(r[2]).strftime("%Y-%m-%d %H:%M:%S"),
-                        r[2],
-                        f"可信度:{r[3]}",
-                    )
-                    for r in await self.memory_system.query_user_recently_memory(
-                        user_id=user_id,
-                        text=combined_text[:100],
-                        limit=10,
-                    )
-                ])
-            ):
-                message_builder.add_text(
-                    f"以下是可能相关的最近记忆片段:<recent_memory_snippet>{memory}</recent_memory_snippet>"
-                )
+            await self._append_recent_memory_snippet(
+                message_builder, user_id=user_id, text=combined_text, query_slice=100
+            )
 
         if emoji_prompt := self.emoji_core.prompt:
             message_builder.add_text(emoji_prompt)

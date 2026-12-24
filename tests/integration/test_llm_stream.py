@@ -476,3 +476,35 @@ async def test_resume_without_completed_steps_falls_back_to_increment(bot: BotEn
     messages = bot.model_api.calls[0]["payload"]["messages"]
     assert {"role": "user", "content": "你好"} in messages, "无已完成步骤时用 increment_messages"
     assert "半截" not in str(messages)
+
+
+async def test_execute_tools_logs_complete_arguments(
+    bot: BotEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    """LLM_supervisor._execute_tools 解析完整参数时一次性输出整条日志"""
+    import logging
+
+    bot.group_chat.template_request_simplify.parameter["stream"] = True
+    bot.model_api.stream_scripts = [
+        [
+            _chunk(tool_calls=[{
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "fake_tool", "arguments": '{"q": "'},
+            }]),
+            _chunk(tool_calls=[{
+                "index": 0,
+                "function": {"arguments": 'hello"}'},
+            }]),
+            _chunk(finish_reason="tool_calls"),
+        ],
+        [_chunk(content='{"decision": "speak", "content": ["完"], "reason": "ok"}'), _chunk(finish_reason="stop")],
+    ]
+
+    with caplog.at_level(logging.DEBUG):
+        assert await bot.inject_group(group_id=1001, user_id=5001, text="查一下", at=True, message_id=610)
+        await bot.settle()
+        await bot.wait_sent()
+
+    assert '工具调用:fake_tool(call_1) args={"q": "hello"}' in caplog.text

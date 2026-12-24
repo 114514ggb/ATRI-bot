@@ -574,6 +574,35 @@ class FakeMemorySystem(MemorySystem):
         self.calls.append(("query_memories", dict(kwargs)))
         return []
 
+    async def update_memory(
+        self,
+        memory_id: int,
+        *,
+        event: str | None = None,
+        event_time: int | None = None,
+        category: Any = None,
+        importance: int | None = None,
+        credibility: int | None = None,
+        headers: Any = None,
+    ) -> bool:
+        self.calls.append((
+            "update_memory",
+            {
+                "memory_id": memory_id,
+                "event": event,
+                "event_time": event_time,
+                "category": category,
+                "importance": importance,
+                "credibility": credibility,
+                "headers": headers,
+            },
+        ))
+        return True
+
+    async def delete_memory(self, memory_id: int) -> bool:
+        self.calls.append(("delete_memory", {"memory_id": memory_id}))
+        return True
+
 
 class FakeMediaProcessor(MediaProcessor):
     """假多模态处理器：固定返回占位文本"""

@@ -77,7 +77,7 @@ _MAX_EMPTY_RETRIES = 3
 _MAX_STREAM_RESUMES = 3
 """流式中断后整轮重试的上限"""
 
-_TOOL_OUTPUT_LIMIT = 20000
+_TOOL_OUTPUT_LIMIT = 50000
 """工具返回结果的截断长度"""
 
 _INCREMENT_TOOL_TRUNCATOR = ToolTruncateCompressionStrategy()
@@ -100,6 +100,8 @@ class GenerationResponse():
     """最近一轮的用量信息"""
     total_usage: dict[str, Any] = field(default_factory=dict)
     """本次生成内所有已完成轮次的累计用量"""
+    tool_rounds_exhausted: bool = False
+    """是否因达到工具调用轮数上限而强制结束"""
     
     
 @dataclass(slots=True)
@@ -278,6 +280,8 @@ class _RunState:
         """上一轮请求携带的工具 Schema 估算 Token 数（用于计算 tool_search 新增工具差额）"""
         self._cached_tool_names: tuple[str, ...] | None = None
         self._cached_tools_tokens: int = 0
+        self.tool_rounds_exhausted: bool = False
+        """是否因达到工具调用轮数上限而强制结束"""
 
     def payload_messages(self) -> list[dict[str, Any]]:
         """本轮实际要发送的增量消息字典列表"""
@@ -302,6 +306,7 @@ class _RunState:
             reasoning_content=self.reasoning_content,
             metadata=self.metadata,
             total_usage=self.total_usage,
+            tool_rounds_exhausted=self.tool_rounds_exhausted,
         )
 
     def snapshot(self, accumulator: StreamAccumulator | None = None) -> GenerationResponse:
@@ -526,6 +531,7 @@ class LLMCoordinator():
 
             self._check_preempt(state)
 
+        state.tool_rounds_exhausted = True
         self.log.warning(f"工具调用达到上限 {_MAX_TOOL_ROUNDS} 轮,强制结束")
 
     async def _request_round(
@@ -678,16 +684,21 @@ class LLMCoordinator():
 
         for tool_call in tool_calls:
             function = tool_call.get("function") or {}
+            tool_name = function.get("name", "")
+            raw_arguments = function.get("arguments") or "{}"
             try:
-                arguments = json.loads(function.get("arguments") or "{}")
+                arguments = json.loads(raw_arguments)
             except (json.JSONDecodeError, TypeError):
                 arguments = {}
+            self.log.debug(
+                f"工具调用:{tool_name}({tool_call.get('id') or tool_name}) args={raw_arguments}"
+            )
             await fire_hooks(
                 request.hooks,
                 self.log,
                 "on_tool_call",
                 request,
-                function.get("name", ""),
+                tool_name,
                 arguments,
             )
 

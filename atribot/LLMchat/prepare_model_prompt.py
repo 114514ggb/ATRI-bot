@@ -292,7 +292,8 @@ class build_prompt:
     def group_static_rules(self) -> str:
         """群聊决策规则"""
         return (
-            "<access_memory>有人问你记得什么事情或是问你某个人或事情的时候一定要使用查询记忆工具或网络搜索了解后再回答，比如有人问你记得matter吗？或是和某个人或事情相关问题就要想办法查询出matter相关结果,再结合回答</access_memory>"
+            "<access_memory>有人问你记得什么事情或是问你某个人或事情的时候一定要使用查询记忆工具(memory_search)或网络搜索了解后再回答，比如有人问你记得matter吗？或是和某个人或事情相关问题就要想办法查询出matter相关结果,再结合回答。"
+            "<recent_memory_snippet>与memory_search返回的每条记忆都带有[memory_id:数字]标识；当发现旧有记忆过时、存在错误或用户纠正了先前信息时,请按对应的memory_id使用memory_update工具修改更新或删除旧记忆，不要重复存储冲突的旧记忆</access_memory>"
             "<output_requirement>"
             """
 **可用的decision**
@@ -361,7 +362,8 @@ JSON里要求是包含"actions"键及其对应的JSON列表,JSON列表actions对
     def private_static_rules(self) -> str:
         """私聊决策规则"""
         return (
-            "<access_memory>有人问你记得什么事情或是问你某个人或事情的时候一定要使用查询记忆工具或网络搜索了解后再回答</access_memory>"
+            "<access_memory>有人问你记得什么事情或是问你某个人或事情的时候一定要使用查询记忆工具(memory_search)或网络搜索了解后再回答。"
+            "<recent_memory_snippet>与memory_search返回的每条记忆都带有[memory_id:数字]标识,当发现旧有记忆过时、存在错误或用户纠正了先前信息时,请按对应的memory_id使用memory_update工具修改更新或删除旧记忆，不要重复存储冲突的旧记忆</access_memory>"
             "<output_requirement>"
             """
 **可用的decision**

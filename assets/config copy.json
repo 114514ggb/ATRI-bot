@@ -194,6 +194,7 @@
                 "kill_command",
                 "web_extract",
                 "get_user_info",
+                "memory_update",
                 "set_group_ban",
                 "send_file",
                 "add_file",
@@ -206,16 +207,24 @@
                 }
             ]
         },
-        "private_chat": [
-            "web_search",
-            "memory_search",
-            "load_skill_prompt",
-            "tool_search",
-            "schedule_self_trigger",
-            {
-                "mcp": []
-            }
-        ],
+        "private_chat": {
+            "default": [
+                "web_search",
+                "memory_search",
+                "load_skill_prompt",
+                "tool_search",
+                "schedule_self_trigger",
+                {
+                    "mcp": []
+                }
+            ],
+            "deferred": [
+                "memory_update",
+                {
+                    "mcp": []
+                }
+            ]
+        },
         "agency_Agent": [
             "run_command",
             "check_command",
@@ -248,6 +257,7 @@
                 "kill_command",
                 "web_extract",
                 "memory_storage",
+                "memory_update",
                 "send_file",
                 "add_file",
                 "read_multimodal_content",
