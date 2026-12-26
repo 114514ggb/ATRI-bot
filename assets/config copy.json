@@ -162,7 +162,21 @@
     },
     "sand_box": {
         "type": "docker",
-        "image": "atri-sandbox:latest",
+        "idle_ttl_seconds": 1800,
+        "local": {
+            "work_dir": "",
+            "shell": ""
+        },
+        "docker": {
+            "image": "atri-sandbox:latest",
+            "work_dir": "/workspace",
+            "mem_limit": "1024m",
+            "network_mode": "bridge"
+        },
+        "e2b": {
+            "template": "code-interpreter-v1",
+            "api_key": ""
+        },
         "tool_prompts": {},
         "tools": {},
         "shell_jobs": {

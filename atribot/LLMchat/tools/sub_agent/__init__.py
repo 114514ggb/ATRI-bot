@@ -119,7 +119,8 @@ async def sub_agent_task(
     system_prompt = SUB_AGENT_SYSTEM_PROMPT + environment_line
     if tool_preset:
         deferred_prompt = tool_calls_mgr.get_deferred_tools_prompt(
-            tool_preset, chat_type=message_data.chat_scope
+            tool_preset,
+            chat_type=message_data.chat_scope,
         )
         if deferred_prompt:
             system_prompt += f"\n{deferred_prompt}"

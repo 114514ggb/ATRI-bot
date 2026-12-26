@@ -55,6 +55,9 @@ async def api_status(_: None = Depends(_auth)) -> Dict[str, Any]:
     uptime = int(time.time() - _start_time)
     h, r = divmod(uptime, 3600)
     m, s = divmod(r, 60)
+    from atribot.LLMchat.sandbox.manager import SandboxManager
+
+    sb_mgr = container.get_by_type(SandboxManager)
     return {
         "account_id": account.id if account else None,
         "account_name": account.name if account else None,
@@ -63,7 +66,8 @@ async def api_status(_: None = Depends(_auth)) -> Dict[str, Any]:
         "connection_type": sorted(conn_types),
         "uptime": f"{h:02d}:{m:02d}:{s:02d}",
         "platforms": platforms,
-        "sandbox": container.exists("SandBox"),
+        "sandbox": bool(sb_mgr.env_ids(only_enabled=True)),
+        "sandbox_active": sb_mgr.active_env_id,
         "mcp": container.exists("MCP"),
         "rag": bool(((raw.get("model") or {}).get("RAG") or {}).get("enable")),
     }

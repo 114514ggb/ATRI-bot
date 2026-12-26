@@ -55,14 +55,16 @@ class SubAgentRunner(BaseAgentRunner):
         self._media_processor = container.get_by_type(MediaProcessor)
         self._message_data: atriMessageEvent = message_data
 
-        # 本次运行独立的工具集副本
+        # 本次运行独立的工具集副本（统一跟随当前全局激活环境）
         if self.agent_data.tool_preset:
             self._toolset: Optional[ToolSet] = self._tool_calls_mgr.resolve_toolset(
-                preset=self.agent_data.tool_preset, chat_type=self._message_data.chat_scope
+                preset=self.agent_data.tool_preset,
+                chat_type=self._message_data.chat_scope,
             ).copy()
         elif self.agent_data.tools:
             self._toolset = self._tool_calls_mgr.resolve_toolset(
-                names=self.agent_data.tools, chat_type=self._message_data.chat_scope
+                names=self.agent_data.tools,
+                chat_type=self._message_data.chat_scope,
             ).copy()
         else:
             self._toolset = None
@@ -486,7 +488,7 @@ class SubAgentRunner(BaseAgentRunner):
                 query=search_req.query,
                 limit=search_req.limit,
                 target_toolset=self._toolset,
-                chat_type=getattr(self._message_data, "chat_scope", None),
+                chat_type=self._message_data.chat_scope,
             )
         except Exception as e:
             self.log.exception(f"tool_search 处理失败: {e}")
@@ -533,9 +535,16 @@ class SubAgentRunner(BaseAgentRunner):
                     hint_by_call_id[tc.get("id", t_name)] = hint
                     self.log.info(f"检测到连续重复工具调用: {t_name}")
 
+        def _lookup_tool(name: str):
+            if self._toolset is not None:
+                found = self._toolset.get_tool(name)
+                if found is not None:
+                    return found
+            return self._tool_calls_mgr._registry.get_func(name)
+
         for result in await self._executor.execute_batch(
             tool_calls=tool_calls,
-            get_func=self._tool_calls_mgr._registry.get_func,
+            get_func=_lookup_tool,
             message_data=self._message_data,
         ):
             tool_name = result.tool_name

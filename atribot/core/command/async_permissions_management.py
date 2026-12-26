@@ -215,8 +215,7 @@ class PermissionsManagement(ServiceBase):
 
     def get_my_permission(self, user_id: int) -> str:
         """查看自己的权限角色"""
-        role = self._get_user_role(user_id)
-        return role
+        return self._get_user_role(user_id)
 
     def has_permission(self, user_id: int, required_level: int) -> bool:
         """

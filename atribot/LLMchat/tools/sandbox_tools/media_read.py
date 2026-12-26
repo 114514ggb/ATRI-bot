@@ -25,9 +25,8 @@ from atribot.common_utils.file.media_utils import (
     url_to_audio_mp3,
     url_to_video_mp4,
 )
-from atribot.LLMchat.tools.sandbox_tools.execution import read_sandbox_bytes
+from atribot.LLMchat.sandbox.sandbox_base import ExecutionEnvironment
 from atribot.LLMchat.tools.sandbox_tools.runtime import require_sandbox
-from atribot.LLMchat.tools.sandbox_tools.workspace import session_workspace
 
 MediaKind = Literal["image", "audio", "video"]
 
@@ -47,24 +46,6 @@ _MEDIA_NAMES: dict[MediaKind, str] = {
     "audio": "音频",
     "video": "视频",
 }
-
-
-def resolve_workspace_path(path: str, group_id: int | None, user_id: int | None) -> str:
-    """将工具路径归一为沙盒内绝对路径。
-
-    相对路径基于当前会话工作区；绝对路径保持允许，与 ``run_command`` /
-    ``send_file`` 的权限语义一致。兼容模型传入 ``file://`` 前缀。
-    """
-    normalized = path.strip().replace("\\", "/")
-    if normalized.startswith("file://"):
-        normalized = normalized[len("file://"):]
-    if not normalized:
-        raise ValueError("文件路径不能为空")
-    # Windows 本机后端可能传入 C:/...；统一成正斜杠后按绝对路径处理。
-    is_windows_absolute = len(normalized) >= 3 and normalized[1] == ":" and normalized[2] == "/"
-    if not posixpath.isabs(normalized) and not is_windows_absolute:
-        normalized = f"{session_workspace(group_id, user_id)}/{normalized}"
-    return posixpath.normpath(normalized)
 
 
 def detect_media_kind(filename: str) -> MediaKind | None:
@@ -89,10 +70,26 @@ async def read_workspace_media(
     *,
     group_id: int | None,
     user_id: int | None,
+    env: ExecutionEnvironment | None = None,
 ) -> CallToolResult:
-    """读取会话工作区媒体并返回 MCP 内容块；失败统一返回错误文本结果。"""
+    """读取目标环境中会话工作区媒体并转码封装为 MCP 多模态内容块。
+
+    Args:
+        path: 媒体文件相对或绝对路径。
+        group_id: 群号（私聊为 ``None``）。
+        user_id: 用户 QQ 号。
+        env: 目标执行环境实例，为 ``None`` 时取当前激活沙盒。
+
+    Returns:
+        包含媒体元信息文本与对应多模态内容块的 ``CallToolResult``；出错时 ``is_error=True``。
+    """
     try:
-        resolved_path = resolve_workspace_path(path, group_id, user_id)
+        sandbox = env if env is not None else require_sandbox()
+    except Exception as error:
+        return _error(str(error))
+
+    try:
+        resolved_path = sandbox.workspace.resolve_path(path, group_id, user_id)
     except ValueError as error:
         return _error(str(error))
 
@@ -105,10 +102,9 @@ async def read_workspace_media(
         )
 
     try:
-        sandbox = require_sandbox()
         if not sandbox.is_running:
-            return _error("沙盒未运行，无法读取工作区文件")
-        read_result = await read_sandbox_bytes(resolved_path, _MEDIA_LIMITS[kind])
+            await sandbox.start()
+        read_result = await sandbox.read_bytes(resolved_path, max_bytes=_MEDIA_LIMITS[kind])
         if read_result is None:
             return _error(f"文件不存在: {resolved_path}")
 

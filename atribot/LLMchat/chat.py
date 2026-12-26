@@ -159,7 +159,7 @@ class ChatBasics(ABC):
         self._cached_tool_names: tuple[str, ...] = ()
         """模板工具集的名称元组快照"""
         self._cached_tools_offset: int = 0
-        """模板工具集对应的 OpenAI Schema Token 估算值缓存"""
+        """模板工具集对应的 Token 估算值缓存"""
 
         self.model_api = None
         """当前生效的模型 API 实例"""
@@ -188,42 +188,36 @@ class ChatBasics(ABC):
         }
 
     def _invalidate_toolset_cache(self) -> None:
-        """工具或预设发生变更时清空模板缓存，下一轮自动重建"""
+        """工具、预设或全局沙盒环境变更时清空模板缓存，下一轮自动重建"""
         self._cached_toolset_template = None
         self._cached_tool_names = ()
         self._cached_tools_offset = 0
 
-    def _ensure_toolset_cache(self) -> ToolSet:
-        """确保工具集模板与默认 Token 偏移缓存已就绪并返回模板"""
+    def _ensure_toolset_cache(self) -> tuple[ToolSet, tuple[str, ...], int]:
+        """获取或构建当前全局环境下的工具集模板与默认 Token 偏移缓存。"""
         if self._cached_toolset_template is None:
             template = self.tool_calls.resolve_toolset(
-                preset=self._tool_preset_name, chat_type=self._tool_chat_type
+                preset=self._tool_preset_name,
+                chat_type=self._tool_chat_type,
             )
             tools = self.tool_calls.get_openai(toolset=template) or []
             self._cached_toolset_template = template
             self._cached_tool_names = tuple(template.names())
             self._cached_tools_offset = estimate_tools_tokens(tools)
-        return self._cached_toolset_template
+        return self._cached_toolset_template, self._cached_tool_names, self._cached_tools_offset
 
     def _estimate_toolset_tokens(self, round_toolset: ToolSet) -> int:
-        """获取工具集的 Token 估算值"""
-        self._ensure_toolset_cache()
-        if tuple(round_toolset.names()) == self._cached_tool_names:
-            return self._cached_tools_offset
+        """获取工具集的 Token 估算值（未发生 tool_search 增补时直接 O(1) 命中缓存）"""
+        _, cached_names, cached_offset = self._ensure_toolset_cache()
+        if tuple(round_toolset.names()) == cached_names:
+            return cached_offset
         tools = self.tool_calls.get_openai(toolset=round_toolset) or []
         return estimate_tools_tokens(tools)
 
     def _prepare_round_toolset(self) -> ToolSet:
-        """为当前对话轮次返回工具集合独立副本（基于回调刷新的缓存模板）
-
-        每次仅对缓存模板执行浅拷贝 ``.copy()``，可安全地被 ``enable_deferred_tools``
-        在本轮内原地增补工具；重载工具、预设增删、MCP 同步或沙盒启停时由
-        ``ToolCalls.on_tools_changed`` 回调自动失效并在下一轮重建。
-
-        Returns:
-            本轮工具集合独立副本
-        """
-        return self._ensure_toolset_cache().copy()
+        """为当前对话轮次返回工具集合独立副本"""
+        template, _, _ = self._ensure_toolset_cache()
+        return template.copy()
 
     def _apply_model_config(self) -> bool:
         """按 `_model_scope` 读取供应商/模型并刷新请求模板
@@ -494,15 +488,12 @@ class ChatBasics(ABC):
         return f"{text}\n{body}" if body else text
 
     def _build_static_system_prompt(self) -> str:
-        """构建追加在人设后的静态 system 文本
-
-        不得包含时间/群号/用户等随请求变化的内容,否则提示词缓存失效;
-        每次请求现算,保证技能/工具热重载后下一轮即生效
-        """
+        """构建追加在人设后的静态 system 文本"""
         parts = [
             self.skills.prompt,
             self.tool_calls.get_deferred_tools_prompt(
-                self._tool_preset_name, chat_type=self._tool_chat_type
+                self._tool_preset_name,
+                chat_type=self._tool_chat_type,
             ),
             self._static_rules(),
         ]

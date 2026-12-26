@@ -1,17 +1,18 @@
-"""容器管理：沙盒状态展示 / 启停控制 / 沙盒内交互终端
+"""容器与多环境管理：命名环境池状态展示 / 全局激活环境切换 / 独立启停控制 / 按环境交互终端
 
-面板只依赖 SandBoxBase 的 panel_* 扩展点（能力声明、状态快照、终端流），
-不感知具体后端——切换 docker / no-sandbox / e2b 或接入新实现时无需改这里。
+全面由 SandboxManager 与 ExecutionEnvironment.panel_* 协议驱动，
+同时 100% 保留旧单环境 `/api/sandbox/status|start|stop|restart|refresh-tools` 路由兼容。
 """
 
 import asyncio
 import time
-from typing import Optional
+from typing import Any, Callable, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket
+from pydantic import BaseModel, Field
 
 from atribot.core.service_container import container
-from atribot.LLMchat.sandbox.factory import create_sandbox, resolve_sandbox_config
+from atribot.LLMchat.sandbox.manager import SandboxManager
 from atribot.LLMchat.sandbox.sandbox_base import SandBoxBase
 
 from ..deps import _auth, _cfg, _ensure_ws_session, _ws_auth
@@ -19,25 +20,28 @@ from ..deps import _auth, _cfg, _ensure_ws_session, _ws_auth
 router = APIRouter()
 
 
-def _sandbox() -> Optional[SandBoxBase]:
-    try:
-        return container.get("SandBox")
-    except Exception:
-        return None
+class SwitchTypeBody(BaseModel):
+    type: Optional[str] = None
+    env_id: Optional[str] = None
 
 
-def _sandbox_config() -> dict:
-    try:
-        config = _cfg()
-        raw = dict(config.sand_box)
-        document_root = config.file_path.document_root
-        return resolve_sandbox_config(raw, document_root)
-    except Exception:
-        return {}
+class UpdateBackendBody(BaseModel):
+    config: Dict[str, Any] = Field(default_factory=dict)
+
+
+def _mgr() -> SandboxManager:
+    return container.get_by_type(SandboxManager)
+
+
+def _mask_env_snapshot(env_item: dict) -> dict:
+    cfg_block = env_item.get("config")
+    if isinstance(cfg_block, dict) and cfg_block.get("api_key"):
+        cfg_block["api_key"] = "__KEEP__"
+    return env_item
 
 
 def _reload_sandbox_tools() -> Optional[list]:
-    """沙盒可用性变化后全量重载本地工具（失败不影响沙盒操作）"""
+    """触发本地与沙盒工具缓存同步（失败不影响沙盒管理接口返回）。"""
     try:
         from atribot.LLMchat.MCP.tool_calls import ToolCalls
 
@@ -50,145 +54,197 @@ async def _send(websocket: WebSocket, payload: dict) -> None:
     try:
         await websocket.send_json(payload)
     except Exception:
-        pass  # 连接已断开
+        pass
 
 
-# ---------- 状态与启停 ----------
+@router.get("/api/sandbox/envs")
+async def api_sandbox_envs(_: None = Depends(_auth)) -> dict:
+    """列出全部可用沙盒后端（``local`` / ``docker`` / ``e2b``）、运行状态及各自脱敏后的配置。"""
+    snap = await _mgr().all_status_snapshot()
+    for env_item in snap["environments"]:
+        _mask_env_snapshot(env_item)
+    return snap
+
+
+@router.get("/api/sandbox/envs/{env_id}")
+async def api_sandbox_env_detail(env_id: str, _: None = Depends(_auth)) -> dict:
+    """查询指定沙盒后端的详细运行快照与配置子块。"""
+    try:
+        return _mask_env_snapshot(await _mgr().env_status_snapshot(env_id))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/api/sandbox/envs/{env_id}/start")
+async def api_sandbox_env_start(env_id: str, _: None = Depends(_auth)) -> dict:
+    """显式启动指定沙盒后端。"""
+    mgr = _mgr()
+    slot = mgr.get_slot(env_id)
+    if slot is None:
+        raise HTTPException(status_code=404, detail=f"环境 '{env_id}' 不存在")
+    if slot.instance is not None and slot.instance.is_running:
+        return {"status": "already_running", "env_id": env_id}
+    try:
+        inst = await mgr.start_env(env_id)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"环境 '{env_id}' 启动失败：{e}")
+    return {"status": "started", "env_id": env_id, "backend": inst.backend}
+
+
+@router.post("/api/sandbox/envs/{env_id}/stop")
+async def api_sandbox_env_stop(env_id: str, _: None = Depends(_auth)) -> dict:
+    """停止指定沙盒后端并终止归属于该环境的运行中后台命令。"""
+    mgr = _mgr()
+    if not mgr.has_env(env_id):
+        raise HTTPException(status_code=404, detail=f"环境 '{env_id}' 不存在")
+    try:
+        stopped = await mgr.stop_env(env_id)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"环境 '{env_id}' 停止失败：{e}")
+    return {"status": "stopped" if stopped else "already_stopped", "env_id": env_id}
+
+
+@router.post("/api/sandbox/envs/{env_id}/restart")
+async def api_sandbox_env_restart(env_id: str, _: None = Depends(_auth)) -> dict:
+    """重启指定沙盒后端。"""
+    mgr = _mgr()
+    if not mgr.has_env(env_id):
+        raise HTTPException(status_code=404, detail=f"环境 '{env_id}' 不存在")
+    try:
+        inst = await mgr.restart_env(env_id)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"环境 '{env_id}' 重启失败：{e}")
+    return {"status": "restarted", "env_id": env_id, "backend": inst.backend}
+
+
+@router.post("/api/sandbox/active")
+async def api_sandbox_switch_active(body: SwitchTypeBody, _: None = Depends(_auth)) -> dict:
+    """切换全局激活的沙盒后端类型并写回 ``config.json``。"""
+    mgr = _mgr()
+    target = (body.type or body.env_id or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="请提供要切换的后端类型 type")
+    try:
+        await mgr.switch_type(target, persist=True)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"status": "ok", "type": mgr.active_type, "active": mgr.active_type}
+
+
+@router.put("/api/sandbox/backends/{backend_type}")
+async def api_sandbox_update_backend(
+    backend_type: str,
+    body: UpdateBackendBody,
+    _: None = Depends(_auth),
+) -> dict:
+    """在线更新并持久化指定沙盒后端的配置子块（自动还原 ``__KEEP__`` 密钥占位符）。"""
+    mgr = _mgr()
+    cfg_data = dict(body.config)
+    if cfg_data.get("api_key") == "__KEEP__":
+        old_slot = mgr.get_slot(backend_type)
+        cfg_data["api_key"] = old_slot.profile.api_key if old_slot else ""
+    try:
+        desc = await mgr.update_backend_config(backend_type, cfg_data, persist=True)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"status": "ok", "type": desc.backend, "descriptor": desc.to_facts_dict()}
+
+
+# ---------- 旧版单环境路由（自动代理到当前全局 active 环境，保障向下兼容） ----------
 
 @router.get("/api/sandbox/status")
 async def api_sandbox_status(_: None = Depends(_auth)) -> dict:
-    sb = _sandbox()
-    result = {"configured": sb is not None, "type": str(_sandbox_config().get("type", "docker")).lower()}
-    if sb is None:
-        return result
-    result["capabilities"] = sb.panel_capabilities()
-    try:
-        status = await sb.panel_status()
-    except Exception as e:
-        status = {
-            "backend": getattr(sb, "backend", "?"),
-            "display": getattr(sb, "backend_display", "未知后端"),
-            "running": False,
-            "rows": [("状态查询失败", str(e))],
-        }
-    result.update(status)
-    return result
+    mgr = _mgr()
+    st = await mgr.env_status_snapshot(mgr.active_env_id)
+    return {
+        "configured": st["enabled"],
+        "env_id": st["env_id"],
+        "type": st["backend"],
+        "backend": st["backend"],
+        "display": st["display"],
+        "running": st["running"],
+        "capabilities": st["capabilities"],
+        "rows": st["rows"],
+    }
 
 
 @router.post("/api/sandbox/start")
 async def api_sandbox_start(_: None = Depends(_auth)) -> dict:
-    sb = _sandbox()
-    if sb is not None and sb.is_running:
-        return {"status": "already_running"}
-    try:
-        if sb is None:
-            # bot 启动时沙盒初始化失败（如 Docker 未就绪）：面板可在此懒启动
-            sb = create_sandbox(_sandbox_config())
-            await sb.start()
-            container.register("SandBox", sb, cleanup=sb.stop)
-        else:
-            await sb.start()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"沙盒启动失败：{e}")
-    _reload_sandbox_tools()
-    return {"status": "started", "backend": sb.backend}
+    return await api_sandbox_env_start(_mgr().active_env_id, None)
 
 
 @router.post("/api/sandbox/stop")
 async def api_sandbox_stop(_: None = Depends(_auth)) -> dict:
-    sb = _sandbox()
-    if sb is None:
-        raise HTTPException(status_code=503, detail="沙盒未初始化")
-    if not sb.is_running:
-        return {"status": "already_stopped"}
-    try:
-        await sb.stop()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"沙盒停止失败：{e}")
-    _reload_sandbox_tools()
-    return {"status": "stopped"}
+    return await api_sandbox_env_stop(_mgr().active_env_id, None)
 
 
 @router.post("/api/sandbox/restart")
 async def api_sandbox_restart(_: None = Depends(_auth)) -> dict:
-    sb = _sandbox()
-    if sb is None:
-        raise HTTPException(status_code=503, detail="沙盒未初始化")
-    try:
-        await sb.restart()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"沙盒重启失败：{e}")
-    _reload_sandbox_tools()
-    return {"status": "restarted", "backend": sb.backend}
+    return await api_sandbox_env_restart(_mgr().active_env_id, None)
 
 
 @router.post("/api/sandbox/refresh-tools")
 async def api_sandbox_refresh_tools(_: None = Depends(_auth)) -> dict:
-    """重读 sand_box 配置并刷新依赖工具的启用状态与描述（无需重启进程）
-
-    会用当前 config.json 的 sand_box 段重建沙盒实例（未运行时仅注册不启动），
-    使切换 type / work_dir / tool_prompts 后立即可用。
-    """
-    config = _sandbox_config()
+    """重读 sand_box 配置并刷新多环境槽位与工具缓存（无需重启进程）"""
+    mgr = _mgr()
     try:
-        new_sandbox = create_sandbox(config)
-
-        prev = _sandbox()
-        was_running = bool(prev is not None and prev.is_running)
-        if prev is not None:
-            try:
-                await prev.stop()
-            except Exception:
-                pass
-            container.unregister("SandBox")
-
-        if was_running:
-            await new_sandbox.start()
-        container.register("SandBox", new_sandbox, cleanup=new_sandbox.stop)
+        changed_envs = await mgr.reload_from_dict(_cfg().sand_box)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"沙盒重建失败：{e}")
-
-    changed = _reload_sandbox_tools()
+        raise HTTPException(status_code=500, detail=f"多环境配置刷新失败：{e}")
+    changed_tools = _reload_sandbox_tools()
+    active_st = await mgr.env_status_snapshot(mgr.active_env_id)
     return {
         "status": "refreshed",
-        "backend": new_sandbox.backend,
-        "running": new_sandbox.is_running,
-        "changed_tools": changed or [],
+        "active": mgr.active_env_id,
+        "backend": active_st["backend"],
+        "running": active_st["running"],
+        "changed_envs": changed_envs,
+        "changed_tools": changed_tools or [],
     }
 
-
-# ---------- 沙盒终端 ----------
 
 class _TerminalSession:
     """单个 WebSocket 连接的沙盒终端会话"""
 
-    def __init__(self, sandbox: SandBoxBase):
+    def __init__(self, sandbox: SandBoxBase, unpin: Optional[Callable[[], None]] = None):
         self.sandbox = sandbox
         self.cwd = sandbox.panel_terminal_info().get("cwd", "/")
         self.busy = False
         self.handle = None
+        self.unpin = unpin
 
 
 @router.websocket("/api/ws/sandbox-terminal")
-async def ws_sandbox_terminal(websocket: WebSocket, token: str = "", ticket: str = "") -> None:
-    # _ws_auth 内部已 accept（失败时以 4401 关闭）；优先一次性票据，兼容旧 ?token=
+async def ws_sandbox_terminal(
+    websocket: WebSocket,
+    token: str = "",
+    ticket: str = "",
+    env_id: str = "",
+) -> None:
+    """提供按 ``env_id`` 选择后端的交互式沙盒终端 WebSocket 端点。
+
+    连接存续期间通过 ``mgr.pin_env`` 锁定目标环境，防止空闲 TTL 巡检将其自动休眠。
+    """
     session_ref = await _ws_auth(websocket, token, ticket)
     if session_ref is None:
         return
 
-    sb = _sandbox()
+    from atribot.LLMchat.tools.sandbox_tools.runtime import get_sandbox
+
+    mgr = _mgr()
+    target_env = env_id.strip() or mgr.active_env_id
+    sb = get_sandbox(target_env)
     if sb is None:
-        # 先 accept 再带 code 关闭：pre-accept 的 close 会被 uvicorn 转成
-        # HTTP 403，浏览器永远收不到自定义 close code
-        await websocket.accept()
-        await websocket.close(code=4450)  # 沙盒未初始化
+        await websocket.close(code=4450)
         return
     if not sb.panel_capabilities().get("terminal"):
-        await websocket.accept()
-        await websocket.close(code=4451)  # 当前后端不支持终端
+        await websocket.close(code=4451)
         return
 
-    session = _TerminalSession(sb)
+    unpin = mgr.pin_env(target_env)
+    session = _TerminalSession(sb, unpin=unpin)
     hello = {"type": "hello", "commands": [], **sb.panel_terminal_info()}
     await _send(websocket, hello)
 
@@ -200,14 +256,13 @@ async def ws_sandbox_terminal(websocket: WebSocket, token: str = "", ticket: str
                 cmd = str(msg.get("cmd") or "").strip()
                 if not cmd or len(cmd) > 8192:
                     continue
-                # 会话复验：吊销/过期后立即断开，不再接受新命令
                 if not await _ensure_ws_session(websocket, session_ref):
                     return
                 if session.busy:
                     await _send(websocket, {"type": "output", "data": "[atri] 已有命令在执行，请等待完成或先终止\n"})
                     continue
-                if not getattr(sb, "is_running", False):
-                    await _send(websocket, {"type": "output", "data": "[atri] 沙盒未运行，请先在上方启动\n"})
+                if not sb.is_running:
+                    await _send(websocket, {"type": "output", "data": f"[atri] 环境 '{target_env}' 未运行，请先启动\n"})
                     continue
                 asyncio.create_task(_run_exec(websocket, session, cmd))
             elif mtype == "kill":
@@ -216,13 +271,14 @@ async def ws_sandbox_terminal(websocket: WebSocket, token: str = "", ticket: str
             elif mtype == "ping":
                 await _send(websocket, {"type": "pong"})
             elif mtype == "complete":
-                # 路径补全暂未适配容器内文件系统：保持协议应答为空
                 await _send(websocket, {"type": "complete", "id": msg.get("id"), "items": []})
     except Exception:
-        pass  # WebSocket 断开或坏帧
+        pass
     finally:
         if session.handle is not None:
-            session.handle.kill()  # 连接关闭时终止仍在运行的命令
+            session.handle.kill()
+        if session.unpin is not None:
+            session.unpin()
 
 
 async def _run_exec(websocket: WebSocket, session: _TerminalSession, cmd: str) -> None:
@@ -244,9 +300,9 @@ async def _run_exec(websocket: WebSocket, session: _TerminalSession, cmd: str) -
 
         session.handle = handle
         code = await handle.wait()
-        if getattr(handle, "new_cwd", None):
+        if handle.new_cwd:
             session.cwd = handle.new_cwd
-    except Exception as e:  # WebSocket 断开等
+    except Exception as e:
         await _send(websocket, {"type": "output", "data": f"\n[atri] 执行出错：{e}\n"})
         code = -1
     finally:
@@ -263,20 +319,20 @@ async def _run_exec(websocket: WebSocket, session: _TerminalSession, cmd: str) -
         )
 
 
-# ---------- 后台命令任务观测与控制 ----------
-
 @router.get("/api/sandbox/jobs")
 async def api_sandbox_jobs(
     include_finished: bool = True,
+    env_id: Optional[str] = None,
     _: None = Depends(_auth),
 ) -> dict:
-    """列出当前及近期通过通用终端底座运行的后台命令任务"""
+    """列出当前及近期通过通用终端底座运行的后台命令任务（可按 env_id 过滤）"""
     from atribot.LLMchat.tools.sandbox_tools.shell_jobs import get_shell_job_manager
 
     mgr = get_shell_job_manager()
-    jobs = mgr.list_jobs(include_finished=include_finished)
+    clean_env = env_id.strip() if (env_id and env_id.strip()) else None
+    jobs = mgr.list_jobs(include_finished=include_finished, env_id=clean_env)
     return {
-        "running": mgr.running_count(),
+        "running": mgr.running_count(env_id=clean_env),
         "total": len(jobs),
         "jobs": [j.to_summary_dict(tail_chars=600) for j in jobs],
     }
@@ -288,7 +344,6 @@ async def api_sandbox_job_detail(
     tail_chars: int = 4000,
     _: None = Depends(_auth),
 ) -> dict:
-    """查看单个后台命令任务详情与最新输出尾部"""
     from atribot.LLMchat.tools.sandbox_tools.shell_jobs import get_shell_job_manager
 
     job = get_shell_job_manager().get_job(shell_id)
@@ -303,7 +358,6 @@ async def api_sandbox_job_kill(
     shell_id: str,
     _: None = Depends(_auth),
 ) -> dict:
-    """强制终止指定的后台命令任务"""
     from atribot.LLMchat.tools.sandbox_tools.shell_jobs import get_shell_job_manager
 
     mgr = get_shell_job_manager()
@@ -311,4 +365,4 @@ async def api_sandbox_job_kill(
     if job is None:
         raise HTTPException(status_code=404, detail=f"未找到后台任务：{shell_id}")
     mgr.kill_job(shell_id)
-    return {"status": "killed", "shell_id": shell_id}
+    return {"status": "killed", "shell_id": shell_id, "env_id": job.env_id}

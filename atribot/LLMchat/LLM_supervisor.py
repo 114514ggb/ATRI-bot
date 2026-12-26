@@ -702,9 +702,16 @@ class LLMCoordinator():
                 arguments,
             )
 
+        def _lookup_tool(name: str):
+            if request.tool_json is not None:
+                found = request.tool_json.get_tool(name)
+                if found is not None:
+                    return found
+            return self.tool_management.get_func(name)
+
         results = await self.tool_management.executor.execute_batch(
             tool_calls=tool_calls,
-            get_func=self.tool_management.get_func,
+            get_func=_lookup_tool,
             message_data=request.message_data,
         )
 
@@ -1176,7 +1183,7 @@ class LLMCoordinator():
                 query=search_req.query,
                 limit=search_req.limit,
                 target_toolset=request.tool_json,
-                chat_type=request.message_data.chat_scope if request.message_data else None
+                chat_type=request.message_data.chat_scope if request.message_data else None,
             )
         except Exception as e:
             self.log.exception(f"tool_search 处理失败: {e}")

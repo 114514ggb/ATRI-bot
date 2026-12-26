@@ -47,6 +47,7 @@ def _make_stub_tool_calls() -> ToolCalls:
     tc._preset_manager = ToolPresetManager(logger)
     tc._schema_cache = ToolSchemaCache(logger)
     tc._deferred_prompt_cache = {}
+    tc._env_toolset_cache = {}
     tc._change_listeners = []
 
     async def _noop(**kwargs: Any) -> str:

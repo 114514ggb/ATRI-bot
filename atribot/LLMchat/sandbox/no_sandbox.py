@@ -1,5 +1,4 @@
 import asyncio
-import atexit
 import locale
 import os
 import re
@@ -8,15 +7,17 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections import deque
 from pathlib import Path
 
 from atribot.LLMchat.sandbox.command_handle import OutputCallback, emit_output
-from atribot.LLMchat.sandbox.sandbox_base import ExecutionResult, SandBoxBase
+from atribot.LLMchat.sandbox.sandbox_base import (
+    ExecutionResult,
+    GeneratedFile,
+    SandBoxBase,
+    pack_collected_files,
+)
+from atribot.LLMchat.sandbox.spec import detect_local_shell_kind, find_windows_git_bash
 from atribot.LLMchat.sandbox.stream_exec import LocalCommandStream, StreamDecoder
-
-_MAX_SESSION_LINES = 1000
-"""会话输出缓冲的最大行数,超出后丢弃最早的输出"""
 
 
 def _decode_output(data: bytes) -> str:
@@ -46,7 +47,7 @@ class NoSandbox(SandBoxBase):
 
     config 支持的键:
         - work_dir: 本地工作区根目录,默认为 项目根目录/sandbox_workspace;
-          正常启动时 bot 会注入 document/work(见 sandbox.factory.resolve_sandbox_config)
+          通过 SandboxManager 启动时默认落在 document/work
         - shell: 显式指定 shell 程序路径(如 "/bin/bash"、
           r"C:\\Program Files\\Git\\bin\\bash.exe"、"powershell"),
           默认按上述规则自动探测
@@ -60,40 +61,19 @@ class NoSandbox(SandBoxBase):
     def __init__(self, config: dict = None):
         super().__init__(config)
         self._shell_args = self._resolve_shell()
-        self._sessions: dict[str, dict] = {}
-        """session_name -> {"proc", "buffer", "tasks"}"""
 
         shell_prog = os.path.basename(self._shell_args[0]).lower()
-        self._is_powershell = "powershell" in shell_prog or shell_prog == "pwsh"
+        self.shell_kind = detect_local_shell_kind(shell_prog)
+        self._is_powershell = self.shell_kind == "powershell"
         # 哨兵与 POSIX 拼接语法只适配 sh/bash/cmd；powershell 不支持面板终端
-        self._posix_shell = not self._is_powershell and "cmd" not in shell_prog
-        self.shell_kind = self._detect_shell_kind(shell_prog)
+        self._posix_shell = self.shell_kind in ("sh", "bash")
+        if os.name == "nt" and not self.config.get("python_bin"):
+            self.python_bin = f'"{sys.executable}"' if sys.executable else "python"
 
         default_root = Path(__file__).resolve().parents[3]
         work_dir = self.config.get("work_dir") or (default_root / "sandbox_workspace")
         # 统一使用 / 分隔符,方便工具层直接拼接路径
         self.work_dir: str = Path(work_dir).expanduser().resolve().as_posix()
-
-        atexit.register(self._cleanup_sessions_sync)
-
-    @staticmethod
-    def _detect_shell_kind(shell_prog: str) -> str:
-        """按 shell 程序名推导方言标识（供工具描述提示命令写法）
-
-        Args:
-            shell_prog: shell 程序名（小写，不含路径）
-
-        Returns:
-            ``"cmd"`` / ``"powershell"`` / ``"bash"`` / ``"sh"``
-        """
-        if "cmd" in shell_prog:
-            return "cmd"
-        if "powershell" in shell_prog or shell_prog == "pwsh":
-            return "powershell"
-        if "bash" in shell_prog:
-            return "bash"
-        return "sh"
-
 
     async def start(self):
         """启动本地执行模式(仅做标记与工作目录准备,无真实环境可启动)"""
@@ -107,16 +87,8 @@ class NoSandbox(SandBoxBase):
         print("[NoSandbox] 警告: 命令与代码将以当前用户权限直接在本机执行,没有任何隔离!")
 
     async def stop(self):
-        """停止本地执行模式,并终止所有活跃会话进程"""
-        for name in list(self._sessions.keys()):
-            await self.session_kill(name)
+        """停止本地执行模式"""
         self.is_running = False
-
-    async def restart(self):
-        """重启:终止所有会话进程后重新标记为运行状态"""
-        await self.stop()
-        await self.start()
-        
 
     def _resolve_shell(self) -> list[str]:
         """解析出用于执行命令的 shell 启动参数(程序 + 执行选项)"""
@@ -125,7 +97,7 @@ class NoSandbox(SandBoxBase):
             return self._shell_command_for(configured.strip())
 
         if os.name == "nt":
-            bash = self._find_windows_bash()
+            bash = find_windows_git_bash()
             if bash:
                 return [bash, "-c"]
             # 没有 bash 时退回 cmd,此时 POSIX 风格命令(mkdir -p 等)不可用
@@ -135,49 +107,12 @@ class NoSandbox(SandBoxBase):
     @staticmethod
     def _shell_command_for(shell: str) -> list[str]:
         """根据 shell 程序名附加对应的命令行选项"""
-        name = os.path.basename(shell).lower()
-        if "cmd" in name:
+        kind = detect_local_shell_kind(shell)
+        if kind == "cmd":
             return [shell, "/d", "/s", "/c"]
-        if "powershell" in name or name == "pwsh":
+        if kind == "powershell":
             return [shell, "-NoProfile", "-Command"]
         return [shell, "-c"]
-
-    @staticmethod
-    def _find_windows_bash() -> str | None:
-        """在 Windows 上寻找可用的 Git Bash / MSYS2 bash,排除全部 WSL 存根"""
-        candidates: list[str] = []
-        for path_dir in os.environ.get("PATH", "").split(os.pathsep):
-            if not path_dir:
-                continue
-            cand = os.path.join(path_dir, "bash.exe")
-            if os.path.isfile(cand):
-                candidates.append(cand)
-        which_bash = shutil.which("bash")
-        if which_bash and which_bash not in candidates:
-            candidates.insert(0, which_bash)
-
-        # 补充常见 Git for Windows 安装位置兜底
-        for git_exe in (shutil.which("git"),):
-            if git_exe:
-                git_root = Path(git_exe).resolve().parents[1]
-                git_bash = git_root / "bin" / "bash.exe"
-                if git_bash.is_file():
-                    candidates.append(str(git_bash))
-        for common in (
-            r"C:\Program Files\Git\bin\bash.exe",
-            r"D:\Program Files\Git\bin\bash.exe",
-            r"E:\Git\bin\bash.exe",
-        ):
-            if os.path.isfile(common):
-                candidates.append(common)
-
-        for bash in candidates:
-            low = bash.lower().replace("/", "\\")
-            # System32 与 WindowsApps 下的 bash.exe 都是 WSL 入口(文件系统与宿主机隔离)
-            if "\\system32\\" in low or "\\windowsapps\\" in low:
-                continue
-            return bash
-        return None
 
     @staticmethod
     def _spawn_kwargs() -> dict:
@@ -218,20 +153,10 @@ class NoSandbox(SandBoxBase):
         timeout: float | None = None,
         cwd: str | None = None,
         shell_command: str | None = None,
+        env: dict[str, str] | None = None,
     ) -> ExecutionResult:
-        """执行一个进程并收集输出,超时时杀死整个进程树
-
-        Args:
-            args: 完整的进程启动参数(shell_command 为空时使用)
-            timeout: 超时秒数,None/0 表示不限时
-            cwd: 工作目录,默认为 work_dir
-            shell_command: 非空时经平台默认 shell 执行该命令字符串。cmd.exe 的
-                引号解析与 MSVC(list2cmdline) 转义冲突(会把 " 变成 \"),
-                因此 Windows cmd 必须走 shell 拼接路径,与面板终端一致
-
-        Returns:
-            ExecutionResult: 超时时 exit_code 为 124,与 Docker 版保持一致
-        """
+        """执行一个进程并收集输出,超时时杀死整个进程树"""
+        self.touch()
         cwd = cwd or self.work_dir
         if not os.path.isdir(cwd):
             try:
@@ -239,12 +164,18 @@ class NoSandbox(SandBoxBase):
             except OSError:
                 cwd = None
 
+        spawn_kwargs = self._spawn_kwargs()
+        if env:
+            merged_env = os.environ.copy()
+            merged_env.update({str(k): str(v) for k, v in env.items()})
+            spawn_kwargs = {**spawn_kwargs, "env": merged_env}
+
         common = dict(
             cwd=cwd,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            **self._spawn_kwargs(),
+            **spawn_kwargs,
         )
         try:
             if shell_command is not None:
@@ -303,23 +234,50 @@ class NoSandbox(SandBoxBase):
         )
 
     async def run_command(self, command: str, timeout: int = 30) -> ExecutionResult:
-        """在本地 shell 中执行命令
+        """在本地默认目录执行 shell 命令"""
+        return await self.exec_command(command, cwd=self.work_dir, timeout=timeout)
+
+    async def exec_command(
+        self,
+        command: str,
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout: int = 30,
+    ) -> ExecutionResult:
+        """在本机指定目录与环境变量下执行单条 Shell 命令。
 
         Args:
-            command: 要执行的 shell 命令
-            timeout: 超时时间(秒),默认 30,超时会杀死整个进程树
+            command: 要执行的命令字符串。
+            cwd: 本机工作目录，为 ``None`` 时使用 ``self.work_dir``。
+            env: 附加注入到子进程的环境变量字典。
+            timeout: 超时时间（秒），超时时整棵进程树将被强制终止。
 
         Returns:
-            ExecutionResult
+            命令执行结果 ``ExecutionResult``。
+
+        Raises:
+            RuntimeError: 本机执行环境未处于运行状态时抛出。
         """
+        self.touch()
         if not self.is_running:
             raise RuntimeError("Sandbox is not running")
 
+        effective_cwd = cwd or self.work_dir
         if self.shell_kind == "cmd":
-            # cmd.exe 不吃 MSVC 转义(list2cmdline 会把 " 变成 \")，命令里的引号会被
-            # 破坏，故改走 shell 拼接路径把命令字符串原样交给 cmd(与面板终端一致)
-            return await self._execute([], timeout=timeout, shell_command=command)
-        return await self._execute([*self._shell_args, command], timeout=timeout)
+            return await self._execute(
+                [],
+                timeout=timeout,
+                cwd=effective_cwd,
+                shell_command=command,
+                env=env,
+            )
+        return await self._execute(
+            [*self._shell_args, command],
+            timeout=timeout,
+            cwd=effective_cwd,
+            env=env,
+        )
 
     async def run_code(self, code: str, language: str = "python", timeout: int = 30) -> ExecutionResult:
         """在本地临时目录中执行一次性代码,执行后清理
@@ -357,7 +315,7 @@ class NoSandbox(SandBoxBase):
             args = [node]
             filename = "script.js"
         elif lang == "bash":
-            bash = self._find_windows_bash() if os.name == "nt" else (shutil.which("bash") or "/bin/sh")
+            bash = find_windows_git_bash() if os.name == "nt" else (shutil.which("bash") or "/bin/sh")
             if not bash:
                 return ExecutionResult(
                     stdout="",
@@ -432,151 +390,117 @@ class NoSandbox(SandBoxBase):
         if not self.is_running:
             return False
         return os.path.exists(remote_path)
-    
 
-    @staticmethod
-    async def _pump_lines(
-        stream: asyncio.StreamReader, buffer: deque, partials: dict, key: str
-    ):
-        """逐行读取子进程输出并写入缓冲
-
-        没有换行结尾的残余(如 REPL 的 ">>>" 提示符)保存在 partials[key] 中,
-        由 session_read 一并返回;流结束时写入缓冲
-        """
-        try:
-            remainder = ""
-            while True:
-                chunk = await stream.read(1024)
-                if not chunk:
-                    break
-                remainder += _decode_output(chunk)
-                if "\n" in remainder:
-                    *lines, remainder = remainder.split("\n")
-                    for line in lines:
-                        buffer.append(line.rstrip("\r"))
-                partials[key] = remainder
-            if remainder:
-                buffer.append(remainder)
-        except Exception:
-            pass
-        finally:
-            partials[key] = ""
-
-    async def session_start(self, session_name: str, command: str, timeout: int = 10) -> ExecutionResult:
-        """新建一个本地会话并在其中运行命令
-
-        本地没有 tmux,通过常驻子进程 + 后台输出缓冲来模拟:
-        进程的 stdout/stderr 被逐行收集到缓冲区,session_read 读取缓冲,
-        session_send 向 stdin 写入一行
+    async def mkdir(self, *dirs: str) -> None:
+        """在本机文件系统递归创建目录。
 
         Args:
-            session_name: 会话名称,后续 send/read/kill 通过此名称引用
-            command: 要在会话中运行的命令(如 'python'、'node' 等)
-            timeout: 等待初始输出的秒数,默认 10;期间一旦有输出立即返回
+            *dirs: 要创建的本机目录路径。
+        """
+        self.touch()
+        for d in dirs:
+            if d:
+                os.makedirs(d, exist_ok=True)
+
+    async def rmtree(self, dir_path: str) -> None:
+        """递归删除本机指定目录（忽略不存在或删除错误）。
+
+        Args:
+            dir_path: 要删除的本机目录路径。
+        """
+        self.touch()
+        if not dir_path:
+            return
+        await asyncio.to_thread(shutil.rmtree, dir_path, True)
+
+    async def write_bytes(self, remote_path: str, content: bytes) -> None:
+        """将二进制数据写入本机指定路径（自动创建父目录）。
+
+        Args:
+            remote_path: 本机目标文件路径。
+            content: 要写入的二进制内容。
+        """
+        self.touch()
+        parent = os.path.dirname(remote_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        await asyncio.to_thread(Path(remote_path).write_bytes, content)
+
+    async def read_bytes(
+        self,
+        remote_path: str,
+        max_bytes: int | None = None,
+    ) -> tuple[bytes, str] | None:
+        """读取本机二进制文件内容。
+
+        Args:
+            remote_path: 本机文件路径。
+            max_bytes: 允许读取的最大字节数，``None`` 表示不限制。
 
         Returns:
-            ExecutionResult(text 为启动后的初始缓冲内容)
+            ``(二进制内容, 文件名)`` 二元组；路径不是已存在文件时返回 ``None``。
+
+        Raises:
+            RuntimeError: 本机沙盒未启动时抛出。
+            ValueError: 文件大小超过 ``max_bytes`` 限制时抛出。
         """
+        self.touch()
         if not self.is_running:
-            raise RuntimeError("Sandbox is not running")
+            raise RuntimeError("沙盒未运行")
+        if not os.path.isfile(remote_path):
+            return None
+        size = os.path.getsize(remote_path)
+        if max_bytes is not None and size > max_bytes:
+            raise ValueError(f"文件过大(超过{max_bytes} bytes)")
+        content = await asyncio.to_thread(Path(remote_path).read_bytes)
+        return content, os.path.basename(remote_path) or "file"
 
-        # 同名会话幂等清理
-        await self.session_kill(session_name)
+    async def collect_directory_files(
+        self,
+        dir_path: str,
+        ignored_names: set[str],
+        max_file_size: int,
+        max_total_size: int,
+    ) -> tuple[list[GeneratedFile], str]:
+        """遍历收集本机运行目录下新生成的产物文件并按统一规则打包。
 
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *self._shell_args,
-                command,
-                cwd=self.work_dir,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **self._spawn_kwargs(),
-            )
-        except Exception as e:
-            return ExecutionResult(stdout="", stderr=str(e), exit_code=1, text=str(e))
+        Args:
+            dir_path: 本机待扫描目录路径。
+            ignored_names: 需忽略的文件名集合。
+            max_file_size: 单文件最大允许字节数。
+            max_total_size: 全部文件合计最大允许字节数。
 
-        buffer: deque[str] = deque(maxlen=_MAX_SESSION_LINES)
-        partials = {"out": "", "err": ""}
+        Returns:
+            ``(GeneratedFile 列表, 告警文本)`` 二元组。
+        """
+        self.touch()
+        warnings: list[str] = []
+        candidates: list[tuple[str, bytes]] = []
+        running_total = 0
 
-        async def _watch():
-            await proc.wait()
-            buffer.append(f"[会话进程已退出, exit_code={proc.returncode}]")
+        if os.path.isdir(dir_path):
+            for root, _dirs, files in os.walk(dir_path):
+                for name in files:
+                    if name in ignored_names:
+                        continue
+                    full_path = os.path.join(root, name)
+                    size = os.path.getsize(full_path)
+                    if size > max_file_size:
+                        warnings.append(
+                            f"\n[System Warning] File '{name}' ignored. "
+                            f"Size ({size} bytes) exceeds limit ({max_file_size} bytes)."
+                        )
+                        continue
+                    running_total += size
+                    if running_total > max_total_size:
+                        return [], (
+                            f"\n[System Warning] Generated files ignored. Total size ({running_total} bytes) "
+                            f"exceeds limit ({max_total_size} bytes)."
+                        )
+                    content = await asyncio.to_thread(Path(full_path).read_bytes)
+                    candidates.append((name, content))
 
-        tasks = [
-            asyncio.create_task(self._pump_lines(proc.stdout, buffer, partials, "out")),
-            asyncio.create_task(self._pump_lines(proc.stderr, buffer, partials, "err")),
-            asyncio.create_task(_watch()),
-        ]
-        self._sessions[session_name] = {
-            "proc": proc,
-            "buffer": buffer,
-            "tasks": tasks,
-            "partials": partials,
-        }
-
-        # 等待程序启动并产生初始输出(交互式程序启动可能较慢),有输出即提前返回
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + max(timeout, 0.5)
-        while not buffer and not any(partials.values()) and loop.time() < deadline:
-            await asyncio.sleep(0.1)
-        return await self.session_read(session_name)
-
-    async def session_send(self, session_name: str, input_text: str, wait: float = 0.5) -> ExecutionResult:
-        """向会话进程发送一行输入(自动追加换行),并返回发送后的输出缓冲"""
-        session = self._sessions.get(session_name)
-        if not session:
-            msg = f"Session '{session_name}' not found"
-            return ExecutionResult(stdout="", stderr=msg, exit_code=1, text=msg)
-
-        proc: asyncio.subprocess.Process = session["proc"]
-        if proc.returncode is not None:
-            msg = f"Session '{session_name}' process has exited (exit_code={proc.returncode})"
-            return ExecutionResult(stdout="", stderr=msg, exit_code=1, text=msg)
-
-        try:
-            proc.stdin.write(f"{input_text}\n".encode("utf-8"))
-            await proc.stdin.drain()
-        except Exception as e:
-            return ExecutionResult(stdout="", stderr=str(e), exit_code=1, text=str(e))
-
-        await asyncio.sleep(wait)
-        return await self.session_read(session_name)
-
-    async def session_read(self, session_name: str) -> ExecutionResult:
-        """返回会话当前的输出缓冲内容(含尚未换行的残余输出)"""
-        session = self._sessions.get(session_name)
-        if not session:
-            msg = f"Session '{session_name}' not found"
-            return ExecutionResult(stdout="", stderr=msg, exit_code=1, text=msg)
-
-        pending = [p for p in session["partials"].values() if p]
-        text = "\n".join([*session["buffer"], *pending])
-        return ExecutionResult(stdout=text, stderr="", exit_code=0, text=text)
-
-    async def session_kill(self, session_name: str) -> ExecutionResult:
-        """终止并删除一个会话(杀死进程树并清理缓冲)"""
-        session = self._sessions.pop(session_name, None)
-        if not session:
-            return ExecutionResult(stdout="", stderr="", exit_code=0, text="")
-
-        proc: asyncio.subprocess.Process = session["proc"]
-        self._kill_process_tree(proc)
-        for task in session["tasks"]:
-            task.cancel()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
-        except asyncio.TimeoutError:
-            pass
-
-        return ExecutionResult(stdout="", stderr="", exit_code=0, text="")
-
-    def _cleanup_sessions_sync(self):
-        """进程退出钩子:同步杀死所有会话进程,防止残留"""
-        for session in self._sessions.values():
-            self._kill_process_tree(session["proc"])
-        self._sessions.clear()
-
+        return pack_collected_files(candidates, warnings, max_total_size)
 
     def panel_capabilities(self) -> dict:
         # powershell 的哨兵语法未适配,不开放面板终端
@@ -584,13 +508,13 @@ class NoSandbox(SandBoxBase):
 
     async def panel_status(self) -> dict:
         return {
+            "env_id": self.env_id,
             "backend": self.backend,
             "display": self.backend_display,
             "running": self.is_running,
             "rows": [
                 ("工作目录", self.work_dir),
                 ("Shell", " ".join(self._shell_args[:2])),
-                ("活跃会话", str(len(self._sessions))),
                 ("隔离级别", "无（命令以当前用户权限直接在本机执行）"),
             ],
         }
@@ -665,6 +589,7 @@ class NoSandbox(SandBoxBase):
         except Exception:
             user = "?"
         return {
+            "env_id": self.env_id,
             "cwd": self.work_dir,
             "home": os.path.expanduser("~"),
             "user": user,
@@ -712,7 +637,7 @@ class _LocalPanelCommandHandle:
 
     @property
     def pid(self) -> int | None:
-        proc = getattr(self._stream, "proc", None)
+        proc = self._stream.proc
         return proc.pid if proc is not None else None
 
     @property

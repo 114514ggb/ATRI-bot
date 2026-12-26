@@ -63,7 +63,22 @@ def _prepare_files() -> Path:
             "standby_model": [{"supplier": "dev-supplier", "model_name": "dev-model2"}],
         },
         "ai_chat": {"playRole": "ATRI_dev", "ai_max_record": 10, "group_max_record": 20, "private_max_record": 20, "history_image_limit": 2, "history_audio_limit": 1, "history_video_limit": 1},
-        "sand_box": {"image": "atri-sandbox:latest"},
+        "sand_box": {
+            "type": "local",
+            "idle_ttl_seconds": 1800,
+            "local": {
+                "work_dir": str(tmp / "sandbox_workspace"),
+                "auto_start": "eager",
+            },
+            "docker": {
+                "image": "atri-sandbox:latest",
+                "work_dir": "/workspace",
+            },
+            "e2b": {
+                "template": "code-interpreter-v1",
+                "api_key": "",
+            },
+        },
         "tts": {
             "api_url": "http://127.0.0.1:9880",
             "emotions": {
@@ -149,7 +164,7 @@ def main() -> None:
     from atribot.core.atri_config import atriConfig
     from atribot.core.command.async_permissions_management import PermissionsManagement
     from atribot.core.service_container import container
-    from atribot.LLMchat.sandbox.factory import create_sandbox
+    from atribot.LLMchat.sandbox.manager import SandboxManager
     from atribot.web_panel.dev_mocks import (
         MockDatabase,
         _fake_log_stream,
@@ -169,12 +184,14 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s | %(message)s")
 
-    container.register("config", atriConfig())
+    cfg_obj = atriConfig()
+    container.register("config", cfg_obj)
     container.register("database", MockDatabase())
 
-    # 沙盒（容器管理页）：开发模式直接用本机直执行后端，无需 Docker
-    sand_box = create_sandbox({"type": "none", "work_dir": str(tmp / "sandbox_workspace")})
-    container.register("SandBox", sand_box, cleanup=sand_box.stop)
+    # 多环境沙盒管理器：开发模式预配 local_dev + py_docker 两个演示环境
+    sb_mgr = SandboxManager(config=cfg_obj)
+    container.register("SandboxManager", sb_mgr, cleanup=sb_mgr.cleanup)
+    container._type_map[SandboxManager] = "SandboxManager"
     container.register("PlatformManager", _MockPlatformManager())
     container.register("PermissionsManagement", PermissionsManagement())
     container.register("CommandSystem", _FakeCommandSystem())
@@ -202,7 +219,7 @@ def main() -> None:
     async def _start_fake_logs() -> None:
         _ensure_log_handler()
         asyncio.get_event_loop().create_task(_fake_log_stream())
-        await sand_box.start()
+        await sb_mgr.initialize()
 
     port = int(os.environ.get("ATRI_PANEL_PORT", "5125"))
     print(f"[dev_server] 临时配置目录: {tmp}")

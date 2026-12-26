@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from atribot.core.service_container import container
+from atribot.LLMchat.MCP.tool_model import LocalTool
 
 from ..deps import _auth
 
@@ -133,21 +134,26 @@ async def api_tools(_: None = Depends(_auth)) -> Dict[str, Any]:
     }
 
 
-def _sandbox_tools_info(tc) -> Dict[str, Any]:
-    """汇总沙盒依赖工具的环境与启用状态（供面板展示/一键刷新）"""
+def _sandbox_tools_info(tc, env_id: str | None = None) -> Dict[str, Any]:
+    """汇总沙盒依赖工具在目标环境（默认全局 active 环境）下的启用状态与多环境概览"""
     try:
+        from atribot.LLMchat.sandbox.manager import SandboxManager
         from atribot.LLMchat.tools.sandbox_tools import (
-            SANDBOX_TOOL_NAMES,
             env_facts,
+            feature_registry,
             sandbox_active,
         )
 
-        facts = env_facts()
+        names = list(feature_registry.all_known_tool_names())
+        facts = env_facts(env_id)
+        mgr = container.get_by_type(SandboxManager)
         return {
-            "names": list(SANDBOX_TOOL_NAMES),
+            "names": names,
             "facts": facts,
-            "active": {name: sandbox_active(name) for name in SANDBOX_TOOL_NAMES},
+            "active": {name: sandbox_active(name, env_id) for name in names},
             "work_dir": facts.get("work_dir"),
+            "active_env": mgr.active_env_id,
+            "env_ids": mgr.env_ids(),
         }
     except Exception as e:
         return {"names": [], "facts": {}, "active": {}, "error": str(e)}
@@ -194,7 +200,6 @@ class ToolTestBody(BaseModel):
 
 @router.post("/api/tools/test")
 async def api_tools_test(body: ToolTestBody, _: None = Depends(_auth)) -> Dict[str, Any]:
-    from atribot.LLMchat.MCP.tool_model import LocalTool
 
     tc = _tool_calls_service()
     if tc is None:

@@ -133,21 +133,105 @@ class SandboxShellJobsConfig:
 
 
 @dataclass(slots=True)
+class LocalSandboxConfig:
+    """``sand_box.local`` 段：本机直执行后端参数"""
+
+    display: str = ""
+    enabled: bool = True
+    work_dir: str = ""
+    """工作区根目录，留空时默认 document/work"""
+    shell: str = ""
+    """显式指定的 shell 程序路径（如 powershell/cmd/bash），留空自动探测"""
+    python_bin: str = ""
+    """显式指定的 Python 解释器路径，留空使用当前运行环境"""
+    auto_start: str = "lazy"
+    """启动策略：lazy（首次调用启动）/ eager（随 Bot 启动）/ manual（仅手动）"""
+    installed_hint: str = ""
+    """注入给 LLM 的环境预装依赖提示词，留空使用默认说明"""
+    runtime_notes: str = ""
+    capabilities: List[str] = field(default_factory=list)
+    """自定义能力标签列表（留空则按后端默认能力集）"""
+    tools: Dict[str, bool] = field(default_factory=FreeForm)
+    tool_prompts: Dict[str, Any] = field(default_factory=FreeForm)
+
+
+@dataclass(slots=True)
+class DockerSandboxConfig:
+    """``sand_box.docker`` 段：Docker 容器隔离后端参数"""
+
+    display: str = ""
+    enabled: bool = True
+    image: str = "python:3.12-slim"
+    """Docker 镜像名（推荐使用项目 Dockerfile 构建的 atri-sandbox:latest）"""
+    work_dir: str = "/workspace"
+    """容器内工作区根目录"""
+    container_name: str = ""
+    """固定容器名称，留空自动生成"""
+    mem_limit: str = "1024m"
+    """容器内存上限"""
+    cpu_period: int = 100000
+    cpu_quota: int = 100000
+    pids_limit: int = 64
+    network_mode: str = "bridge"
+    cleanup_stale_on_start: bool = True
+    """启动前是否自动清理上次遗留的沙盒容器"""
+    python_bin: str = "python3"
+    auto_start: str = "lazy"
+    """启动策略：lazy（首次调用拉起）/ eager（随 Bot 预启动）/ manual（仅手动）"""
+    idle_ttl_seconds: int = 0
+    """单独覆盖该后端的空闲休眠秒数（0 表示沿用顶层 sand_box.idle_ttl_seconds）"""
+    installed_hint: str = ""
+    """注入给 LLM 的环境预装依赖提示词，留空使用默认说明"""
+    runtime_notes: str = ""
+    capabilities: List[str] = field(default_factory=list)
+    """自定义能力标签列表（留空则按后端默认能力集）"""
+    tools: Dict[str, bool] = field(default_factory=FreeForm)
+    tool_prompts: Dict[str, Any] = field(default_factory=FreeForm)
+
+
+@dataclass(slots=True)
+class E2BSandboxConfig:
+    """``sand_box.e2b`` 段：E2B 云端沙盒后端参数"""
+
+    display: str = ""
+    enabled: bool = True
+    template: str = "code-interpreter-v1"
+    """E2B 云端环境模板"""
+    api_key: str = ""
+    """E2B API 密钥（留空时读取环境变量 E2B_API_KEY）"""
+    work_dir: str = "/home/user"
+    """云端实例工作区根目录"""
+    python_bin: str = "python3"
+    auto_start: str = "lazy"
+    idle_ttl_seconds: int = 0
+    """单独覆盖该后端的空闲休眠秒数（0 表示沿用顶层 sand_box.idle_ttl_seconds）"""
+    installed_hint: str = ""
+    runtime_notes: str = ""
+    capabilities: List[str] = field(default_factory=list)
+    tools: Dict[str, bool] = field(default_factory=FreeForm)
+    tool_prompts: Dict[str, Any] = field(default_factory=FreeForm)
+
+
+@dataclass(slots=True)
 class SandboxConfig:
-    """``sand_box`` 段：LLM 代码执行沙盒"""
+    """``sand_box`` 段：按 ``type`` 直接指定当前全局环境 + 各后端独立固定配置子块"""
 
     type: str = "docker"
-    """后端：docker / none（本机直执行）/ e2b"""
-    image: str = "python:3.12-slim"
-    """Docker 镜像名（仅 docker 后端生效）"""
-    work_dir: str = ""
-    """本机直执行的工作区根目录，留空时默认 document/work"""
-    shell: str = ""
-    """本机直执行显式指定的 shell 程序路径（字符串），留空自动探测"""
-    tool_prompts: Dict[str, str] = field(default_factory=FreeForm)
-    """按工具名覆盖工具描述"""
+    """当前全局使用的沙盒后端类型:docker / local / e2b(或自定义注册后端)"""
+    idle_ttl_seconds: int = 1800
+    """容器/云沙盒空闲自动休眠秒数(0 表示不自动休眠）"""
+    local: LocalSandboxConfig = field(default_factory=LocalSandboxConfig)
+    """本机直执行后端配置"""
+    docker: DockerSandboxConfig = field(default_factory=DockerSandboxConfig)
+    """Docker 容器后端配置"""
+    e2b: E2BSandboxConfig = field(default_factory=E2BSandboxConfig)
+    """E2B 云端沙盒后端配置"""
+    backends: Dict[str, Any] = field(default_factory=FreeForm)
+    """可选:第三方自定义注册后端(register_backend)的扩展配置块"""
+    tool_prompts: Dict[str, Any] = field(default_factory=FreeForm)
+    """全局按工具名覆盖/追加工具描述"""
     tools: Dict[str, bool] = field(default_factory=FreeForm)
-    """按工具名显式启用/禁用"""
+    """全局按工具名显式启用/禁用"""
     shell_jobs: SandboxShellJobsConfig = field(default_factory=SandboxShellJobsConfig)
     """通用终端与后台任务参数"""
 

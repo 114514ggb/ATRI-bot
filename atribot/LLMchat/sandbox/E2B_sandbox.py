@@ -1,11 +1,18 @@
 import asyncio
 import base64
 import os
+import posixpath
+import shlex
 import uuid
 from typing import Optional
 
 from atribot.LLMchat.sandbox.command_handle import OutputCallback, emit_output
-from atribot.LLMchat.sandbox.sandbox_base import ExecutionResult, GeneratedFile, SandBoxBase
+from atribot.LLMchat.sandbox.sandbox_base import (
+    ExecutionResult,
+    GeneratedFile,
+    SandBoxBase,
+    pack_collected_files,
+)
 
 try:
     from e2b_code_interpreter import AsyncSandbox
@@ -34,13 +41,24 @@ class E2BSandbox(SandBoxBase):
         self._sandbox: Optional[AsyncSandbox] = None
         self._api_key = self.config.get("api_key", os.environ.get("E2B_API_KEY"))
         self._template = self.config.get("template", "code-interpreter-v1")
-        self._sessions: dict[str, dict] = {}  # session_name -> {process, buffer}
         # 云端实例的文件系统根目录，供工具层拼接会话工作区路径
         self.work_dir: str = str(self.config.get("work_dir") or "/home/user")
 
     def panel_capabilities(self) -> dict:
         """E2B 云端后端不支持 Docker 风格的资源指标与本地终端"""
         return {"start_stop": True, "terminal": False, "metrics": False}
+
+    async def panel_status(self) -> dict:
+        return {
+            "env_id": self.env_id,
+            "backend": self.backend,
+            "display": self.backend_display,
+            "running": self.is_running,
+            "rows": [
+                ("模板", self._template),
+                ("工作目录", self.work_dir),
+            ],
+        }
 
     async def start(self):
         """启动 E2B 沙盒实例"""
@@ -50,20 +68,14 @@ class E2BSandbox(SandBoxBase):
                 template=self._template
             )
         self.is_running = True
+        self.touch()
 
     async def stop(self):
-        """关闭沙盒连接，并清理所有活跃会话"""
-        for name in list(self._sessions.keys()):
-            await self.session_kill(name)
+        """关闭沙盒连接"""
         if self._sandbox:
             await self._sandbox.close()
             self._sandbox = None
         self.is_running = False
-
-    async def restart(self):
-        """重启沙盒 (E2B 通常是销毁后重建)"""
-        await self.stop()
-        await self.start()
 
     async def run_code(self, code: str, language: str = 'python', timeout: int = 30) -> ExecutionResult:
         """
@@ -150,26 +162,51 @@ class E2BSandbox(SandBoxBase):
             )
 
     async def run_command(self, command: str, timeout: int = 30) -> ExecutionResult:
-        """在终端执行 Shell 命令"""
+        """在终端默认工作目录执行 Shell 命令"""
+        return await self.exec_command(command, cwd=self.work_dir, timeout=timeout)
+
+    async def exec_command(
+        self,
+        command: str,
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout: int = 30,
+    ) -> ExecutionResult:
+        """在 E2B 云端沙盒指定目录与环境变量下执行 Shell 命令。
+
+        Args:
+            command: 要执行的 Shell 命令字符串。
+            cwd: 云端实例工作目录。
+            env: 注入命令上下文的环境变量映射。
+            timeout: 超时时间（秒）。
+
+        Returns:
+            命令执行结果 ``ExecutionResult``。
+        """
+        self.touch()
         if not self._sandbox:
             await self.start()
 
         try:
-            # E2B commands.run 返回 stdout, stderr, exit_code
-            cmd_result = await self._sandbox.commands.run(command, timeout=timeout)
-            
+            kwargs: dict = {"timeout": timeout}
+            if cwd:
+                kwargs["cwd"] = cwd
+            if env:
+                kwargs["envs"] = {str(k): str(v) for k, v in env.items()}
+            cmd_result = await self._sandbox.commands.run(command, **kwargs)
             return ExecutionResult(
                 stdout=cmd_result.stdout,
                 stderr=cmd_result.stderr,
                 exit_code=cmd_result.exit_code,
-                text=f"{cmd_result.stdout}\n{cmd_result.stderr}"
+                text=f"{cmd_result.stdout}\n{cmd_result.stderr}".strip(),
             )
         except Exception as e:
             return ExecutionResult(
                 stdout="",
                 stderr=str(e),
                 exit_code=1,
-                text=str(e)
+                text=str(e),
             )
 
     async def upload_file(self, local_path: str, remote_path: str):
@@ -217,113 +254,139 @@ class E2BSandbox(SandBoxBase):
 
     async def file_exists(self, remote_path: str) -> bool:
         """检查文件是否存在"""
+        self.touch()
         if not self._sandbox:
             await self.start()
-            
         return await self._sandbox.files.exists(remote_path)
 
-    async def session_start(self, session_name: str, command: str, timeout: int = 10) -> ExecutionResult:
-        """新建一个后台进程会话并在其中运行命令。
-
-        E2B 不含 tmux，通过 commands.run(background=True) + 回调缓冲输出来模拟会话。
-        若同名会话已存在则先销毁。
+    async def write_bytes(self, remote_path: str, content: bytes) -> None:
+        """向 E2B 云端实例指定路径写入二进制内容（自动确保父目录存在）。
 
         Args:
-            session_name: 会话名称，后续 send/read/kill 通过此名称引用。
-            command: 要在会话中运行的命令（如 'python3'、'bash' 等）。
-            timeout: 等待会话启动的秒数，默认 10。
-
-        Returns:
-            ExecutionResult(text 为启动后的初始屏幕内容）
+            remote_path: 云端实例目标路径。
+            content: 要写入的二进制内容。
         """
+        self.touch()
         if not self._sandbox:
             await self.start()
+        parent = posixpath.dirname(remote_path.replace("\\", "/"))
+        if parent:
+            await self.mkdir(parent)
+        await self._sandbox.files.write(remote_path, content)
 
-        await self.session_kill(session_name)
-
-        buffer: list[str] = []
-
-        def on_stdout(output) -> None:
-            buffer.append(output.line)
-
-        def on_stderr(output) -> None:
-            buffer.append(output.line)
-
-        try:
-            process = await self._sandbox.commands.run(
-                command,
-                background=True,
-                on_stdout=on_stdout,
-                on_stderr=on_stderr,
-            )
-        except Exception as e:
-            return ExecutionResult(stdout="", stderr=str(e), exit_code=1, text=str(e))
-
-        self._sessions[session_name] = {"process": process, "buffer": buffer}
-        await asyncio.sleep(1.0)
-
-        text = "\n".join(buffer)
-        return ExecutionResult(stdout=text, stderr="", exit_code=0, text=text)
-
-    async def session_send(self, session_name: str, input_text: str, wait: float = 0.5) -> ExecutionResult:
-        """向会话进程发送一行输入（自动追加换行），并返回发送后的输出缓冲。
+    async def read_bytes(
+        self,
+        remote_path: str,
+        max_bytes: int | None = None,
+    ) -> tuple[bytes, str] | None:
+        """从 E2B 云端实例读取二进制文件。
 
         Args:
-            session_name: 目标会话名称。
-            input_text: 要发送的文本。
-            wait: 发送后等待程序响应的秒数，默认 0.5。
+            remote_path: 云端实例文件路径。
+            max_bytes: 允许读取的最大字节数，``None`` 表示不限制。
 
         Returns:
-            ExecutionResult(text 为缓冲中的全部输出）
+            ``(二进制内容, 文件名)`` 二元组；文件不存在时返回 ``None``。
+
+        Raises:
+            ValueError: 文件大小超过 ``max_bytes`` 限制时抛出。
         """
-        if session_name not in self._sessions:
-            msg = f"Session '{session_name}' not found"
-            return ExecutionResult(stdout="", stderr=msg, exit_code=1, text=msg)
+        self.touch()
+        if not self._sandbox:
+            await self.start()
+        if not await self._sandbox.files.exists(remote_path):
+            return None
+        raw = await self._sandbox.files.read(remote_path, format="bytes")
+        content = bytes(raw) if not isinstance(raw, bytes) else raw
+        if max_bytes is not None and len(content) > max_bytes:
+            raise ValueError(f"文件过大(超过{max_bytes} bytes)")
+        filename = posixpath.basename(remote_path.replace("\\", "/")) or "file"
+        return content, filename
 
-        session = self._sessions[session_name]
-        try:
-            await session["process"].send_stdin(f"{input_text}\n")
-        except Exception as e:
-            return ExecutionResult(stdout="", stderr=str(e), exit_code=1, text=str(e))
-
-        await asyncio.sleep(wait)
-        return await self.session_read(session_name)
-
-    async def session_read(self, session_name: str) -> ExecutionResult:
-        """返回会话进程当前的全部输出缓冲内容。
+    async def mkdir(self, *dirs: str) -> None:
+        """在 E2B 云端实例内递归创建目录。
 
         Args:
-            session_name: 目标会话名称。
-
-        Returns:
-            ExecutionResult(text 为当前缓冲文本）
+            *dirs: 要创建的云端目录路径。
         """
-        if session_name not in self._sessions:
-            msg = f"Session '{session_name}' not found"
-            return ExecutionResult(stdout="", stderr=msg, exit_code=1, text=msg)
+        self.touch()
+        valid = [d for d in dirs if d]
+        if not valid:
+            return
+        if not self._sandbox:
+            await self.start()
+        quoted = " ".join(shlex.quote(d) for d in valid)
+        await self._sandbox.commands.run(f"mkdir -p {quoted}", timeout=10)
 
-        text = "\n".join(self._sessions[session_name]["buffer"])
-        return ExecutionResult(stdout=text, stderr="", exit_code=0, text=text)
-
-    async def session_kill(self, session_name: str) -> ExecutionResult:
-        """终止并删除一个会话进程。
+    async def rmtree(self, dir_path: str) -> None:
+        """递归删除 E2B 云端实例内指定目录。
 
         Args:
-            session_name: 要终止的会话名称。
+            dir_path: 云端目录路径。
+        """
+        self.touch()
+        if not dir_path:
+            return
+        if not self._sandbox:
+            await self.start()
+        await self._sandbox.commands.run(f"rm -rf {shlex.quote(dir_path)}", timeout=10)
+
+    async def collect_directory_files(
+        self,
+        dir_path: str,
+        ignored_names: set[str],
+        max_file_size: int,
+        max_total_size: int,
+    ) -> tuple[list[GeneratedFile], str]:
+        """收集 E2B 云端实例运行目录下新生成的文件并打包。
+
+        Args:
+            dir_path: 云端待扫描目录路径。
+            ignored_names: 需排除的文件名集合。
+            max_file_size: 单文件最大允许字节数。
+            max_total_size: 全部文件合计最大允许字节数。
 
         Returns:
-            ExecutionResult
+            ``(GeneratedFile 列表, 告警文本)`` 二元组。
         """
-        if session_name not in self._sessions:
-            return ExecutionResult(stdout="", stderr="", exit_code=0, text="")
+        self.touch()
+        if not self._sandbox:
+            return [], ""
+        res = await self.exec_command(
+            f"find {shlex.quote(dir_path)} -type f",
+            timeout=10,
+        )
+        if res.exit_code != 0 or not res.stdout.strip():
+            return [], ""
 
-        session = self._sessions.pop(session_name)
-        try:
-            await session["process"].kill()
-        except Exception:
-            pass
-
-        return ExecutionResult(stdout="", stderr="", exit_code=0, text="")
+        warnings: list[str] = []
+        candidates: list[tuple[str, bytes]] = []
+        running_total = 0
+        for line in res.stdout.splitlines():
+            fpath = line.strip()
+            if not fpath:
+                continue
+            fname = posixpath.basename(fpath)
+            if fname in ignored_names:
+                continue
+            try:
+                read_res = await self.read_bytes(fpath, max_bytes=max_file_size)
+            except ValueError:
+                warnings.append(
+                    f"\n[System Warning] File '{fname}' ignored. Exceeds limit ({max_file_size} bytes)."
+                )
+                continue
+            if read_res is None:
+                continue
+            content, _ = read_res
+            running_total += len(content)
+            if running_total > max_total_size:
+                return [], (
+                    f"\n[System Warning] Generated files ignored. Total size ({running_total} bytes) "
+                    f"exceeds limit ({max_total_size} bytes)."
+                )
+            candidates.append((fname, content))
+        return pack_collected_files(candidates, warnings, max_total_size)
 
     async def start_command_stream(
         self,

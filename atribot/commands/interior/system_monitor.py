@@ -1,4 +1,3 @@
-import asyncio
 from datetime import datetime
 
 import psutil
@@ -359,80 +358,36 @@ class SystemMonitor:
         return "\n".join(output)
 
     async def get_sandbox_info(self) -> str:
-        """返回沙盒运行状态"""
+        """返回多环境沙盒管理器及各环境运行状态"""
+        from atribot.LLMchat.sandbox.manager import SandboxManager
+
         output = ["=" * 10]
-        output.append("📦 SandBox 状态")
+        output.append("📦 SandBox 多环境状态")
         output.append("=" * 10)
 
-        if not container.exists("SandBox"):
-            output.append("服务状态:        未注册/初始化失败")
+        if not container.exists("SandboxManager"):
+            output.append("服务状态:        未注册")
             return "\n".join(output)
 
-        sandbox = container.get("SandBox")
-        output.append("服务状态:        已注册")
-        output.append(f"实现类型:        {type(sandbox).__name__}")
-        is_running = self._safe_attr(sandbox, 'is_running', False)
-        output.append(f"运行中:          {'是' if is_running else '否'}")
-        output.append(f"镜像:            {self._safe_attr(sandbox, 'image', 'unknown')}")
-        output.append(f"容器名:          {self._safe_attr(sandbox, 'container_name', 'unknown')}")
-        output.append(f"内存限制:        {self._safe_attr(sandbox, 'mem_limit', 'unknown')}")
-        output.append(f"CPU配额:         {self._safe_attr(sandbox, 'cpu_quota', 'unknown')}/{self._safe_attr(sandbox, 'cpu_period', 'unknown')}")
-        output.append(f"PIDs限制:        {self._safe_attr(sandbox, 'pids_limit', 'unknown')}")
-
-        container_obj = self._safe_attr(sandbox, 'container')
-        if not is_running or container_obj is None:
-            return "\n".join(output)
-
-        try:
-            await asyncio.to_thread(container_obj.reload)
-            status = self._safe_attr(container_obj, 'status', 'unknown')
-            output.append(f"容器状态:        {status}")
-
-            stats = await asyncio.to_thread(container_obj.stats, stream=False)
-
-            mem_stats = stats.get('memory_stats', {}) if isinstance(stats, dict) else {}
-            mem_usage = mem_stats.get('usage', 0) or 0
-            mem_limit = mem_stats.get('limit', 0) or 0
-            mem_percent = (mem_usage / mem_limit * 100) if mem_limit else 0.0
-            output.append(f"内存占用:        {self.bytes_to_human(mem_usage)} / {self.bytes_to_human(mem_limit)}")
-            output.append(f"内存占比:        {self.create_bar(min(mem_percent, 100.0))}")
-
-            cpu_stats = stats.get('cpu_stats', {}) if isinstance(stats, dict) else {}
-            precpu_stats = stats.get('precpu_stats', {}) if isinstance(stats, dict) else {}
-            cpu_delta = (cpu_stats.get('cpu_usage', {}) or {}).get('total_usage', 0) - (precpu_stats.get('cpu_usage', {}) or {}).get('total_usage', 0)
-            sys_delta = (cpu_stats.get('system_cpu_usage', 0) or 0) - (precpu_stats.get('system_cpu_usage', 0) or 0)
-            online_cpus = cpu_stats.get('online_cpus') or len((cpu_stats.get('cpu_usage', {}) or {}).get('percpu_usage', []) or []) or 1
-            cpu_percent = (cpu_delta / sys_delta * online_cpus * 100.0) if sys_delta > 0 and cpu_delta > 0 else 0.0
-            output.append(f"CPU占比:         {self.create_bar(min(cpu_percent, 100.0))}")
-
-            networks = stats.get('networks', {}) if isinstance(stats, dict) else {}
-            total_rx = 0
-            total_tx = 0
-            for item in networks.values():
-                total_rx += item.get('rx_bytes', 0) or 0
-                total_tx += item.get('tx_bytes', 0) or 0
-            output.append(f"网络接收:        {self.bytes_to_human(total_rx)}")
-            output.append(f"网络发送:        {self.bytes_to_human(total_tx)}")
-
-            blkio = stats.get('blkio_stats', {}) if isinstance(stats, dict) else {}
-            io_list = blkio.get('io_service_bytes_recursive', []) or []
-            io_read = 0
-            io_write = 0
-            for io_item in io_list:
-                op = str(io_item.get('op', '')).lower()
-                value = io_item.get('value', 0) or 0
-                if op == 'read':
-                    io_read += value
-                elif op == 'write':
-                    io_write += value
-            output.append(f"块IO读:          {self.bytes_to_human(io_read)}")
-            output.append(f"块IO写:          {self.bytes_to_human(io_write)}")
-
-            pids = stats.get('pids_stats', {}) if isinstance(stats, dict) else {}
-            output.append(f"PIDs占用:        {pids.get('current', 0) or 0}")
-        except Exception as e:
-            output.append(f"资源占用采集:    异常 ({type(e).__name__})")
-
+        mgr = container.get_by_type(SandboxManager)
+        snap = await mgr.all_status_snapshot()
+        output.append(f"环境总数:        {len(snap['environments'])}")
+        output.append(f"当前激活环境:    {snap['active']}")
+        for env_st in snap["environments"]:
+            state_txt = (
+                "已禁用"
+                if not env_st["enabled"]
+                else ("运行中" if env_st["running"] else f"未运行({env_st['auto_start']})")
+            )
+            mark = " [当前]" if env_st["is_active"] else ""
+            output.append(
+                f"\n[{env_st['env_id']}]{mark} ({env_st['backend']} | {env_st['display']})"
+            )
+            output.append(f"  状态:          {state_txt} (后台任务: {env_st['running_jobs']})")
+            output.append(f"  工作区:        {env_st['work_dir']}")
+            output.append(f"  能力:          {', '.join(env_st['capabilities_tags'])}")
+            for label, val in env_st.get("rows", [])[:4]:
+                output.append(f"  {label}:          {val}")
         return "\n".join(output)
 
     def get_llm_supplier_info(self) -> str:

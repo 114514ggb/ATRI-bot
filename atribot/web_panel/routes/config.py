@@ -63,6 +63,16 @@ def mask_secrets(kind: str, data: dict) -> dict:
             for secret_key in _PLATFORM_SECRET_KEYS:
                 if platform.get(secret_key):
                     platform[secret_key] = _KEEP_SENTINEL
+        sb = data.get("sand_box")
+        if isinstance(sb, dict):
+            if sb.get("api_key"):
+                sb["api_key"] = _KEEP_SENTINEL
+            e2b = sb.get("e2b")
+            if isinstance(e2b, dict) and e2b.get("api_key"):
+                e2b["api_key"] = _KEEP_SENTINEL
+            for bconf in (sb.get("backends") or {}).values():
+                if isinstance(bconf, dict) and bconf.get("api_key"):
+                    bconf["api_key"] = _KEEP_SENTINEL
     elif kind == "supplier":
         for item in data.get("api") or []:
             if isinstance(item, dict) and item.get("api_key"):
@@ -80,36 +90,41 @@ def mask_secrets(kind: str, data: dict) -> dict:
     return data
 
 
+def _restore_secret_field(
+    target: Any,
+    key: str,
+    path_label: str,
+    *fallback_sources: Any,
+) -> None:
+    if not isinstance(target, dict) or target.get(key) != _KEEP_SENTINEL:
+        return
+    for src in fallback_sources:
+        if isinstance(src, dict) and src.get(key):
+            target[key] = src[key]
+            return
+    raise HTTPException(400, f"{path_label} 是占位符但没有可还原的旧值,请填写真实密钥")
+
+
 def restore_secrets(kind: str, new: dict, old: dict) -> None:
     """保存前把哨兵还原为磁盘旧值;哨兵但无旧值时报 400（不落盘半套密钥)"""
     if kind == "main":
-        wp_new, wp_old = new.get("web_panel"), old.get("web_panel")
-        if isinstance(wp_new, dict) and wp_new.get("access_token") == _KEEP_SENTINEL:
-            previous = wp_old.get("access_token") if isinstance(wp_old, dict) else None
-            if not previous:
-                raise HTTPException(400, "web_panel.access_token 是占位符但没有可还原的旧值,请填写真实口令")
-            wp_new["access_token"] = previous
-        db_new, db_old = new.get("database"), old.get("database")
-        if isinstance(db_new, dict) and db_new.get("password") == _KEEP_SENTINEL:
-            previous = db_old.get("password") if isinstance(db_old, dict) else None
-            if not previous:
-                raise HTTPException(400, "database.password 是占位符但没有可还原的旧值,请填写真实密码")
-            db_new["password"] = previous
+        _restore_secret_field(new.get("web_panel"), "access_token", "web_panel.access_token", old.get("web_panel"))
+        _restore_secret_field(new.get("database"), "password", "database.password", old.get("database"))
         platforms_old = old.get("platforms") or {}
         for name, platform in (new.get("platforms") or {}).items():
             if not isinstance(platform, dict):
                 continue
             old_platform = platforms_old.get(name)
             for secret_key in _PLATFORM_SECRET_KEYS:
-                if platform.get(secret_key) != _KEEP_SENTINEL:
-                    continue
-                previous = old_platform.get(secret_key) if isinstance(old_platform, dict) else None
-                if not previous:
-                    raise HTTPException(
-                        400,
-                        f"platforms.{name}.{secret_key} 是占位符但没有可还原的旧值,请填写真实值",
-                    )
-                platform[secret_key] = previous
+                _restore_secret_field(platform, secret_key, f"platforms.{name}.{secret_key}", old_platform)
+        sb_new, sb_old = new.get("sand_box"), old.get("sand_box")
+        if isinstance(sb_new, dict):
+            _restore_secret_field(sb_new, "api_key", "sand_box.api_key", sb_old)
+            e2b_old = sb_old.get("e2b") if isinstance(sb_old, dict) else None
+            _restore_secret_field(sb_new.get("e2b"), "api_key", "sand_box.e2b.api_key", e2b_old, sb_old)
+            bks_old = (sb_old.get("backends") or {}) if isinstance(sb_old, dict) else {}
+            for bname, bconf in (sb_new.get("backends") or {}).items():
+                _restore_secret_field(bconf, "api_key", f"sand_box.backends.{bname}.api_key", bks_old.get(bname))
     elif kind == "supplier":
         old_keys = {
             item.get("name"): item.get("api_key")

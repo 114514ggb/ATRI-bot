@@ -33,39 +33,22 @@ def _get_logger() -> logging.Logger:
         return logging.getLogger("atri-bot.ShellJobs")
 
 
-def _get_shell_config() -> dict[str, int]:
-    defaults = {
-        "default_timeout_ms": 120000,
-        "max_timeout_ms": 600000,
-        "max_concurrent_jobs": 10,
-        "max_tail_chars": 4000,
-        "log_retention_count": 50,
-        "notify_debounce_ms": 500,
-    }
-    try:
-        from atribot.core.atri_config import atriConfig
+def _get_shell_config():
+    """获取 shell_jobs 配置对象（容器未初始化时回退 SandboxShellJobsConfig 默认实例）。"""
+    from atribot.core.atri_config import atriConfig
+    from atribot.core.config_schema import SandboxShellJobsConfig
 
-        cfg = container.get_by_type(atriConfig)
-        shell_cfg = cfg.sand_box.shell_jobs
-        return {
-            "default_timeout_ms": int(shell_cfg.default_timeout_ms),
-            "max_timeout_ms": int(shell_cfg.max_timeout_ms),
-            "max_concurrent_jobs": int(shell_cfg.max_concurrent_jobs),
-            "max_tail_chars": int(shell_cfg.max_tail_chars),
-            "log_retention_count": int(shell_cfg.log_retention_count),
-            "notify_debounce_ms": int(shell_cfg.notify_debounce_ms),
-        }
-    except Exception:
-        return defaults
+    if container.exists("config"):
+        return container.get_by_type(atriConfig).sand_box.shell_jobs
+    return SandboxShellJobsConfig()
 
 
 def _default_log_dir() -> Path:
-    try:
-        from atribot.core.atri_config import atriConfig
+    from atribot.core.atri_config import atriConfig
 
-        cfg = container.get_by_type(atriConfig)
-        log_dir = Path(cfg.file_path.temp) / "shell_logs"
-    except Exception:
+    if container.exists("config"):
+        log_dir = container.get_by_type(atriConfig).file_path.temp / "shell_logs"
+    else:
         log_dir = Path(tempfile.gettempdir()) / "atri_shell_logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     return log_dir
@@ -97,6 +80,7 @@ class ShellJob:
     source: str
     log_path: Path
     started_at: float
+    env_id: str = "default"
     max_tail_chars: int = 4000
     origin: ShellOrigin | None = None
     status: JobStatus = "running"
@@ -140,6 +124,7 @@ class ShellJob:
     def to_summary_dict(self, tail_chars: int = 1000) -> dict[str, Any]:
         return {
             "shell_id": self.shell_id,
+            "env_id": self.env_id,
             "command": self.command,
             "workdir": self.workdir,
             "source": self.source,
@@ -170,8 +155,12 @@ class ShellJobManager:
             return self._log_dir
         return _default_log_dir()
 
-    def running_count(self) -> int:
-        return sum(1 for j in self._jobs.values() if j.status == "running")
+    def running_count(self, env_id: str | None = None) -> int:
+        return sum(
+            1
+            for j in self._jobs.values()
+            if j.status == "running" and (env_id is None or j.env_id == env_id)
+        )
 
     async def start_job(
         self,
@@ -183,17 +172,19 @@ class ShellJobManager:
         origin: ShellOrigin | None = None,
         source: str = "ai",
         notify_on_complete: bool = False,
+        env_id: str | None = None,
     ) -> ShellJob:
         """启动一个流式命令任务并立即返回 ShellJob。"""
         cfg = _get_shell_config()
-        if self.running_count() >= cfg["max_concurrent_jobs"]:
+        if self.running_count() >= cfg.max_concurrent_jobs:
             raise RuntimeError(
-                f"当前运行中的后台命令已达上限({cfg['max_concurrent_jobs']})，"
+                f"当前运行中的后台命令已达上限({cfg.max_concurrent_jobs})，"
                 "请先等待部分任务结束或使用 kill_command 终止不需要的任务。"
             )
 
         shell_id = f"sh_{uuid.uuid4().hex[:8]}"
         effective_workdir = workdir or sandbox.work_dir
+        effective_env_id = env_id or sandbox.env_id or "default"
         log_path = self._resolve_log_dir() / f"{shell_id}.log"
 
         job = ShellJob(
@@ -203,7 +194,8 @@ class ShellJobManager:
             source=source,
             log_path=log_path,
             started_at=time.monotonic(),
-            max_tail_chars=cfg["max_tail_chars"],
+            env_id=effective_env_id,
+            max_tail_chars=cfg.max_tail_chars,
             origin=origin,
             notify_on_complete=notify_on_complete,
         )
@@ -238,7 +230,7 @@ class ShellJobManager:
         job.handle = handle
         self._jobs[shell_id] = job
         self._order.append(shell_id)
-        self._prune_old_jobs(cfg["log_retention_count"])
+        self._prune_old_jobs(cfg.log_retention_count)
 
         async def _monitor() -> ExecutionResult:
             try:
@@ -289,8 +281,14 @@ class ShellJobManager:
     def get_job(self, shell_id: str) -> ShellJob | None:
         return self._jobs.get(shell_id)
 
-    def list_jobs(self, include_finished: bool = True) -> list[ShellJob]:
+    def list_jobs(
+        self,
+        include_finished: bool = True,
+        env_id: str | None = None,
+    ) -> list[ShellJob]:
         jobs = [self._jobs[sid] for sid in reversed(self._order) if sid in self._jobs]
+        if env_id is not None:
+            jobs = [j for j in jobs if j.env_id == env_id]
         if not include_finished:
             jobs = [j for j in jobs if j.status == "running"]
         return jobs
@@ -305,6 +303,22 @@ class ShellJobManager:
             if job.handle is not None:
                 job.handle.kill()
         return job
+
+    def kill_jobs_by_env(self, env_id: str) -> list[str]:
+        """仅终止归属指定环境的运行中后台任务（多环境独立启停不误伤其他环境）。
+
+        Args:
+            env_id: 目标环境标识。
+
+        Returns:
+            本次被强制终止的任务 ``shell_id`` 列表。
+        """
+        killed_ids: list[str] = []
+        for sid, job in list(self._jobs.items()):
+            if job.env_id == env_id and job.status == "running":
+                self.kill_job(sid)
+                killed_ids.append(sid)
+        return killed_ids
 
     async def cleanup(self) -> None:
         """关闭所有运行中的后台命令与待发通知定时器。"""
@@ -356,7 +370,7 @@ class ShellJobManager:
         if prev_timer is not None and not prev_timer.done():
             prev_timer.cancel()
 
-        debounce_sec = max(0.0, _get_shell_config()["notify_debounce_ms"] / 1000.0)
+        debounce_sec = max(0.0, _get_shell_config().notify_debounce_ms / 1000.0)
         self._notify_timers[key] = asyncio.create_task(
             self._flush_notify_after(key, debounce_sec),
             name=f"shell-notify-{key}",
@@ -412,7 +426,7 @@ class ShellJobManager:
             status_label = "成功" if job.status == "completed" else f"失败(exit_code={job.exit_code})"
             tail = job.get_tail(1500).strip() or "(无输出)"
             blocks.append(
-                f"- shell_id: {job.shell_id}\n"
+                f"- shell_id: {job.shell_id} (环境: {job.env_id})\n"
                 f"  命令: {job.command}\n"
                 f"  目录: {job.workdir}\n"
                 f"  状态: {status_label}，耗时 {job.duration_seconds:.1f}s\n"

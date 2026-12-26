@@ -1,69 +1,69 @@
-"""根据 sand_box 配置构建沙盒实例
+"""根据沙盒配置构建 ExecutionEnvironment 实例，并提供可插件化扩展的后端注册表。
 
-新增后端时在此登记 type → 类的映射(保持 import 惰性，避免可选依赖拖垮启动)。
+新增后端时可通过 ``register_backend("name", builder)`` 登记（默认内置 docker / local / e2b，
+保持 import 惰性，避免可选依赖拖垮启动）。
 """
 
-from pathlib import Path
+from typing import Callable
 
-from atribot.LLMchat.sandbox.sandbox_base import SandBoxBase
+from atribot.LLMchat.sandbox.sandbox_base import ExecutionEnvironment, SandBoxBase
+from atribot.LLMchat.sandbox.spec import normalize_backend_type
 
-# 归一化后的后端类型：本地直执行(无隔离)
-LOCAL_SANDBOX_TYPES = ("none", "no_sandbox", "nosandbox", "local")
+BackendFactory = Callable[[dict], ExecutionEnvironment]
 
-# 本地后端工作区在 document 下的默认子目录
-DOCUMENT_WORK_SUBDIR = "work"
-
-
-def normalize_sandbox_type(sandbox_type: str | None) -> str:
-    """把配置中的 type 归一化成后端标识
-
-    Args:
-        sandbox_type: 配置里的 ``sand_box.type``，为空时视为 ``docker``
-
-    Returns:
-        ``"local"`` / ``"e2b"`` / ``"docker"`` 之一
-    """
-    value = str(sandbox_type or "docker").strip().lower()
-    if value in LOCAL_SANDBOX_TYPES:
-        return "local"
-    if value == "e2b":
-        return "e2b"
-    return "docker"
+_BACKEND_REGISTRY: dict[str, BackendFactory] = {}
 
 
-def resolve_sandbox_config(
-    config: dict | None,
-    document_root: Path | str | None = None,
-) -> dict:
-    """补齐沙盒配置中的默认值
-
-    本地(no-sandbox)后端直接在宿主机执行，其工作区默认放到
-    ``document/work`` 下（群聊 / 私聊各自子目录由工具层划分），方便统一管理；
-    docker / e2b 等隔离后端不受影响（容器内固定为 ``/workspace`` 或云端路径）。
+def register_backend(name: str, factory: BackendFactory | None = None):
+    """注册一个新的执行环境后端工厂（可作装饰器或直接调用）。
 
     Args:
-        config: 原始 ``sand_box`` 配置
-        document_root: document 根目录，用于推导本地后端工作区（为空则保持后端默认值）
+        name: 后端类型标识（如 ``"ssh"``、``"podman"``），内部自动归一化小写。
+        factory: 接收配置字典并返回 ``ExecutionEnvironment`` 实例的工厂函数；
+            为 ``None`` 时返回装饰器。
 
     Returns:
-        补齐后的新配置字典
+        已注册的工厂函数或用于装饰工厂函数的装饰器。
     """
-    resolved: dict = dict(config or {})
-    if document_root and normalize_sandbox_type(resolved.get("type")) == "local":
-        if not resolved.get("work_dir"):
-            resolved["work_dir"] = str(Path(document_root) / DOCUMENT_WORK_SUBDIR)
-    return resolved
+    key = normalize_backend_type(name)
+
+    def _decorator(fn: BackendFactory) -> BackendFactory:
+        _BACKEND_REGISTRY[key] = fn
+        return fn
+
+    if factory is not None:
+        return _decorator(factory)
+    return _decorator
+
+
+def registered_backends() -> list[str]:
+    """返回所有已知沙盒后端标识的有序列表。
+
+    Returns:
+        包含内置后端（``docker`` / ``local`` / ``e2b``）与自定义注册后端的名称列表。
+    """
+    builtins = {"docker", "local", "e2b"}
+    return sorted(builtins | set(_BACKEND_REGISTRY))
 
 
 def create_sandbox(config: dict | None) -> SandBoxBase:
-    """按 sand_box.type 构建(但不启动)沙盒实例
+    """按 ``backend`` / ``type`` 构建（但不启动）执行环境实例。
 
-    - docker(默认): Docker 容器沙盒
-    - none/no_sandbox/nosandbox/local: 本机直执行(无隔离)
-    - e2b: E2B 云端沙盒
+    Args:
+        config: 传递给具体后端构造器的标准化配置字典。
+
+    Returns:
+        未启动的 ``ExecutionEnvironment``（``SandBoxBase``）子类实例。
+
+    Raises:
+        ValueError: 后端类型未在内置或自定义注册表中找到时抛出。
     """
-    cfg = config or {}
-    sandbox_type = normalize_sandbox_type(cfg.get("type"))
+    cfg = dict(config or {})
+    sandbox_type = normalize_backend_type(cfg.get("backend") or cfg.get("type"))
+
+    custom_factory = _BACKEND_REGISTRY.get(sandbox_type)
+    if custom_factory is not None:
+        return custom_factory(cfg)
 
     if sandbox_type == "local":
         from atribot.LLMchat.sandbox.no_sandbox import NoSandbox
@@ -73,7 +73,11 @@ def create_sandbox(config: dict | None) -> SandBoxBase:
         from atribot.LLMchat.sandbox.E2B_sandbox import E2BSandbox
 
         return E2BSandbox(config=cfg)
+    if sandbox_type == "docker":
+        from atribot.LLMchat.sandbox.docker_sandbox import DockerSandbox
 
-    from atribot.LLMchat.sandbox.docker_sandbox import DockerSandbox
+        return DockerSandbox(config=cfg)
 
-    return DockerSandbox(config=cfg)
+    raise ValueError(
+        f"未知的沙盒后端类型 '{sandbox_type}'，已注册后端: {', '.join(registered_backends())}"
+    )

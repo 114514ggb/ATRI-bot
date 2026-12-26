@@ -103,7 +103,7 @@ export const api = {
   },
 };
 
-/** WebSocket 地址（path 形如 /ws/logs）：现取一张一次性票据拼 URL，避免会话令牌出现在 WS URL 里 */
+/** WebSocket 地址（path 形如 /ws/logs 或 /ws/sandbox-terminal?env_id=xxx）：现取一次性票据拼 URL */
 export async function wsUrl(path) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const res = await fetch(`${API_BASE}/ws_ticket`, {
@@ -112,5 +112,6 @@ export async function wsUrl(path) {
   });
   if (!res.ok) throw new Error('无法获取 WebSocket 票据，请重新登录');
   const { ticket } = await res.json();
-  return `${proto}://${location.host}${API_BASE}${path}?ticket=${encodeURIComponent(ticket)}`;
+  const sep = path.includes('?') ? '&' : '?';
+  return `${proto}://${location.host}${API_BASE}${path}${sep}ticket=${encodeURIComponent(ticket)}`;
 }

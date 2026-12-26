@@ -13,24 +13,23 @@
 - **共享代码包**放在本目录下但需以 `_` 开头（如 `_shared/`）；没有导出 `main`/`tool_json` 的目录（如 `sandbox_tools` 这类共享包、或改用装饰器注册的工具）不会被当作工具注册。
 - 工具内**不要**在模块顶层获取可能不存在的服务（如 `container.get("SandBox")`）：`exec_module` 期间的任何异常都会让整个工具从注册表消失。请把获取放到 `main()` 里。
 
-> **沙盒依赖工具已合并**：`run_python_code` / `run_command` / `check_command` /
-> `kill_command` / `send_file` / `add_file` / `read_multimodal_content` 不再有独立目录，统一实现在
-> `sandbox_tools/`（`runtime` / `env` / `workspace` / `execution` / `shell_jobs` /
-> `media_read` / `tools`），并由 `ToolCalls` 通过 `SANDBOX_TOOL_SPECS` 显式注册。
+> **多环境沙盒功能包（SandboxFeature）已标准化**：`run_python_code` / `run_command` / `check_command` /
+> `kill_command` / `send_file` / `add_file` / `read_multimodal_content` 由
+> `sandbox_tools/builtin_features.py` 中的三大 `SandboxFeature`（`ShellExecutionFeature` /
+> `PythonExecutionFeature` / `WorkspaceFilesFeature`）统一提供。
+>
+> - **按后端 `type` 统一切换**：由 `SandboxManager`（`atribot/LLMchat/sandbox/manager.py`）管理各后端（`local` / `docker` / `e2b` 及自定义注册后端），全局统一使用 `sand_box.type` 指定的后端（可通过 `/env use <type>` 或 Web 管理面板一键切换，各后端配置独立保存在 `sand_box.<type>` 子块中）。
+> - **`EnvDescriptor` 缓存与回调**：工具提示词与三协议 Schema 按不可变 `EnvDescriptor` 在 `EnvToolCache`（`sandbox_tools/feature_base.py`）中 O(1) 缓存；配置或当前环境切换时通过 `SandboxManager.on_env_changed` 回调精准失效。
+> - **新增随环境切换的功能**：只需继承 `SandboxFeature`，声明 `required_capabilities = frozenset({"browser", ...})` 并实现 `build_tools(descriptor: EnvDescriptor) -> list[EnvToolSpec]`，再调用 `register_sandbox_feature(MyFeature())`。框架会在当前环境拥有对应能力标签时自动暴露工具，并在执行时将激活的 `env: ExecutionEnvironment` 自动注入 handler 首参！
 
 ## 全量重载本地工具
 
-本地工具不缓存描述/启用状态，聊天每轮都从注册表现取。需要让工具配置、沙盒
-启停或环境变化立即生效时，调用 `ToolCalls.reload_local_tools()`（移除全部
-本地工具后重新扫描目录与注册沙盒工具 → 重解析预设 → 重建 schema 缓存）。
+需要让工具配置或沙盒环境变化立即生效时，调用 `ToolCalls.reload_local_tools()`（移除全部
+本地工具后重新扫描目录与同步 `SandboxFeature` 工具 → 重解析预设 → 重建 schema 缓存）。
 当前入口：聊天命令 `/tools reload`、WebUI `POST /api/sandbox/refresh-tools`
 与 `POST /api/tools/refresh`。
 
-- 沙盒依赖工具（`run_python_code` / `run_command` / `check_command` / `kill_command` /
-  `send_file` / `add_file` / `read_multimodal_content`）在 `sandbox_tools/tools.py` 中定义 handler，描述由
-  `sandbox_tools.env.build_tool_json(工具名, properties)` 按后端
-  （docker / 本机直执行 / e2b）× 平台在加载/重载时生成，并支持
-  `config.json` 的 `sand_box.tool_prompts` 追加或替换。
+- 沙盒依赖工具由 `sandbox_tools/builtin_features.py` 中的 `SandboxFeature` 定义 handler 与动态描述，按不可变 `EnvDescriptor` 缓存并支持全局/后端级 `tool_prompts` 追加或替换。
 - MCP 工具不参与重载（其有独立的增量同步/重连回调）。
 
 ## 最小示例

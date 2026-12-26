@@ -1,39 +1,43 @@
-"""沙盒依赖工具的共享包与统一定义
+"""沙盒依赖工具的共享包与统一功能包定义
 
 本包**不是**一个工具目录(不导出 ``main``/``tool_json``，目录扫描器不会把它
-注册为工具)，而是 5 个沙盒依赖工具(``run_python_code`` /
-``run_command`` / ``send_file`` / ``add_file`` / ``read_multimodal_content``)的统一实现：
+注册为工具)，而是 7 个沙盒依赖工具(``run_python_code`` / ``run_command`` /
+``check_command`` / ``kill_command`` / ``send_file`` / ``add_file`` /
+``read_multimodal_content``)的统一实现：
 
-- :mod:`runtime`：沙盒实例的惰性获取、后端/平台/shell 探测
-- :mod:`env`：按环境生成工具描述(提示词)与 ``active`` 的 ``tool_json`` 构建
-- :mod:`workspace`：沙盒内会话工作区(群/私聊隔离)路径规则
-- :mod:`execution`：沙盒内 Python 代码执行引擎与二进制文件读取
+- :mod:`feature_base`：``SandboxFeature`` 扩展契约、``BoundEnvTool`` 与 ``EnvToolCache`` 缓存
+- :mod:`builtin_features`：三大内置环境功能包(Shell / Python / WorkspaceFiles)定义与注册
+- :mod:`runtime`：``SandboxManager``、环境实例与不可变 ``EnvDescriptor`` 的惰性获取
+- :mod:`env`：供管理面板展示当前环境状态与工具启用表的查询辅助函数
+- :mod:`execution`：沙盒内会话级 Python 代码执行引擎与上下文附件收集
+- :mod:`shell_jobs`：通用流式终端后台任务管理器(``ShellJobManager``)
 - :mod:`media_read`：工作区媒体读取、格式归一与 MCP 多模态结果构建
-- :mod:`tools`：5 个工具的入口，通过 ``SANDBOX_TOOL_SPECS`` 供 :class:`ToolCalls` 显式注册
+- :mod:`tools`：沙盒工具直接调用便捷入口
 
-导入本包不触发任何注册（工具由 ``ToolCalls._load_sandbox_tools`` 显式加载）。
+工具注册由 ``ToolCalls._load_sandbox_tools`` 统一同步进全局注册表。
 """
 
+from atribot.LLMchat.tools.sandbox_tools.builtin_features import MAX_OUTPUT_CHARS
 from atribot.LLMchat.tools.sandbox_tools.env import (
-    MAX_OUTPUT_CHARS,
     SANDBOX_TOOL_NAMES,
-    build_tool_json,
     env_facts,
     sandbox_active,
 )
+from atribot.LLMchat.tools.sandbox_tools.feature_base import (
+    BoundEnvTool,
+    EnvToolCache,
+    EnvToolSpec,
+    SandboxFeature,
+    env_tool_cache,
+    feature_registry,
+    register_sandbox_feature,
+)
 from atribot.LLMchat.tools.sandbox_tools.runtime import (
-    BACKEND_LOCAL,
-    BACKEND_MISSING,
-    DEFAULT_CONTAINER_WORK_DIR,
+    get_descriptor,
     get_sandbox,
-    host_platform,
-    is_local_sandbox,
     new_run_id,
     require_sandbox,
-    sandbox_backend,
-    sandbox_display,
     sandbox_ready,
-    shell_kind,
     work_dir,
 )
 from atribot.LLMchat.tools.sandbox_tools.shell_jobs import (
@@ -43,7 +47,6 @@ from atribot.LLMchat.tools.sandbox_tools.shell_jobs import (
     get_shell_job_manager,
 )
 from atribot.LLMchat.tools.sandbox_tools.tools import (
-    SANDBOX_TOOL_SPECS,
     add_file,
     check_command,
     kill_command,
@@ -52,49 +55,34 @@ from atribot.LLMchat.tools.sandbox_tools.tools import (
     run_python_code,
     send_file,
 )
-from atribot.LLMchat.tools.sandbox_tools.workspace import (
-    session_dirs,
-    session_tmp_dir,
-    session_workspace,
-)
 
 __all__ = [
-    # runtime
-    "BACKEND_LOCAL",
-    "BACKEND_MISSING",
-    "DEFAULT_CONTAINER_WORK_DIR",
-    "get_sandbox",
-    "host_platform",
-    "is_local_sandbox",
-    "new_run_id",
-    "require_sandbox",
-    "sandbox_backend",
-    "sandbox_display",
-    "sandbox_ready",
-    "shell_kind",
-    "work_dir",
-    # env
+    "BoundEnvTool",
+    "EnvToolCache",
+    "EnvToolSpec",
     "MAX_OUTPUT_CHARS",
     "SANDBOX_TOOL_NAMES",
-    "build_tool_json",
-    "env_facts",
-    "sandbox_active",
-    # workspace
-    "session_dirs",
-    "session_tmp_dir",
-    "session_workspace",
-    # shell_jobs
+    "SandboxFeature",
     "ShellJob",
     "ShellJobManager",
     "ShellOrigin",
-    "get_shell_job_manager",
-    # tools(7 个沙盒工具处理函数)
-    "SANDBOX_TOOL_SPECS",
     "add_file",
     "check_command",
+    "env_facts",
+    "env_tool_cache",
+    "feature_registry",
+    "get_descriptor",
+    "get_sandbox",
+    "get_shell_job_manager",
     "kill_command",
+    "new_run_id",
     "read_multimodal_content",
+    "register_sandbox_feature",
+    "require_sandbox",
     "run_command",
     "run_python_code",
+    "sandbox_active",
+    "sandbox_ready",
     "send_file",
+    "work_dir",
 ]

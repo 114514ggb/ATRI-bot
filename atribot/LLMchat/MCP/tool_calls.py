@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import asyncio
 import importlib.util
 import json
@@ -19,6 +17,7 @@ from atribot.LLMchat.MCP.mcp_tool_manager import ToolManager
 from atribot.LLMchat.MCP.tool_executor import ToolExecutionEngine
 from atribot.LLMchat.MCP.tool_model import FunctionTool, LocalTool
 from atribot.LLMchat.MCP.tool_model import ToolSet as ToolSetModel
+from atribot.LLMchat.sandbox.manager import SandboxManager
 
 ChatScope: TypeAlias = Literal["group", "private", "both"]
 PresetGroup: TypeAlias = Literal["default", "deferred"]
@@ -68,7 +67,7 @@ def score_tool(name: str, description: str, query: str) -> int:
         query: 搜索关键词
 
     Returns:
-        匹配分数，0 表示不匹配
+        匹配分数,0 表示不匹配
     """
     name_l = name.lower()
     desc_l = description.lower()
@@ -804,6 +803,29 @@ class ToolSchemaCache:
         ]
         return {"function_declarations": tools} if tools else {}
 
+    @staticmethod
+    def _filter_by_toolset(
+        toolset: ToolSetModel,
+        cache_map: dict[str, dict[str, Any]],
+        bundle_selector: Callable[[Any], dict[str, dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        from atribot.LLMchat.tools.sandbox_tools.feature_base import (
+            BoundEnvTool,
+            env_tool_cache,
+        )
+
+        result: list[dict[str, Any]] = []
+        for tool in toolset:
+            if not tool.active:
+                continue
+            if isinstance(tool, BoundEnvTool):
+                src = bundle_selector(env_tool_cache.get_bundle(tool.descriptor))
+                if item := src.get(tool.name):
+                    result.append(item)
+            elif item := cache_map.get(tool.name):
+                result.append(item)
+        return result
+
     def get_openai(
         self,
         omit_empty_parameter_field: bool = False,
@@ -825,8 +847,11 @@ class ToolSchemaCache:
         )
         if toolset is None:
             return cache_list
-        names_set = {t.name for t in toolset}
-        return [t for t in cache_list if t["function"]["name"] in names_set]
+        return self._filter_by_toolset(
+            toolset,
+            {t["function"]["name"]: t for t in cache_list},
+            lambda b: b.openai_compact if omit_empty_parameter_field else b.openai_full,
+        )
 
     def get_anthropic(
         self, toolset: ToolSetModel | None = None
@@ -843,8 +868,11 @@ class ToolSchemaCache:
             return []
         if toolset is None:
             return self._anthropic_cache
-        names_set = {t.name for t in toolset}
-        return [t for t in self._anthropic_cache if t["name"] in names_set]
+        return self._filter_by_toolset(
+            toolset,
+            {t["name"]: t for t in self._anthropic_cache},
+            lambda b: b.anthropic_map,
+        )
 
     def get_google(self, toolset: ToolSetModel | None = None) -> dict[str, Any]:
         """获取 Google GenAI 格式工具描述，可按 ``ToolSet`` 过滤
@@ -859,18 +887,16 @@ class ToolSchemaCache:
             return {}
         if toolset is None:
             return self._google_cache
-
-        names_set = {t.name for t in toolset}
-        filtered = [
-            t
-            for t in self._google_cache.get("function_declarations", ())
-            if t["name"] in names_set
-        ]
+        filtered = self._filter_by_toolset(
+            toolset,
+            {t["name"]: t for t in self._google_cache.get("function_declarations", ())},
+            lambda b: b.google_map,
+        )
         return {"function_declarations": filtered} if filtered else {}
 
 
 class ToolCalls(ServiceBase):
-    """工具调用服务门面：聚合工具注册表、预设管理、Schema 缓存与执行引擎"""
+    """工具调用服务门面:聚合工具注册表、预设管理、Schema 缓存与执行引擎"""
 
     _tool_manager: ToolManager | None = None
 
@@ -902,7 +928,8 @@ class ToolCalls(ServiceBase):
         self._preset_manager = ToolPresetManager(self.log)
         self._schema_cache = ToolSchemaCache(self.log)
         self._executor = ToolExecutionEngine(self.log)
-        self._deferred_prompt_cache: dict[str, str] = {}
+        self._deferred_prompt_cache: dict[tuple[Any, ...], str] = {}
+        self._env_toolset_cache: dict[tuple[Any, ...], ToolSetModel] = {}
         self._change_listeners: list[Callable[[], None]] = []
         self._tool_path: Path = tool_path
 
@@ -916,6 +943,29 @@ class ToolCalls(ServiceBase):
 
         self._schema_cache.build_tool_description_cache(self._registry.func_list)
         self._tool_manager.set_on_tools_changed(self._on_mcp_tools_changed)
+        self._bind_sandbox_manager_events()
+
+    def _bind_sandbox_manager_events(self) -> None:
+        """订阅 SandboxManager 的环境描述符与全局激活环境变更事件，按需精准失效缓存。"""
+        container.get_by_type(SandboxManager).on_env_changed(self._on_sandbox_env_changed)
+
+    def _on_sandbox_env_changed(self, env_id: str | None) -> None:
+        """当某个环境配置/探测信息或路由绑定变化时，精准清理缓存并刷新默认注册表快照。"""
+        from atribot.LLMchat.tools.sandbox_tools.feature_base import env_tool_cache
+
+        env_tool_cache.clear(env_id)
+        if env_id is None:
+            self._deferred_prompt_cache.clear()
+            self._env_toolset_cache.clear()
+        else:
+            for k in [k for k in self._deferred_prompt_cache if k[0].env_id == env_id]:
+                self._deferred_prompt_cache.pop(k, None)
+            for k in [k for k in self._env_toolset_cache if k[0].env_id == env_id]:
+                self._env_toolset_cache.pop(k, None)
+
+        self._load_sandbox_tools()
+        self._preset_manager.refresh_loaded_presets()
+        self._invalidate_and_notify(rebuild_schema=True)
 
     @classmethod
     def register(
@@ -1023,14 +1073,11 @@ class ToolCalls(ServiceBase):
                 self.log.error(f"工具变更回调执行失败 ({callback!r}): {e}", exc_info=True)
 
     def _invalidate_and_notify(self, *, rebuild_schema: bool = False) -> None:
-        """统一清理待发现提示词缓存（可选重建 Schema 缓存）并通知订阅者
-
-        Args:
-            rebuild_schema: 是否同时重建三种协议的 Schema 缓存
-        """
+        """统一清理待发现提示词与按环境派生的工具集缓存（可选重建 Schema 缓存）并通知订阅者"""
         if rebuild_schema:
             self._schema_cache.build_tool_description_cache(self._registry.func_list)
         self._deferred_prompt_cache.clear()
+        self._env_toolset_cache.clear()
         self._notify_tools_changed()
 
     async def _on_mcp_tools_changed(
@@ -1060,27 +1107,88 @@ class ToolCalls(ServiceBase):
             toolset.add_tool(func_tool)
         return toolset
 
+    @staticmethod
+    def _rebind_tools_for_env(
+        tools: Any,
+        env_id: str | None = None,
+    ) -> list[FunctionTool]:
+        """将工具序列中的沙盒工具替换为目标 ``EnvDescriptor`` 编译缓存中的激活 ``BoundEnvTool``。"""
+        from atribot.LLMchat.tools.sandbox_tools import runtime as sb_runtime
+        from atribot.LLMchat.tools.sandbox_tools.feature_base import (
+            BoundEnvTool,
+            env_tool_cache,
+            feature_registry,
+        )
+
+        has_runtime_sb = container.exists("SandboxManager") or (sb_runtime.get_sandbox(env_id) is not None)
+        bundle = env_tool_cache.get_bundle(sb_runtime.get_descriptor(env_id)) if has_runtime_sb else None
+        sandbox_names = set(feature_registry.all_known_tool_names())
+
+        out: list[FunctionTool] = []
+        for tool in tools:
+            if isinstance(tool, BoundEnvTool) or (has_runtime_sb and tool.name in sandbox_names):
+                if bundle is not None:
+                    bound = bundle.tools.get(tool.name)
+                    if bound is not None and bound.active:
+                        out.append(bound)
+            elif tool.active:
+                out.append(tool)
+        return out
+
+    def _rebind_toolset_for_env(
+        self,
+        base_toolset: ToolSetModel,
+        env_id: str | None = None,
+    ) -> ToolSetModel:
+        """将工具集合中的沙盒工具替换为目标 ``EnvDescriptor`` 编译缓存中的 ``BoundEnvTool``。"""
+        out = ToolSetModel(name=base_toolset.name)
+        for tool in self._rebind_tools_for_env(base_toolset, env_id=env_id):
+            out.add_tool(tool)
+        return out
+
     def resolve_toolset(
         self,
         full_toolset: ToolSetModel | None = None,
         names: list[str] | None = None,
         preset: str | None = None,
         chat_type: str | None = None,
+        *,
+        env_id: str | None = None,
     ) -> ToolSetModel:
-        """解析工具集合：``preset`` 优先于 ``names``，均未指定时返回全量集合
+        """解析工具集合（按 ``env_id`` 绑定对应环境的 ``EnvDescriptor`` 编译缓存产物）。
+
+        仅传入 ``preset`` + ``chat_type`` 的高频路径会命中 L2 ``(EnvDescriptor, preset, chat_type)`` 缓存。
 
         Args:
-            full_toolset: 全量工具集合（用于按 ``names`` 筛选），为 ``None`` 时从当前注册表构建
-            names: 工具名称列表
-            preset: 预设名称
-            chat_type: 会话场景（"group" / "private"），指定后剔除不适用该场景的工具
+            full_toolset: 可选的基础全量工具集，为 ``None`` 时从当前注册表构建。
+            names: 显式筛选的工具名列表。
+            preset: 工具预设组名称。
+            chat_type: 会话场景过滤（``"group"`` 或 ``"private"``）。
+            env_id: 目标环境标识，为 ``None`` 时使用当前全局激活环境。
 
         Returns:
-            解析后的工具集合
+            已完成预设筛选与沙盒环境绑定的 ``ToolSet``。
         """
+        from atribot.LLMchat.tools.sandbox_tools import runtime as sb_runtime
+
+        # 仅 preset + chat_type 的高频路径走 L2 (EnvDescriptor, preset, chat_type) 缓存
+        if full_toolset is None and names is None and preset is not None:
+            desc = sb_runtime.get_descriptor(env_id)
+            cache_key = (desc, preset, chat_type or "all")
+            cached = self._env_toolset_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            raw = self._preset_manager.resolve_toolset(
+                self._build_full_toolset(), None, preset, chat_type
+            )
+            rebound = self._rebind_toolset_for_env(raw, env_id=desc.env_id if desc.available else env_id)
+            self._env_toolset_cache[cache_key] = rebound
+            return rebound
+
         if full_toolset is None:
             full_toolset = self._build_full_toolset()
-        return self._preset_manager.resolve_toolset(full_toolset, names, preset, chat_type)
+        resolved = self._preset_manager.resolve_toolset(full_toolset, names, preset, chat_type)
+        return self._rebind_toolset_for_env(resolved, env_id=env_id)
 
     def get_openai(
         self,
@@ -1160,26 +1268,25 @@ class ToolCalls(ServiceBase):
         return self._schema_cache.get_google(toolset=resolved)
 
     def get_deferred_tools(
-        self, preset_name: str, chat_type: str | None = None
+        self,
+        preset_name: str,
+        chat_type: str | None = None,
+        *,
+        env_id: str | None = None,
     ) -> list[FunctionTool]:
-        """返回指定预设的待发现（deferred）工具列表
-
-        按预设配置的 deferred 名单从注册表解析（含 ``{"mcp": [...]}`` 展开），
-        跳过未注册或未激活的工具；指定 ``chat_type`` 时同时剔除不适用该场景的工具
+        """返回指定预设在目标环境（默认全局 ``active`` 环境）下的待发现工具列表。
 
         Args:
-            preset_name: 预设名
-            chat_type: 会话场景（"group" / "private"），``None`` 表示不过滤
+            preset_name: 工具预设组名称。
+            chat_type: 会话场景过滤（``"group"`` / ``"private"``）。
+            env_id: 目标环境标识。
 
         Returns:
-            待发现且可用的工具列表
+            在该环境与会话场景下可被发现激活的 ``FunctionTool`` 列表。
         """
         entries = self._preset_manager.deferred.get(preset_name, [])
-        tools = [
-            t
-            for t in self._preset_manager.resolve_entries(entries, self._registry)
-            if t.active
-        ]
+        raw_tools = self._preset_manager.resolve_entries(entries, self._registry)
+        tools = self._rebind_tools_for_env(raw_tools, env_id=env_id)
         if chat_type is not None:
             tools = [t for t in tools if t.chat_scope in ("both", chat_type)]
         return tools
@@ -1191,23 +1298,27 @@ class ToolCalls(ServiceBase):
         target_toolset: ToolSetModel,
         preset_name: str = "",
         chat_type: str | None = None,
+        *,
+        env_id: str | None = None,
     ) -> list[FunctionTool]:
-        """搜索待发现工具并将命中项加入目标工具集合（本轮生效）
+        """搜索待发现工具并将目标环境绑定的命中项原地加入本轮工具集合。
 
         Args:
-            query: 搜索关键词
-            limit: 最多启用工具数量
-            target_toolset: 目标工具集合（本轮副本），命中工具将加入其中
-            preset_name: 预设名，用于定位待发现名单；为空时检索全量激活工具
-            chat_type: 会话场景（"group" / "private"），``None`` 表示不过滤
+            query: 搜索关键词或自然语言查询。
+            limit: 本次最多启用的工具数量上限。
+            target_toolset: 当前对话轮次持有的独立 ``ToolSet`` 副本。
+            preset_name: 所属预设组名称（为空时在全量可用工具中检索）。
+            chat_type: 会话场景过滤（``"group"`` / ``"private"``）。
+            env_id: 目标环境标识。
 
         Returns:
-            命中并已加入目标集合的工具列表
+            本次匹配成功并新加入 ``target_toolset`` 的工具列表。
         """
         if preset_name:
-            deferred_tools = self.get_deferred_tools(preset_name, chat_type)
+            deferred_tools = self.get_deferred_tools(preset_name, chat_type, env_id=env_id)
         else:
-            deferred_tools = [t for t in self._build_full_toolset() if t.active]
+            rebound_full = self._rebind_toolset_for_env(self._build_full_toolset(), env_id=env_id)
+            deferred_tools = [t for t in rebound_full if t.active]
             if chat_type is not None:
                 deferred_tools = [
                     t for t in deferred_tools if t.chat_scope in ("both", chat_type)
@@ -1227,22 +1338,30 @@ class ToolCalls(ServiceBase):
         return matched
 
     def get_deferred_tools_prompt(
-        self, preset_name: str, chat_type: str | None = None
+        self,
+        preset_name: str,
+        chat_type: str | None = None,
+        *,
+        env_id: str | None = None,
     ) -> str:
-        """构建并缓存"待发现工具"提示词段落
+        """基于 ``(EnvDescriptor, preset_name, chat_type)`` 构建并缓存待发现工具提示词段落。
 
         Args:
-            preset_name: 预设名
-            chat_type: 会话场景（"group" / "private"），``None`` 表示不过滤
+            preset_name: 工具预设组名称。
+            chat_type: 会话场景过滤（``"group"`` / ``"private"``）。
+            env_id: 目标环境标识。
 
         Returns:
-            提示词段落文本；无待发现工具时返回空字符串
+            注入 system 提示词的 ``<待发现执行工具>`` 文本块；无待发现工具时返回空串。
         """
-        cache_key = f"{preset_name}|{chat_type or 'all'}"
+        from atribot.LLMchat.tools.sandbox_tools import runtime as sb_runtime
+
+        desc = sb_runtime.get_descriptor(env_id)
+        cache_key = (desc, preset_name, chat_type or "all")
         if cache_key in self._deferred_prompt_cache:
             return self._deferred_prompt_cache[cache_key]
 
-        deferred = self.get_deferred_tools(preset_name, chat_type)
+        deferred = self.get_deferred_tools(preset_name, chat_type, env_id=env_id)
         if not deferred:
             text = ""
         else:
@@ -1264,20 +1383,23 @@ class ToolCalls(ServiceBase):
         self._invalidate_and_notify(rebuild_schema=True)
 
     def _load_sandbox_tools(self) -> None:
-        """加载或重载沙盒依赖工具（按当前沙盒环境生成描述与启用状态）"""
-        from atribot.LLMchat.tools.sandbox_tools import tools as sandbox_tools
-        from atribot.LLMchat.tools.sandbox_tools.env import build_tool_json
+        """将所有已注册 SandboxFeature 在当前默认 active 环境下的 BoundEnvTool 同步进全局注册表。
 
-        for name, handler, properties, defaults in sandbox_tools.SANDBOX_TOOL_SPECS:
-            tool_json = build_tool_json(name, properties, defaults)
-            self._registry.add_func(
-                name=name,
-                func_args=properties,
-                desc=tool_json["description"],
-                handler=handler,
-                active=tool_json.get("active", True),
-                chat_scope=tool_json.get("chat_scope", "both"),
-                required=tool_json.get("required"),
+        注意：全局注册表中的副本设 ``bound_env_id=None``，若通过 ``calls()`` 等入口直接调用，
+        会在 ``BoundEnvTool.execute`` 内根据 ``message_data`` 动态路由环境；
+        而对话轮次通过 ``resolve_toolset(..., env_id=...)`` 拿到的是绑定了具体 ``env_id`` 的缓存实例。
+        """
+        import atribot.LLMchat.tools.sandbox_tools.builtin_features as _bf  # noqa: F401
+        from atribot.LLMchat.tools.sandbox_tools import runtime as sb_runtime
+        from atribot.LLMchat.tools.sandbox_tools.feature_base import env_tool_cache
+
+        active_desc = sb_runtime.get_descriptor(None)
+        unbound_bundle = env_tool_cache.get_bundle(active_desc, bind_env_id=False)
+        for name, bound_tool in unbound_bundle.tools.items():
+            self._registry.remove_func(name)
+            self._registry.func_list.append(bound_tool)
+            self.log.info(
+                f"同步环境功能包工具: {name} (env={active_desc.env_id}, active={bound_tool.active})"
             )
 
     def reload_local_tools(self) -> list[str]:
@@ -1327,7 +1449,7 @@ class ToolCalls(ServiceBase):
     def load_presets_from_config(
         self, presets_config: dict[str, Any], *, _notify: bool = True
     ) -> None:
-        """从配置字典批量加载预设组（先清空旧预设，并按需拉起引用的 MCP 服务）
+        """从配置字典批量加载预设组（先清空旧预设与按环境缓存，并按需拉起引用的 MCP 服务）
 
         Args:
             presets_config: 预设配置字典
@@ -1339,6 +1461,7 @@ class ToolCalls(ServiceBase):
         self._preset_manager.presets.clear()
         self._preset_manager.load_presets_from_config(presets_config, self._registry)
         self._deferred_prompt_cache.clear()
+        self._env_toolset_cache.clear()
         if _notify:
             self._notify_tools_changed()
 

@@ -33,7 +33,7 @@ from atribot.LLMchat.memory.user_info_system import UserSystem
 from atribot.LLMchat.message_sender import MessageSender
 from atribot.LLMchat.model_api.ai_connection_manager import LLMConnectionManager
 from atribot.LLMchat.private_chat_trigger import privateChatTrigger
-from atribot.LLMchat.sandbox.factory import create_sandbox, resolve_sandbox_config
+from atribot.LLMchat.sandbox.manager import SandboxManager
 from atribot.LLMchat.skills.skills_manager import SkillsManager
 from atribot.LLMchat.token.token_manage import TokenManager
 from atribot.plugins.manager import PluginManager
@@ -60,6 +60,7 @@ class BotFramework:
         CommandSystem,
         CommandLoader,
         PluginManager,
+        SandboxManager,
     )
 
     _NAMED_SERVICE_CLASSES = (
@@ -70,6 +71,7 @@ class BotFramework:
     )
 
     _RESOLVE_TARGETS = (
+        SandboxManager,
         HTTPClient,
         TimeTriggerSupervisor,
         ToolManager,
@@ -132,7 +134,6 @@ class BotFramework:
         if not self._platform_manager.adapters:
             self.log.warning("没有可用适配器,系统处于不可以状态")
 
-        await self._start_sandbox()
         await self._resolve_services()
 
         # 注册消息持久化
@@ -212,22 +213,6 @@ class BotFramework:
         for service_cls, service_name in self._NAMED_SERVICE_CLASSES:
             container.register_class(service_cls, name=service_name)
 
-    async def _start_sandbox(self) -> None:
-        """启动 LLM 可选沙盒
-
-        本地直执行(none)后端的工作区默认落在 ``document/work``；docker / e2b
-        等隔离后端不受影响（容器内固定路径）。
-        """
-        raw_config: dict = dict(self.config.sand_box)
-        document_root = self.config.file_path.document_root
-        sandbox_config = resolve_sandbox_config(raw_config, document_root)
-        try:
-            sand_box = create_sandbox(sandbox_config)
-            await sand_box.start()
-            container.register("SandBox", sand_box, cleanup=sand_box.stop)
-        except Exception as e:
-            self.log.exception(f"LLM使用的沙盒初始化失败{e}")
-
     async def _resolve_services(self) -> None:
         """提前解析启动阶段需要的服务实例
 
@@ -248,8 +233,7 @@ class BotFramework:
 
     async def _start_admin_panel(self) -> None:
         """在独立端口启动 Web 管理面板"""
-        panel_cfg = self.config._raw_config.get("web_panel") or {}
-        if panel_cfg.get("enable") is False:
+        if not self.config.web_panel.enable:
             self.log.info("管理面板已在配置中禁用（web_panel.enable = false），跳过启动")
             return
 
@@ -272,8 +256,8 @@ class BotFramework:
             """访问根路径时重定向到管理面板"""
             return RedirectResponse(url="/admin/")
 
-        admin_host: str = os.environ.get("ATRI_WEB_PANEL_HOST") or panel_cfg.get("host") or "127.0.0.1"
-        raw_port = os.environ.get("ATRI_WEB_PANEL_PORT") or panel_cfg.get("port") or 5125
+        admin_host: str = os.environ.get("ATRI_WEB_PANEL_HOST") or self.config.web_panel.host
+        raw_port = os.environ.get("ATRI_WEB_PANEL_PORT") or self.config.web_panel.port
         try:
             admin_port = int(raw_port)
         except (TypeError, ValueError):

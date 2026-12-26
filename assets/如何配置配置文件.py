@@ -205,24 +205,34 @@
         "history_audio_limit":1,#历史上下文最多保留几段真实音频;0=全部转文字描述,-1=不限制;不写默认1
         "history_video_limit":1#历史上下文最多保留几段真实视频;0=全部转文字描述,-1=不限制;不写默认1
     },#注意消息轮数是指你输入一条消息然后等到ai回复一次这就是一轮,这一轮里面可能包含ai多次工具调用什么的
-    "sand_box":{#这个是沙盒的的配置参数，需要看具体使用的沙盒实例来传递参数
-        #type 沙盒后端类型：
-        #  "docker" (默认) Docker容器沙盒，参数见 atribot\LLMchat\sandbox\docker_sandbox.py
-        #  "none"  「没有沙盒」，直接在本机执行命令和代码(无任何隔离，注意安全)，支持Linux/Windows
-        #          专属参数: "work_dir" 本地工作区根目录(默认 document/work)、
-        #                   "shell" 指定shell程序(默认自动: Linux用/bin/sh; Windows优先找Git Bash,找不到退回cmd)
-        #          见 atribot\LLMchat\sandbox\no_sandbox.py
-        #  "e2b"   E2B云端沙盒，参数见 atribot\LLMchat\sandbox\E2B_sandbox.py
+    "sand_box":{#沙盒环境配置：由顶层 type 直接指定当前全局使用的后端，各后端独立配置保存在各自子块中，切换 type 时互不覆盖
+        #type 当前全局使用的沙盒后端类型(可通过 /env use <type> 或 Web 管理面板热切换)：
+        #  "docker" (默认) Docker容器隔离沙盒，详细参数配置在下方 "docker" 子块(见 atribot\LLMchat\sandbox\docker_sandbox.py)
+        #  "local"  (兼容旧写法 "none") 本机直执行(无隔离，注意安全)，支持Linux/Windows，详细参数配置在下方 "local" 子块(见 atribot\LLMchat\sandbox\no_sandbox.py)
+        #  "e2b"    E2B云端沙盒，详细参数配置在下方 "e2b" 子块(见 atribot\LLMchat\sandbox\E2B_sandbox.py)
+        "type":"docker",
+        "idle_ttl_seconds":1800,#容器/云沙盒闲置且无后台任务时的自动休眠秒数(0表示不自动休眠，下次调用自动唤醒)
+        "local":{#本机直执行后端配置
+            "work_dir":"",#本地工作区根目录，留空默认使用 document/work
+            "shell":""#指定shell程序(如 powershell/cmd/bash)，留空自动探测(Linux用/bin/sh; Windows优先找Git Bash,找不到退回cmd)
+        },
+        "docker":{#Docker容器后端配置
+            "image":"atri-sandbox:latest",#启动的容器镜像名称
+            "work_dir":"/workspace",#容器内工作区根目录
+            "mem_limit":"1024m",#容器内存上限
+            "network_mode":"bridge"#容器网络模式(如无网隔离可填 "none")
+        },
+        "e2b":{#E2B云端沙盒后端配置
+            "template":"code-interpreter-v1",#E2B云端环境模板
+            "api_key":""#E2B API密钥(留空时自动读取环境变量 E2B_API_KEY)
+        },
         #tool_prompts 给沙盒相关工具(run_python_code / run_command / check_command / kill_command / send_file / add_file / read_multimodal_content)追加或替换描述：
         #  值写字符串 → 追加到内置环境描述之后；写 {"description":"...","append":"..."} → 整体替换 / 追加
         #  例如 {"run_command": "本项目额外使用了 uv 管理依赖，python 请用 uv run python"}
-        #tools 显式启停沙盒工具(默认全部启用,沙盒不可用时全部自动禁用)：
-        #  例如 {"send_file": false} 表示不把 send_file 暴露给模型
-        #shell_jobs 通用终端命令与后台任务控制参数(均可省略走默认值；注意不要与本机后端的字符串参数"shell"混淆)：
-        "type":"docker",
-        "image":"atri-sandbox:latest",#启动的镜像名称(docker后端)
-        "tool_prompts":{},#按需追加/替换沙盒工具的环境描述
-        "tools":{},#按需单个启停沙盒工具
+        "tool_prompts":{},
+        #tools 显式启停沙盒工具(默认全部启用)：例如 {"send_file": False} 表示不把 send_file 暴露给模型
+        "tools":{},
+        #shell_jobs 通用终端命令与后台任务控制参数(均可省略走默认值)：
         "shell_jobs":{
             "default_timeout_ms":120000,#run_command前台默认等待毫秒数(超时不杀进程，自动转后台并返回shell_id)
             "max_timeout_ms":600000,#前台等待上限毫秒数
