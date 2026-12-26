@@ -370,18 +370,25 @@ async def test_local_backend_python_primitives_and_job_isolation(tmp_path: Path)
 
 
 def _docker_daemon_available() -> bool:
+    client = None
     try:
         import docker
 
         client = docker.from_env()
         client.ping()
-        return True
+        return (client.info().get("OSType") or "").lower() == "linux"
     except Exception:
         return False
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not _docker_daemon_available(), reason="Docker daemon 不可用")
+@pytest.mark.skipif(not _docker_daemon_available(), reason="Linux Docker daemon 不可用")
 async def test_real_docker_sandbox_primitives_stream_kill_and_panel_cwd() -> None:
     """真实 Docker 容器实测：tar 流读写、产物收集、流式进程组强杀（无 procps 的 slim 镜像）与面板 cwd 追踪。"""
     import asyncio
