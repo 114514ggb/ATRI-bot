@@ -898,8 +898,17 @@ def resolve_persona_text(persona_key: Optional[str], custom_persona: str) -> str
     raise ValueError(f"人设 '{persona_key}' 不存在")
 
 
+def _skills_prompt() -> str:
+    try:
+        from atribot.LLMchat.skills.skills_manager import SkillsManager
+
+        return container.get_by_type(SkillsManager).prompt or ""
+    except Exception:
+        return ""
+
+
 def build_system_prompt(session: ChatSession) -> str:
-    """人设 + WebUI 环境说明 + 待发现工具提示"""
+    """人设 + WebUI 环境说明 + 可用技能 + 待发现工具提示"""
     persona = resolve_persona_text(session.persona_key, session.custom_persona)
     environment = (
         f"现在的时间是:{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}\n"
@@ -908,6 +917,9 @@ def build_system_prompt(session: ChatSession) -> str:
         "用户上传过的文件可通过add_file或run_python_code的files参数按文件名引用。"
     )
     prompt = f"{persona}\n\n{environment}".strip() if persona else environment
+    skills_prompt = _skills_prompt()
+    if skills_prompt:
+        prompt += f"\n\n{skills_prompt}"
     tc = _tool_calls_service()
     if tc is not None:
         try:

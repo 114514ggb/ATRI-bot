@@ -416,6 +416,53 @@ class ExecutionEnvironment(ABC):
 
         await self.run_command(f"rm -rf {shlex.quote(dir_path)}", timeout=10)
 
+    async def sync_tar_archive(
+        self,
+        archive_bytes: bytes,
+        dest_dir: str,
+        *,
+        gzipped: bool = False,
+    ) -> None:
+        """将内存 Tar（或 ``.tar.gz``）归档流批量解压到环境内指定目录。
+
+        默认实现基于标准原语 ``mkdir`` + ``write_bytes`` + ``exec_command("tar -xf ...")``，
+        适用于 E2B 及任意远程 POSIX 沙盒后端；``DockerSandbox`` 覆写为 ``put_archive`` 直传。
+
+        Args:
+            archive_bytes: Tar 或 Gzip Tar 字节流。
+            dest_dir: 环境内解压目标目录路径。
+            gzipped: 传入字节流是否为 ``.tar.gz`` 压缩格式。
+
+        Raises:
+            RuntimeError: 解压命令退出码非 0 时抛出。
+        """
+        self.touch()
+        if not archive_bytes:
+            return
+        import shlex
+
+        norm_dest = dest_dir.replace("\\", "/").rstrip("/") or self.work_dir
+        await self.mkdir(norm_dest)
+        ext = "tar.gz" if gzipped else "tar"
+        tmp_archive = f"{norm_dest}/._atri_sync_{uuid.uuid4().hex[:8]}.{ext}"
+        tar_flags = "-xzf" if gzipped else "-xf"
+        try:
+            await self.write_bytes(tmp_archive, archive_bytes)
+            res = await self.exec_command(
+                f"tar {tar_flags} {shlex.quote(tmp_archive)} -C {shlex.quote(norm_dest)}",
+                cwd=norm_dest,
+                timeout=60,
+            )
+            if res.exit_code != 0:
+                raise RuntimeError(
+                    f"沙盒解压归档到 {norm_dest} 失败(exit={res.exit_code}): {res.stderr or res.text}"
+                )
+        finally:
+            try:
+                await self.exec_command(f"rm -f {shlex.quote(tmp_archive)}", timeout=10)
+            except Exception:
+                pass
+
     async def collect_directory_files(
         self,
         dir_path: str,

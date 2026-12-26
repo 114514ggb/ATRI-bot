@@ -285,6 +285,7 @@
             ]
         },
         "agency_Agent": [#子代理(子 agent)使用的工具, 不支持 tool_search 发现机制, 字典格式时只取 default 部分
+            "load_skill_prompt",
             "run_command", "check_command", "kill_command",
             "send_file","add_file",
             "get_user_info", "memory_search",

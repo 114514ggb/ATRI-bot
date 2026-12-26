@@ -11,6 +11,7 @@ from atribot.LLMchat.agent.context.tool_truncate_compression import ToolTruncate
 from atribot.LLMchat.agent.runners.response import RunSummary
 from atribot.LLMchat.agent.runners.subagent.sub_agent_runner import SubAgentRunner
 from atribot.LLMchat.MCP.tool_calls import ToolCalls
+from atribot.LLMchat.skills.skills_manager import SkillsManager
 
 SUB_AGENT_SYSTEM_PROMPT: str = (
     "你是助手的子代理，负责执行主助手委派给你的具体任务。\n"
@@ -117,6 +118,12 @@ async def sub_agent_task(
         environment_line = f"当前环境是与用户 {message_data.user_id} 的一对一私聊"
 
     system_prompt = SUB_AGENT_SYSTEM_PROMPT + environment_line
+    try:
+        skills_prompt = container.get_by_type(SkillsManager).prompt
+        if skills_prompt:
+            system_prompt += f"\n\n{skills_prompt}"
+    except Exception:
+        pass
     if tool_preset:
         deferred_prompt = tool_calls_mgr.get_deferred_tools_prompt(
             tool_preset,

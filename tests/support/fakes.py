@@ -668,6 +668,18 @@ class FakeSkillsManager(SkillsManager):
     def get_skill_md_prompt(self, skill_name: str) -> str:
         raise ValueError(f"技能不存在: {skill_name}")
 
+    def render_activated_skill(
+        self,
+        skill_name: str,
+        descriptor: Any = None,
+        *,
+        max_listed_files: int = 50,
+    ) -> str:
+        raise ValueError(f"技能不存在: {skill_name}")
+
+    def build_skills_tar_bytes(self, *, gzipped: bool = False) -> bytes | None:
+        return None
+
 
 class FakeUserSystem(UserSystem):
     """假用户画像：不读写 user_info 表"""

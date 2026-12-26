@@ -31,6 +31,7 @@ from atribot.LLMchat.sandbox.spec import (
     normalize_backend_type,
     normalize_sandbox_config,
 )
+from atribot.LLMchat.skills.skills_manager import SkillsManager
 
 EnvChangeCallback = Callable[[str | None], None]
 """环境变更回调：入参为发生变更的 env_id；为 None 时表示全局路由或批量变更。"""
@@ -394,10 +395,72 @@ class SandboxManager(ServiceBase):
                 except Exception as exc:
                     slot.last_error = str(exc)
                     raise
+                if not slot.descriptor.is_local:
+                    await self._sync_skills_to_instance(inst)
             inst.touch()
             if force_start:
                 self._sync_legacy_container_alias()
             return inst
+
+    async def _sync_skills_to_instance(
+        self,
+        inst: ExecutionEnvironment,
+        *,
+        skills_manager: SkillsManager | None = None,
+    ) -> bool:
+        """将宿主机已加载的 Agent Skills 一次性打包同步到非 local 沙盒的 ``{work_dir}/skills`` 目录。
+
+        同步后的文件保持可读写修改权限；失败时仅记录告警，不阻断沙盒本身的使用。
+        """
+        mgr = skills_manager
+        if mgr is None:
+            try:
+                mgr = container.get_by_type(SkillsManager)
+            except Exception:
+                return False
+
+        use_gzip = normalize_backend_type(inst.backend) != "docker"
+        try:
+            archive_bytes = mgr.build_skills_tar_bytes(gzipped=use_gzip)
+        except Exception as exc:
+            self.log.warning(f"构建 skills 归档流失败，跳过同步到 '{inst.env_id}': {exc}")
+            return False
+
+        if not archive_bytes:
+            return False
+
+        dest_dir = SkillsManager.sandbox_skills_root(inst.work_dir)
+        try:
+            await inst.sync_tar_archive(archive_bytes, dest_dir, gzipped=use_gzip)
+            self.log.info(
+                f"已将 {len(mgr.skills_dict)} 个 Agent Skills 同步至沙盒 '{inst.env_id}' ({dest_dir})"
+            )
+            return True
+        except Exception as exc:
+            self.log.warning(
+                f"同步 Agent Skills 到沙盒 '{inst.env_id}' ({dest_dir}) 失败: {exc}"
+            )
+            return False
+
+    async def sync_skills_to_running_envs(
+        self,
+        *,
+        skills_manager: SkillsManager | None = None,
+    ) -> int:
+        """向当前所有已处于运行态的非 local 沙盒同步一次技能目录（供 eager 预启动后或热刷新调用）。
+
+        Returns:
+            成功完成同步的环境数量。
+        """
+        synced = 0
+        for slot in self._slots.values():
+            if slot.descriptor.is_local:
+                continue
+            inst = slot.instance
+            if inst is not None and inst.is_running:
+                if await self._sync_skills_to_instance(inst, skills_manager=skills_manager):
+                    synced += 1
+        return synced
 
     async def start_env(self, env_id: str | None = None) -> ExecutionEnvironment:
         """显式启动指定后端（忽略 ``auto_start=manual`` 限制）。

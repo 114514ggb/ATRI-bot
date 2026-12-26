@@ -66,12 +66,12 @@ my-skill/
 └── assets/       # 可选：模板、资源
 
 技能如何工作
-技能用渐进式加载来高效管理上下文：
+技能采用三层渐进式加载（Progressive Disclosure）来高效管理上下文并与沙盒执行环境联动：
 
-发现：启动时，AI 只加载每个技能的名称和描述，只保留最基本的识别信息。
-激活：当任务匹配某个技能的描述时，AI 才把完整的 SKILL.md 指令读入上下文。
-执行：AI 按照指令执行，按需加载参考文件或运行代码。
-
-## 关于我们bot这个Skill有什么用?
-
-我们少了一些功能因为运行不了脚本，值能查看对应的提示词，简单来说可以让模型在对应的情况下查看你编写的文档,我们这里没有环境运行不了编写的脚本什么的
+1. **目录发现（Tier 1）**：启动时，系统提示词中的 `<available_skills>` 只向 AI 暴露每个技能的 `name` 和 `description`，保护长对话 Prompt 缓存命中率，不额外消耗 Token。
+2. **激活与环境路径披露（Tier 2）**：当任务匹配某个技能描述时，AI 调用 `load_skill_prompt(skill_name="...")`，系统会立即返回剥离 YAML 头后的 `SKILL.md` 正文、**该技能在当前激活执行环境中的真实文件夹路径 (`skill_dir`)** 以及 **目录下的附属文件树清单 (`<skill_files>`)**。
+3. **跨环境脚本与资源执行（Tier 3）**：
+   - **本机直执行 (`sand_box.type = "local"`)**：`skill_dir` 直接指向宿主机上的 `agent_skills/<skill-name>` 目录；
+   - **容器与云端隔离沙盒 (`docker` / `e2b`)**：沙盒启动时会自动将全部技能打包同步至 `{work_dir}/skills/<skill-name>`（例如 Docker 默认 `/workspace/skills/<skill-name>`，目录保持可读写修改权限）；
+   - AI 在 `SKILL.md` 中编写的 `scripts/xxx.py`、`references/doc.md`、`assets/template.json` 等相对路径，均可直接结合 `skill_dir` 通过 `run_command` / `run_python_code` 在命令行中读取、修改或执行（脚本源码无需塞进对话上下文，只把执行输出返回给模型）；纯文本参考资料也可以通过 `load_skill_prompt(skill_name="...", relative_path="references/...")` 免容器快捷直读。
+   - **适用范围**：群聊、私聊、`sub_agent` 子代理与 WebUI 聊天页均已统一接入该能力。

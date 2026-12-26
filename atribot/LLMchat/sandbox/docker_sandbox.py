@@ -1,6 +1,7 @@
 import asyncio
 import atexit
 import base64
+import gzip
 import io
 import os
 import shlex
@@ -311,6 +312,29 @@ class DockerSandbox(SandBoxBase):
             self.container.put_archive,
             path=remote_dir,
             data=tar_stream,
+        )
+
+    async def sync_tar_archive(
+        self,
+        archive_bytes: bytes,
+        dest_dir: str,
+        *,
+        gzipped: bool = False,
+    ) -> None:
+        """通过 Docker Engine ``put_archive`` 直接将内存 Tar 流解包进容器目录（兼容 DooD）。"""
+        self.touch()
+        if not archive_bytes:
+            return
+        if not self.is_running or not self.container:
+            raise RuntimeError("Sandbox container is not initialized")
+
+        payload = gzip.decompress(archive_bytes) if gzipped else archive_bytes
+        norm_dest = dest_dir.replace("\\", "/").rstrip("/") or self.work_dir
+        await self.mkdir(norm_dest)
+        await asyncio.to_thread(
+            self.container.put_archive,
+            path=norm_dest,
+            data=payload,
         )
 
     async def read_bytes(

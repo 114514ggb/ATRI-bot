@@ -95,10 +95,10 @@ def _prepare_files() -> Path:
             },
         },
         "tool_presets": {
-            "group_chat": {"default": ["web_search", "memory_search", "tool_search"], "deferred": ["run_python_code"]},
-            "private_chat": {"default": ["web_search", "tool_search"], "deferred": ["run_python_code", "send_file"]},
-            "agency_Agent": ["run_command"],
-            "webui": {"default": ["web_search", "tool_search"], "deferred": ["run_python_code"]},
+            "group_chat": {"default": ["load_skill_prompt", "web_search", "memory_search", "tool_search"], "deferred": ["run_python_code"]},
+            "private_chat": {"default": ["load_skill_prompt", "web_search", "tool_search"], "deferred": ["run_python_code", "send_file"]},
+            "agency_Agent": ["load_skill_prompt", "run_command"],
+            "webui": {"default": ["load_skill_prompt", "web_search", "tool_search"], "deferred": ["run_python_code"]},
         },
         "group_white_list": [123456, 789012],
         "group_initiative_chat_white_list": [123456],
@@ -201,6 +201,10 @@ def main() -> None:
     container.register("MemorySystem", make_memory_mock())
     container.register("MediaProcessor", make_media_processor_mock())
     container.register("LLMConnectionManager", make_llm_supplier_mock())
+    from atribot.LLMchat.skills.skills_manager import SkillsManager
+
+    skills_mgr = SkillsManager.factory(cfg_obj)
+    container.register("SkillsManager", skills_mgr)
 
     app = FastAPI(title="ATRI Admin Panel (dev)", docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(router)

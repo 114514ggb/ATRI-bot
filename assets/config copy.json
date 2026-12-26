@@ -240,6 +240,7 @@
             ]
         },
         "agency_Agent": [
+            "load_skill_prompt",
             "run_command",
             "check_command",
             "kill_command",
@@ -256,6 +257,7 @@
         ],
         "webui": {
             "default": [
+                "load_skill_prompt",
                 "web_search",
                 "tool_search",
                 "memory_search",
