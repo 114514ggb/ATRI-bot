@@ -566,16 +566,22 @@ class LLMCoordinator():
             payload = self._build_payload(request, state.payload_messages())
             payload["stream"] = True
             payload["model"] = request.model
+            received_chunk = False
 
             try:
                 async for chunk in state.model_api.client_post_stream(
                     payload, headers=request.headers, user_id=request.user_id
                 ):
+                    received_chunk = True
                     for event in accumulator.feed(chunk):
                         yield event
                 break
 
             except Exception as e:
+                if not received_chunk:
+                    # 尚未产出任何流式 chunk：底层 model_api 已完成连接重试或对 4xx 做过阻断，不再重复重试
+                    raise
+
                 if dropped := accumulator.drop_incomplete_tool_calls():
                     self.log.warning(
                         f"流式中断,丢弃 {len(dropped)} 个未完成的工具调用(不执行也不重试)"
@@ -599,7 +605,7 @@ class LLMCoordinator():
                     request.hooks, self.log, "on_retry", request, resume_count, e, partial
                 )
 
-                self.log.warning(f"流式请求失败,丢弃半截输出重新请求该轮(第 {resume_count} 次): {e}")
+                self.log.warning(f"流式传输中途中断,丢弃半截输出重新请求该轮(第 {resume_count} 次): {e}")
                 accumulator = StreamAccumulator(step_index=state.step_index)
                 continue
 
@@ -616,34 +622,41 @@ class LLMCoordinator():
     async def _nonstream_round(
         self, state: _RunState
     ) -> ChatCompletion:
-        """非流式请求一轮(含空响应 / 请求异常重试)"""
+        """非流式请求一轮"""
         request = state.request
         messages = state.payload_messages()
 
         for attempt in range(_MAX_EMPTY_RETRIES):
             payload = self._build_payload(request, messages)
 
-            try:
-                if request.parameter:
-                    api_reply: ChatCompletion = await state.model_api.generate_json_ample(
-                        model=request.model,
-                        remainder=payload,
-                        headers=request.headers,
-                        user_id=request.user_id,
-                    )
-                else:
-                    api_reply = await state.model_api.generate_text_tools(
-                        model=request.model,
-                        messages=payload["messages"],
-                        tools=payload.get("tools") or [],
-                        user_id=request.user_id,
-                        headers=request.headers,
-                    )
-            except Exception as e:
-                if attempt >= _MAX_EMPTY_RETRIES - 1:
-                    raise
+            if request.parameter:
+                api_reply: ChatCompletion = await state.model_api.generate_json_ample(
+                    model=request.model,
+                    remainder=payload,
+                    headers=request.headers,
+                    user_id=request.user_id,
+                )
+            else:
+                api_reply = await state.model_api.generate_text_tools(
+                    model=request.model,
+                    messages=payload["messages"],
+                    tools=payload.get("tools") or [],
+                    user_id=request.user_id,
+                    headers=request.headers,
+                )
+
+            self.log.debug(f"模型返回:{api_reply}")
+
+            choices = (api_reply or {}).get("choices")
+            if choices:
+                assistant_message: AssistantMessage = choices[0]["message"]
+                if assistant_message.get("content") or assistant_message.get("tool_calls"):
+                    return api_reply
+
+            if attempt < _MAX_EMPTY_RETRIES - 1:
+                empty_err = ValueError("模型返回了空的 content 与 tool_calls")
                 self.log.warning(
-                    f"非流式请求失败,重建请求重试该步(第 {attempt + 1} 次): {e}"
+                    f"非流式响应内容为空,重新请求该步(第 {attempt + 1} 次)"
                 )
                 await fire_hooks(
                     request.hooks,
@@ -651,20 +664,9 @@ class LLMCoordinator():
                     "on_retry",
                     request,
                     attempt + 1,
-                    e,
+                    empty_err,
                     state.build_response(),
                 )
-                continue
-
-            self.log.debug(f"模型返回:{api_reply}")
-
-            choices = (api_reply or {}).get("choices")
-            if not choices:
-                continue
-
-            assistant_message: AssistantMessage = choices[0]["message"]
-            if assistant_message.get("content") or assistant_message.get("tool_calls"):
-                return api_reply
 
         raise LLMSRequestFailed(
             ValueError(f"在{_MAX_EMPTY_RETRIES}次尝试后仍未能获取有效回复"),

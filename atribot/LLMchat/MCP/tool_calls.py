@@ -1,9 +1,11 @@
 import asyncio
+import importlib
 import importlib.util
 import json
 import os
 import re
 import shutil
+import sys
 from logging import Logger
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, TypeAlias, TypedDict
@@ -98,6 +100,7 @@ class ToolRegistry:
     """本地与 MCP 工具注册表"""
 
     _registry: list[tuple[dict[str, Any], ToolHandler]] = []
+    _tool_instances: list[FunctionTool] = []
 
     def __init__(self, logger: Logger) -> None:
         """初始化工具注册表
@@ -107,6 +110,19 @@ class ToolRegistry:
         """
         self.log: Logger = logger
         self.func_list: list[FunctionTool] = []
+
+    def add_tool_instance(self, tool: FunctionTool) -> None:
+        """直接注册一个已构造的 :class:`FunctionTool`（如 :class:`BackgroundTool` 子类实例）
+
+        Args:
+            tool: 已构造的工具对象（同名工具会被覆盖）
+        """
+        self.remove_func(tool.name)
+        self.func_list.append(tool)
+        self.log.info(
+            f"添加面向对象工具实例: {tool.name} "
+            f"(type={tool.__class__.__name__}, chat_scope={tool.chat_scope}, background={tool.background})"
+        )
 
     def add_func(
         self,
@@ -249,19 +265,32 @@ class ToolRegistry:
         ]
         self.func_list.extend(tools)
 
-    def get_files_in_folder(self, folder_path: str) -> None:
+    def get_files_in_folder(
+        self,
+        folder_path: str,
+        *,
+        force_reload: bool = False,
+    ) -> None:
         """扫描工具目录，动态加载每个子目录中的 ``__init__.py``
 
         每个工具子目录应导出：
         - ``tool_json`` (dict): 工具的名称、描述和参数 JSON Schema
         - ``main`` (async function): 工具处理函数
+        - 或 ``tool`` (:class:`FunctionTool` 实例)
 
         未导出 ``main`` / ``tool_json`` 的子目录（如改用装饰器注册的工具、
         共享代码包）不会被注册，仅打印提示日志
 
         Args:
             folder_path: 工具根目录路径
+            force_reload: 为 ``True`` 时对已在 ``sys.modules`` 中的工具模块执行热重载
         """
+        abs_folder = os.path.abspath(folder_path)
+        default_tools_root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "tools")
+        )
+        is_builtin_tools_dir = os.path.normcase(abs_folder) == os.path.normcase(default_tools_root)
+
         for name in sorted(os.listdir(folder_path)):
             if name.startswith((".", "_")):
                 continue
@@ -274,24 +303,68 @@ class ToolRegistry:
                 self.log.error(f"文件夹{dir_path}中没有__init__.py文件")
                 continue
 
-            spec = importlib.util.spec_from_file_location(name, file_path)
-            if spec is None or spec.loader is None:
-                self.log.error(f"导入模块{file_path} 失败！")
-                continue
+            qual_mod_name = f"atribot.LLMchat.tools.{name}" if is_builtin_tools_dir else name
+            registered_before = len(self._registry) + len(self._tool_instances)
 
-            module = importlib.util.module_from_spec(spec)
-            try:
-                spec.loader.exec_module(module)
-            except Exception as e:
-                self.log.error(f"加载模块时发生错误：{e}")
-                continue
+            existing_mod = sys.modules.get(qual_mod_name) if is_builtin_tools_dir else None
+            if (
+                existing_mod is not None
+                and getattr(existing_mod, "__file__", None)
+                and os.path.normcase(os.path.abspath(existing_mod.__file__))
+                == os.path.normcase(os.path.abspath(file_path))
+            ):
+                if force_reload:
+                    try:
+                        module = importlib.reload(existing_mod)
+                    except Exception as e:
+                        self.log.error(f"重载模块时发生错误：{e}")
+                        continue
+                else:
+                    module = existing_mod
+                spec_origin: str | None = getattr(module, "__file__", file_path)
+            else:
+                spec = importlib.util.spec_from_file_location(
+                    qual_mod_name,
+                    file_path,
+                    submodule_search_locations=[dir_path],
+                )
+                if spec is None or spec.loader is None:
+                    self.log.error(f"导入模块{file_path} 失败！")
+                    continue
+
+                module = importlib.util.module_from_spec(spec)
+                if is_builtin_tools_dir:
+                    sys.modules[qual_mod_name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except Exception as e:
+                    if is_builtin_tools_dir:
+                        sys.modules.pop(qual_mod_name, None)
+                    self.log.error(f"加载模块时发生错误：{e}")
+                    continue
+                spec_origin = spec.origin
 
             module_dict = vars(module)
+            if isinstance(module_dict.get("tool"), FunctionTool):
+                self.add_tool_instance(module_dict["tool"])
+                continue
+
             func = module_dict.get("main")
             if func is None:
-                self.log.warning(
-                    f"获取模块{file_path}中的函数main 失败！\n因为不一定会通过这种方式导入所以不一定会有问题"
+                registered_after = len(self._registry) + len(self._tool_instances)
+                has_self_registered = (
+                    registered_after > registered_before
+                    or any(
+                        getattr(t, "handler_module_path", None) == qual_mod_name
+                        or t.__class__.__module__ == qual_mod_name
+                        for t in self._tool_instances
+                    )
+                    or any(getattr(fn, "__module__", None) == qual_mod_name for _, fn in self._registry)
                 )
+                if not has_self_registered:
+                    self.log.warning(
+                        f"获取模块{file_path}中的函数main 失败！\n因为不一定会通过这种方式导入所以不一定会有问题"
+                    )
                 continue
 
             tool_json = module_dict.get("tool_json")
@@ -299,12 +372,28 @@ class ToolRegistry:
                 self.log.error(f"获取模块{file_path}中的函数tool_json 失败！")
                 continue
 
-            self._add_from_tool_json(tool_json, func, handler_module_path=spec.origin)
+            self._add_from_tool_json(tool_json, func, handler_module_path=spec_origin)
 
     def _load_registered_tools(self) -> None:
-        """加载通过 ``@register`` / ``@register_tool`` 装饰器注册的工具"""
+        """加载通过 ``@register`` / ``@register_tool`` 或 ``register_tool_instance`` 注册的工具"""
         for tool_json, func in self._registry:
             self._add_from_tool_json(tool_json, func)
+        for tool in self._tool_instances:
+            self.add_tool_instance(tool)
+
+    @classmethod
+    def register_tool_instance(cls, tool: FunctionTool) -> FunctionTool:
+        """按工具名幂等登记面向对象工具实例（如 ``BackgroundTool`` 子类），支持热重载
+
+        Args:
+            tool: 工具实例
+
+        Returns:
+            原样返回传入的工具实例
+        """
+        cls._tool_instances[:] = [t for t in cls._tool_instances if t.name != tool.name]
+        cls._tool_instances.append(tool)
+        return tool
 
     @classmethod
     def _store(cls, tool_json: dict[str, Any], func: ToolHandler) -> None:
@@ -946,11 +1035,11 @@ class ToolCalls(ServiceBase):
         self._bind_sandbox_manager_events()
 
     def _bind_sandbox_manager_events(self) -> None:
-        """订阅 SandboxManager 的环境描述符与全局激活环境变更事件，按需精准失效缓存。"""
+        """订阅 SandboxManager 的环境描述符与全局激活环境变更事件，按需精准失效缓存"""
         container.get_by_type(SandboxManager).on_env_changed(self._on_sandbox_env_changed)
 
     def _on_sandbox_env_changed(self, env_id: str | None) -> None:
-        """当某个环境配置/探测信息或路由绑定变化时，精准清理缓存并刷新默认注册表快照。"""
+        """当某个环境配置/探测信息或路由绑定变化时，精准清理缓存并刷新默认注册表快照"""
         from atribot.LLMchat.tools.sandbox_tools.feature_base import env_tool_cache
 
         env_tool_cache.clear(env_id)
@@ -966,6 +1055,18 @@ class ToolCalls(ServiceBase):
         self._load_sandbox_tools()
         self._preset_manager.refresh_loaded_presets()
         self._invalidate_and_notify(rebuild_schema=True)
+
+    @classmethod
+    def register_tool_instance(cls, tool: FunctionTool) -> FunctionTool:
+        """登记一个面向对象工具实例（如继承 ``BackgroundTool`` 的工具）
+
+        Args:
+            tool: 工具实例
+
+        Returns:
+            原样返回该工具实例
+        """
+        return ToolRegistry.register_tool_instance(tool)
 
     @classmethod
     def register(
@@ -1112,7 +1213,7 @@ class ToolCalls(ServiceBase):
         tools: Any,
         env_id: str | None = None,
     ) -> list[FunctionTool]:
-        """将工具序列中的沙盒工具替换为目标 ``EnvDescriptor`` 编译缓存中的激活 ``BoundEnvTool``。"""
+        """将工具序列中的沙盒工具替换为目标 ``EnvDescriptor`` 编译缓存中的激活 ``BoundEnvTool``"""
         from atribot.LLMchat.tools.sandbox_tools import runtime as sb_runtime
         from atribot.LLMchat.tools.sandbox_tools.feature_base import (
             BoundEnvTool,
@@ -1140,7 +1241,7 @@ class ToolCalls(ServiceBase):
         base_toolset: ToolSetModel,
         env_id: str | None = None,
     ) -> ToolSetModel:
-        """将工具集合中的沙盒工具替换为目标 ``EnvDescriptor`` 编译缓存中的 ``BoundEnvTool``。"""
+        """将工具集合中的沙盒工具替换为目标 ``EnvDescriptor`` 编译缓存中的 ``BoundEnvTool``"""
         out = ToolSetModel(name=base_toolset.name)
         for tool in self._rebind_tools_for_env(base_toolset, env_id=env_id):
             out.add_tool(tool)
@@ -1155,19 +1256,19 @@ class ToolCalls(ServiceBase):
         *,
         env_id: str | None = None,
     ) -> ToolSetModel:
-        """解析工具集合（按 ``env_id`` 绑定对应环境的 ``EnvDescriptor`` 编译缓存产物）。
+        """解析工具集合（按 ``env_id`` 绑定对应环境的 ``EnvDescriptor`` 编译缓存产物）
 
-        仅传入 ``preset`` + ``chat_type`` 的高频路径会命中 L2 ``(EnvDescriptor, preset, chat_type)`` 缓存。
+        仅传入 ``preset`` + ``chat_type`` 的高频路径会命中 L2 ``(EnvDescriptor, preset, chat_type)`` 缓存
 
         Args:
-            full_toolset: 可选的基础全量工具集，为 ``None`` 时从当前注册表构建。
-            names: 显式筛选的工具名列表。
-            preset: 工具预设组名称。
-            chat_type: 会话场景过滤（``"group"`` 或 ``"private"``）。
-            env_id: 目标环境标识，为 ``None`` 时使用当前全局激活环境。
+            full_toolset: 可选的基础全量工具集，为 ``None`` 时从当前注册表构建
+            names: 显式筛选的工具名列表
+            preset: 工具预设组名称
+            chat_type: 会话场景过滤（``"group"`` 或 ``"private"``）
+            env_id: 目标环境标识，为 ``None`` 时使用当前全局激活环境
 
         Returns:
-            已完成预设筛选与沙盒环境绑定的 ``ToolSet``。
+            已完成预设筛选与沙盒环境绑定的 ``ToolSet``
         """
         from atribot.LLMchat.tools.sandbox_tools import runtime as sb_runtime
 
@@ -1274,15 +1375,15 @@ class ToolCalls(ServiceBase):
         *,
         env_id: str | None = None,
     ) -> list[FunctionTool]:
-        """返回指定预设在目标环境（默认全局 ``active`` 环境）下的待发现工具列表。
+        """返回指定预设在目标环境（默认全局 ``active`` 环境）下的待发现工具列表
 
         Args:
-            preset_name: 工具预设组名称。
-            chat_type: 会话场景过滤（``"group"`` / ``"private"``）。
-            env_id: 目标环境标识。
+            preset_name: 工具预设组名称
+            chat_type: 会话场景过滤（``"group"`` / ``"private"``）
+            env_id: 目标环境标识
 
         Returns:
-            在该环境与会话场景下可被发现激活的 ``FunctionTool`` 列表。
+            在该环境与会话场景下可被发现激活的 ``FunctionTool`` 列表
         """
         entries = self._preset_manager.deferred.get(preset_name, [])
         raw_tools = self._preset_manager.resolve_entries(entries, self._registry)
@@ -1301,18 +1402,18 @@ class ToolCalls(ServiceBase):
         *,
         env_id: str | None = None,
     ) -> list[FunctionTool]:
-        """搜索待发现工具并将目标环境绑定的命中项原地加入本轮工具集合。
+        """搜索待发现工具并将目标环境绑定的命中项原地加入本轮工具集合
 
         Args:
-            query: 搜索关键词或自然语言查询。
-            limit: 本次最多启用的工具数量上限。
-            target_toolset: 当前对话轮次持有的独立 ``ToolSet`` 副本。
-            preset_name: 所属预设组名称（为空时在全量可用工具中检索）。
-            chat_type: 会话场景过滤（``"group"`` / ``"private"``）。
-            env_id: 目标环境标识。
+            query: 搜索关键词或自然语言查询
+            limit: 本次最多启用的工具数量上限
+            target_toolset: 当前对话轮次持有的独立 ``ToolSet`` 副本
+            preset_name: 所属预设组名称（为空时在全量可用工具中检索）
+            chat_type: 会话场景过滤（``"group"`` / ``"private"``）
+            env_id: 目标环境标识
 
         Returns:
-            本次匹配成功并新加入 ``target_toolset`` 的工具列表。
+            本次匹配成功并新加入 ``target_toolset`` 的工具列表
         """
         if preset_name:
             deferred_tools = self.get_deferred_tools(preset_name, chat_type, env_id=env_id)
@@ -1344,15 +1445,15 @@ class ToolCalls(ServiceBase):
         *,
         env_id: str | None = None,
     ) -> str:
-        """基于 ``(EnvDescriptor, preset_name, chat_type)`` 构建并缓存待发现工具提示词段落。
+        """基于 ``(EnvDescriptor, preset_name, chat_type)`` 构建并缓存待发现工具提示词段落
 
         Args:
-            preset_name: 工具预设组名称。
-            chat_type: 会话场景过滤（``"group"`` / ``"private"``）。
-            env_id: 目标环境标识。
+            preset_name: 工具预设组名称
+            chat_type: 会话场景过滤（``"group"`` / ``"private"``）
+            env_id: 目标环境标识
 
         Returns:
-            注入 system 提示词的 ``<待发现执行工具>`` 文本块；无待发现工具时返回空串。
+            注入 system 提示词的 ``<待发现执行工具>`` 文本块；无待发现工具时返回空串
         """
         from atribot.LLMchat.tools.sandbox_tools import runtime as sb_runtime
 
@@ -1383,11 +1484,11 @@ class ToolCalls(ServiceBase):
         self._invalidate_and_notify(rebuild_schema=True)
 
     def _load_sandbox_tools(self) -> None:
-        """将所有已注册 SandboxFeature 在当前默认 active 环境下的 BoundEnvTool 同步进全局注册表。
+        """将所有已注册 SandboxFeature 在当前默认 active 环境下的 BoundEnvTool 同步进全局注册表
 
         注意：全局注册表中的副本设 ``bound_env_id=None``，若通过 ``calls()`` 等入口直接调用，
         会在 ``BoundEnvTool.execute`` 内根据 ``message_data`` 动态路由环境；
-        而对话轮次通过 ``resolve_toolset(..., env_id=...)`` 拿到的是绑定了具体 ``env_id`` 的缓存实例。
+        而对话轮次通过 ``resolve_toolset(..., env_id=...)`` 拿到的是绑定了具体 ``env_id`` 的缓存实例
         """
         import atribot.LLMchat.tools.sandbox_tools.builtin_features as _bf  # noqa: F401
         from atribot.LLMchat.tools.sandbox_tools import runtime as sb_runtime
@@ -1415,7 +1516,7 @@ class ToolCalls(ServiceBase):
             t for t in self._registry.func_list if t.mcp_server_name is not None
         ]
 
-        self._registry.get_files_in_folder(str(self._tool_path))
+        self._registry.get_files_in_folder(str(self._tool_path), force_reload=True)
         self._registry._load_registered_tools()
         self._load_sandbox_tools()
 

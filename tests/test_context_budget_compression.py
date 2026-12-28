@@ -487,11 +487,11 @@ def test_message_builder_produces_typed_base_messages_and_merges_text() -> None:
         tool_call_id="call_99", name="web_search"
     )
     assert isinstance(tool_msg, ToolMessage)
+    assert tool_msg.name == "web_search"
     assert tool_msg.content == "[SUCCESS]结果"
     assert tool_msg.to_openai_dict() == {
         "role": "tool",
         "tool_call_id": "call_99",
-        "name": "web_search",
         "content": "[SUCCESS]结果",
     }
 

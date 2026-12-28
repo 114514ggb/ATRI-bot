@@ -539,6 +539,28 @@ function appendMergeText(source, message) {
   scrollToBottom();
 }
 
+/* 独立系统后台通知折叠块（不作为 .chat-msg.user 气泡，避免破坏用户消息编辑序号 umIndex） */
+function appendSystemNotice(source, text, ts = 0) {
+  messagesEl.querySelector('.chat-empty')?.remove();
+  const row = el('div', 'chat-msg assistant chat-system-notice');
+  const bubble = el('div', 'chat-bubble chat-assistant-bubble');
+  const block = makeCollapsible(`<span class="chat-block-name">${escapeHtml(source || '后台任务完成通知')}</span>`, { collapsed: true, cls: 'merge' });
+  const pre = el('pre', 'chat-tool-result mono');
+  pre.textContent = String(text || '');
+  block.querySelector('.chat-block-body').appendChild(pre);
+  bubble.appendChild(block);
+  const badge = timeBadge(ts);
+  if (badge) {
+    const actions = el('div', 'chat-msg-actions');
+    actions.appendChild(badge);
+    bubble.appendChild(actions);
+  }
+  row.appendChild(makeBotAvatar());
+  row.appendChild(bubble);
+  messagesEl.appendChild(row);
+  scrollToBottom();
+}
+
 /* 独立文本气泡（send_private_msg / 音乐卡片之类的附注） */
 function appendAssistantNote(text) {
   messagesEl.querySelector('.chat-empty')?.remove();
@@ -1014,6 +1036,8 @@ function renderHistory(items) {
       appendUserMessage(item.text || '', item.files || [], item.nonce || '', Number(item.ts) || 0);
       userCount += 1;
       prevUserText = item.text || '';
+    } else if (item.type === 'system_notice') {
+      appendSystemNotice(item.source || '后台任务完成通知', item.text || '', Number(item.ts) || 0);
     } else if (item.type === 'assistant') {
       beginAssistantTurn({
         umIndex: userCount > 0 ? userCount - 1 : null,
@@ -1150,6 +1174,9 @@ function handleWsMessage(data) {
       break;
     case 'merge_text':
       appendMergeText(data.source, data.message);
+      break;
+    case 'system_notice':
+      appendSystemNotice(data.source || '后台任务完成通知', data.text || '', Number(data.ts) || 0);
       break;
     case 'assistant_note':
       appendAssistantNote(data.text || '');

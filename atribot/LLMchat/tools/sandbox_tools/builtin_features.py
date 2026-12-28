@@ -11,6 +11,7 @@ from mcp.types import CallToolResult
 
 from atribot.common_utils import resolve_file_to_bytes
 from atribot.core.type.bot_types import atriMessageEvent
+from atribot.core.type.context_types import TaskExecutionStatus
 from atribot.LLMchat.sandbox.sandbox_base import ExecutionEnvironment, ExecutionResult
 from atribot.LLMchat.sandbox.spec import Capability, EnvDescriptor
 from atribot.LLMchat.tools.sandbox_tools.execution import (
@@ -199,9 +200,14 @@ async def handle_run_command(
         source="执行Shell命令",
     )
 
+    effective_scope = (
+        message_data.chat_scope
+        if getattr(message_data, "chat_scope", None) in ("group", "private")
+        else ("group" if getattr(message_data, "group_id", None) else "private")
+    )
     origin = ShellOrigin(
         event=message_data,
-        chat_scope=message_data.chat_scope or "group",
+        chat_scope=effective_scope,
         group_id=message_data.group_id,
         user_id=message_data.user_id,
     )
@@ -299,8 +305,8 @@ async def handle_kill_command(
     job = mgr.get_job(shell_id)
     if job is None:
         return f"[Error] 未找到 shell_id={shell_id} 的命令任务"
-    if job.status != "running":
-        return f"[提示] shell_id={shell_id} 当前状态为 {job.status}，无需终止"
+    if job.status is not TaskExecutionStatus.RUNNING:
+        return f"[提示] shell_id={shell_id} 当前状态为 {job.status.value}，无需终止"
 
     mgr.kill_job(shell_id)
     return f"[已终止] shell_id={shell_id} (环境: {job.env_id}, 命令: {job.command})"

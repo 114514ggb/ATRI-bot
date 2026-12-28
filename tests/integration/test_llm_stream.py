@@ -2,9 +2,6 @@
 
 覆盖 ``LLMCoordinator.run()`` 的三种产出形态，以及 chat.py 的消费层接入。
 """
-
-from __future__ import annotations
-
 from typing import Any
 
 import pytest
@@ -25,6 +22,7 @@ from atribot.LLMchat.LLM_supervisor import (
     GenerationRequestSimplify,
     GenerationResponse,
     LLMCoordinator,
+    LLMSRequestFailed,
 )
 from tests.support.bot_env import BotEnv
 
@@ -162,16 +160,18 @@ async def test_nonstream_emits_step_summary_per_tool_round(bot: BotEnv) -> None:
     }
 
 
-async def test_nonstream_retries_failed_round(bot: BotEnv) -> None:
-    """stream=False: 请求异常时重建请求重试该步，成功后照常产出 StepSummary"""
+async def test_nonstream_retries_empty_message_round(bot: BotEnv) -> None:
+    """stream=False: 返回空 content/tool_calls 时重试该步，网络异常则直接信任底层 model_api 不重复套娃重试"""
+    hooks = _RecordingHooks()
     bot.model_api.response_scripts = [
-        {"__error__": "临时网络错误"},
+        _completion(""),
         _completion('{"decision": "speak"}'),
     ]
 
-    events = await _collect_events(_coordinator(), _make_request(stream=False))
+    events = await _collect_events(_coordinator(), _make_request(stream=False, hooks=[hooks]))
 
     assert len(bot.model_api.calls) == 2
+    assert "on_retry:1" in hooks.seen
     steps = [event for event in events if isinstance(event, StepSummary)]
     assert len(steps) == 1
     assert steps[0].content == '{"decision": "speak"}'
@@ -508,3 +508,42 @@ async def test_execute_tools_logs_complete_arguments(
         await bot.wait_sent()
 
     assert '工具调用:fake_tool(call_1) args={"q": "hello"}' in caplog.text
+    # 第二轮请求发往模型的 tool 消息不携带 name 字段（但保留 tool_call_id 与 content）
+    second_round_tools = [
+        m for m in bot.model_api.calls[1]["payload"]["messages"] if m.get("role") == "tool"
+    ]
+    assert len(second_round_tools) == 1
+    assert second_round_tools[0]["tool_call_id"] == "call_1"
+    assert "name" not in second_round_tools[0]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["nonstream", "stream"])
+async def test_pre_yield_api_failure_is_not_retried_again_by_coordinator(
+    bot: BotEnv,
+    stream: bool,
+) -> None:
+    """底层 model_api 抛出的请求错误（连接重试已耗尽或 4xx 阻断）不再在 LLMCoordinator 层套娃重试"""
+    calls = 0
+
+    class _FailingApi:
+        async def client_post_stream(self, data: Any, **kwargs: Any):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("model_api rejected or exhausted retries")
+            yield  # pragma: no cover
+
+        async def generate_json_ample(self, model: str, remainder: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("model_api rejected or exhausted retries")
+
+    hooks = _RecordingHooks()
+    request = _make_request(stream=stream, hooks=[hooks])
+    request.model_api = _FailingApi()  # type: ignore[assignment]
+
+    with pytest.raises(LLMSRequestFailed):
+        await _collect_events(_coordinator(), request)
+
+    assert calls == 1
+    assert "on_stream_interrupt" not in hooks.seen
+    assert not [item for item in hooks.seen if item.startswith("on_retry:")]

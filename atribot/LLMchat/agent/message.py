@@ -378,8 +378,9 @@ class ToolMessage(BaseMessage):
             "role": self.role,
             "tool_call_id": self.tool_call_id,
         }
-        if self.name:
-            res["name"] = self.name
+        # if self.name:
+        #     res["name"] = self.name
+        #Google不支持这个注释了
         if isinstance(self.content, str):
             res["content"] = self.content
         else:

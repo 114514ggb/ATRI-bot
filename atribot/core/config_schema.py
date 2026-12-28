@@ -61,6 +61,22 @@ class ModelRAGConfig:
 
 
 @dataclass(slots=True)
+class SubAgentRuntimeConfig:
+    """``model.sub_agent`` 段：子代理并行度、轮次与后台通知控制参数"""
+
+    max_concurrent_global: int = 8
+    """全局同时运行的子代理数量上限"""
+    max_concurrent_per_session: int = 4
+    """单会话同时运行的子代理数量上限"""
+    default_max_turns: int = 20
+    """单个子代理默认最大执行轮数"""
+    task_timeout_seconds: int = 300
+    """单个子代理执行的超时时间（秒，0 表示不限）"""
+    notify_debounce_ms: int = 500
+    """同会话后台任务完成统一通知的防抖合并窗口（毫秒）"""
+
+
+@dataclass(slots=True)
 class ModelConfig:
     """``model`` 段"""
 
@@ -85,6 +101,8 @@ class ModelConfig:
     """记忆系统模型"""
     agency_Agent: ModelEndpointConfig = field(default_factory=ModelEndpointConfig)
     """子代理模型（留空回退 ``memory.summarize_model``）"""
+    sub_agent: SubAgentRuntimeConfig = field(default_factory=SubAgentRuntimeConfig)
+    """子代理并行度与后台运行控制参数"""
     RAG: ModelRAGConfig = field(default_factory=ModelRAGConfig)
     """记忆检索配置"""
 

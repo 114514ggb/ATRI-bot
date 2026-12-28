@@ -143,6 +143,62 @@ async def sub_agent(...):
 
 一般场景用目录方式即可，装饰器适合需要闭包/复用已有函数的情况。
 
+## 标准后台工具（继承 `BackgroundTool`）
+
+凡是希望具备**“调用后立刻返回已启动回执、后台并行执行、完成后自动回流通知当前会话”**能力的耗时工具，应统一继承 `atribot/LLMchat/MCP/background_tool.py` 中的 `BackgroundTool` 标准基类，并通过 `ToolCalls.register_tool_instance(...)` 注册（或在模块顶层导出 `tool = MyBackgroundTool()`）：
+
+- **自动注入标准控制参数**：基类自动向 JSON Schema 注入 `background`（默认 `True` 立即后台返回，传 `False` 前台等待）与 `immediate_notify`（默认 `False` 统一汇总通知，传 `True` 单个完成立即通知）。
+- **并发上限原子保护**：覆写 `get_concurrency_quota()` 返回 `ConcurrencyQuota(max_global=..., max_per_session=...)`，超出配额时自动原子拒绝并提示剩余可用槽位。
+- **默认统一通知屏障**：当 `immediate_notify=False`（默认）时，若同一会话并行启动了多个后台任务，或在某个后台任务运行期间又新建了新的后台任务（包括 `run_command` 后台命令与 `sub_agent`），`BackgroundTaskCoordinator` 会自动等待该会话下所有活跃任务**全部完成后**一次性合并为一条汇总消息回流通知（同时兼容 QQ `trigger_internal_thought` 与 WebUI 聊天面板）。
+
+最小继承示例（完整生产实现见 `sub_agent/__init__.py`）：
+
+```python
+from atribot.core.type.bot_types import atriMessageEvent
+from atribot.LLMchat.MCP.background_tool import (
+    BackgroundJob,
+    BackgroundJobSpec,
+    BackgroundTool,
+    ConcurrencyQuota,
+)
+from atribot.LLMchat.MCP.tool_calls import ToolCalls
+
+
+class MyAsyncResearchTool(BackgroundTool):
+    def __init__(self) -> None:
+        super().__init__(
+            name="my_research",
+            tool_display_name="深度调研",
+            id_prefix="res",
+            description="在后台并行执行耗时调研任务，完成后通知会话",
+            properties={
+                "topic": {"type": "string", "description": "调研主题"},
+            },
+            required=["topic"],
+        )
+
+    def get_concurrency_quota(self) -> ConcurrencyQuota:
+        return ConcurrencyQuota(max_global=6, max_per_session=3)
+
+    async def prepare_jobs(
+        self,
+        *,
+        message_data: atriMessageEvent,
+        topic: str,
+    ) -> list[BackgroundJobSpec] | str:
+        if not topic.strip():
+            return "topic 不能为空"
+
+        async def _run(job: BackgroundJob) -> str:
+            # 执行实际耗时异步逻辑...
+            return f"关于 {topic} 的调研结论..."
+
+        return [BackgroundJobSpec(coro_factory=_run, label=topic[:20], summary=topic)]
+
+
+ToolCalls.register_tool_instance(MyAsyncResearchTool())
+```
+
 ## 工具怎么被模型看到（预设机制）
 
 工具不是全部直接暴露给模型。`assets/config.json` 的 `tool_presets` 为 `group_chat` / `private_chat` 各定义了两个集合（由 `ToolPresetManager` 管理）：

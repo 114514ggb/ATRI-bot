@@ -32,9 +32,21 @@ class ai_api_account_pool(universal_ai_api):
             extra_body=extra_body,
         )
         
+        self._pool_size = len(api_key_pool) if api_key_pool else 0
         self._headers_cycle = cycle(api_key_pool if api_key_pool else [])
 
         self.client:aiohttp.ClientSession|None = None
+
+    @staticmethod
+    def _is_non_retryable_pool_status(status: int, pool_size: int) -> bool:
+        """号池请求是否应立即阻断：参数/路由类 4xx 直接阻断；多 Key 时允许 401/403 轮换 Key 重试"""
+        if not (400 <= status < 500):
+            return False
+        if status in (408, 429):
+            return False
+        if pool_size > 1 and status in (401, 403):
+            return False
+        return True
 
     def build_request_headers(
         self,
@@ -80,7 +92,7 @@ class ai_api_account_pool(universal_ai_api):
                     return response_json
                 
             except aiohttp.ClientResponseError as e:
-                if 400 <= e.status < 500 and e.status != 429:
+                if self._is_non_retryable_pool_status(e.status, self._pool_size):
                     self.log.warning(f"client_post请求被拒绝(不重试): {e}")
                     raise
                 self.log.warning(f"client_post内部请求(第 {attempt + 1} 次尝试失败): {e}")
@@ -173,6 +185,12 @@ class ai_api_account_pool(universal_ai_api):
                     return                 
             
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                if isinstance(
+                    e, aiohttp.ClientResponseError
+                ) and self._is_non_retryable_pool_status(e.status, self._pool_size):
+                    self.log.warning(f"流式请求被拒绝(不重试): {e}")
+                    raise
+
                 if has_yielded:
                     self.log.error(f"流式请求在传输中途中断: {e}。由于已传输部分数据，停止重试以防数据重复。")
                     raise e

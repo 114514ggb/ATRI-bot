@@ -6,7 +6,7 @@ from mcp.types import BlobResourceContents, CallToolResult, TextResourceContents
 
 from atribot.core.service_container import container
 from atribot.core.type.bot_types import atriMessageEvent
-from atribot.core.type.context_types import ToolSearchRequested
+from atribot.core.type.context_types import RunFinishReason, ToolSearchRequested
 from atribot.LLMchat.agent.agent_data import AgentData
 from atribot.LLMchat.agent.context.context import AgentContext
 from atribot.LLMchat.agent.message import (
@@ -46,25 +46,26 @@ class SubAgentRunner(BaseAgentRunner):
     def __init__(
         self, 
         agent_data: AgentData, 
-        message_data: atriMessageEvent
+        message_data: Optional[atriMessageEvent]
     ) -> None:
         super().__init__(agent_data)
         self.log: Logger = container.get_by_type(Logger).getChild("SubAgent")
         self._tool_calls_mgr = container.get_by_type(ToolCalls)
         self._executor = self._tool_calls_mgr.executor
         self._media_processor = container.get_by_type(MediaProcessor)
-        self._message_data: atriMessageEvent = message_data
+        self._message_data: Optional[atriMessageEvent] = message_data
+        effective_chat_type = getattr(self._message_data, "chat_scope", None)
 
         # 本次运行独立的工具集副本（统一跟随当前全局激活环境）
         if self.agent_data.tool_preset:
             self._toolset: Optional[ToolSet] = self._tool_calls_mgr.resolve_toolset(
                 preset=self.agent_data.tool_preset,
-                chat_type=self._message_data.chat_scope,
+                chat_type=effective_chat_type,
             ).copy()
         elif self.agent_data.tools:
             self._toolset = self._tool_calls_mgr.resolve_toolset(
                 names=self.agent_data.tools,
-                chat_type=self._message_data.chat_scope,
+                chat_type=effective_chat_type,
             ).copy()
         else:
             self._toolset = None
@@ -488,7 +489,7 @@ class SubAgentRunner(BaseAgentRunner):
                 query=search_req.query,
                 limit=search_req.limit,
                 target_toolset=self._toolset,
-                chat_type=self._message_data.chat_scope,
+                chat_type=getattr(self._message_data, "chat_scope", None),
             )
         except Exception as e:
             self.log.exception(f"tool_search 处理失败: {e}")
@@ -779,7 +780,7 @@ class SubAgentRunner(BaseAgentRunner):
             "completion_tokens": 0,
             "total_tokens": 0,
         }
-        finish_reason = "completed"
+        finish_reason: RunFinishReason = RunFinishReason.COMPLETED
 
         await self._trigger_before_run()
 
@@ -792,7 +793,7 @@ class SubAgentRunner(BaseAgentRunner):
 
                 summary = self._last_summary
                 if summary is None:
-                    finish_reason = "error"
+                    finish_reason = RunFinishReason.ERROR
                     yield agent_error(
                         error_message=f"第 {_turn + 1} 步未产出 StepSummary",
                         step_index=self._step_index,
@@ -827,10 +828,10 @@ class SubAgentRunner(BaseAgentRunner):
                         total_usage[k] = total_usage.get(k, 0) + summary.usage.get(k, 0)
 
                 if not summary.has_tool_calls:
-                    finish_reason = "completed"
+                    finish_reason = RunFinishReason.COMPLETED
                     break
             else:
-                finish_reason = "max_turns"
+                finish_reason = RunFinishReason.MAX_TURNS
                 self.log.warning(
                     f"run() 达到最大步数 {max_turns}，强制终止"
                 )
@@ -856,7 +857,7 @@ class SubAgentRunner(BaseAgentRunner):
                 total_content=total_content,
                 total_reasoning=total_reasoning,
                 total_usage=total_usage,
-                finish_reason="error",
+                finish_reason=RunFinishReason.ERROR,
             )
             yield agent_error(
                 error_message=str(e),

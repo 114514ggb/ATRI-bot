@@ -30,6 +30,7 @@ from atribot.core.platform.send_client import SendClientBase
 from atribot.core.service_container import container
 from atribot.core.type.bot_types import atriMessageEvent
 from atribot.core.type.chat_message_types import FileSegment as PlatformFileSegment
+from atribot.core.type.context_types import RunFinishReason
 from atribot.LLMchat.agent.context.context import AgentContext
 from atribot.LLMchat.agent.message import (
     AssistantMessage,
@@ -54,6 +55,19 @@ WEBUI_PRESET = "webui"
 
 PERSONA_CUSTOM = "custom"
 """play_role 列中标记自定义人设的值（自定义人设全文只保存在浏览器本地）"""
+
+BG_NOTICE_PREFIX = "[系统后台通知]\n"
+"""后台任务完成通知写入上下文时的系统前缀标记（用于与真实用户消息区分，不计入编辑序号 um_index）"""
+
+
+def is_background_notice_text(content: Any) -> bool:
+    """判断消息文本是否为系统后台通知"""
+    return isinstance(content, str) and content.startswith(BG_NOTICE_PREFIX)
+
+
+def strip_background_notice_prefix(content: str) -> str:
+    """剥离系统后台通知前缀以供前端折叠块展示"""
+    return content[len(BG_NOTICE_PREFIX):] if content.startswith(BG_NOTICE_PREFIX) else content
 
 IMAGE_LIMIT = 30 * 1024 * 1024
 AUDIO_LIMIT = 50 * 1024 * 1024
@@ -413,6 +427,9 @@ class WebuiMessageEvent(atriMessageEvent):
         )
         super().__init__(stub, send_client=WebuiSendClient(user_id), source="webui")
         self.set_extra("file_resolver", _attachment_file_resolver())
+        live = registry.get(user_id)
+        if live is not None:
+            self.set_extra("webui_generation_id", live.generation_id)
 
 
 # ---------- 服务解析（惰性，保持面板可在不完整运行时安全导入） ----------
@@ -673,6 +690,8 @@ class ChatSession:
 
     def __init__(self, session_id: int):
         self.id: int = session_id
+        self.generation_id: str = secrets.token_hex(8)
+        """当前会话实例唯一代际标识（防止删除后复用最小空闲 session_id 导致旧后台任务串台）"""
         self.context = new_agent_context()
         self.persona_key: Optional[str] = None
         self.custom_persona: str = ""
@@ -711,6 +730,12 @@ class ChatSession:
         """入时间线并返回时间戳（秒），供 user_message 广播复用同一时钟"""
         ts = time.time()
         self.timeline.append({"type": "user", "text": text, "files": files, "nonce": nonce, "ts": ts})
+        return ts
+
+    def append_system_notice_timeline(self, text: str, source: str = "后台任务完成通知") -> float:
+        """记录一条系统后台回流通知（不计入用户消息编辑序号 um_index）"""
+        ts = time.time()
+        self.timeline.append({"type": "system_notice", "source": source, "text": text, "ts": ts})
         return ts
 
     def append_assistant_timeline(self, summary: Dict[str, Any]) -> None:
@@ -776,6 +801,26 @@ class SessionRegistry:
             for queue in list(session.listeners):
                 session.unsubscribe(queue)
             self.sessions.pop(session_id, None)
+
+        # 联动取消该 WebUI 会话名下所有在途后台任务与待发通知泵，防止 id 复用后跨会话串台
+        try:
+            from atribot.LLMchat.MCP.background_tool import get_background_coordinator
+
+            if container.exists("BackgroundTaskCoordinator"):
+                get_background_coordinator().cancel_session_jobs(
+                    f"webui:{session_id}",
+                    webui_session_id=session_id,
+                )
+        except Exception:
+            pass
+        try:
+            from atribot.LLMchat.tools.sandbox_tools.shell_jobs import get_shell_job_manager
+
+            if container.exists("ShellJobManager"):
+                get_shell_job_manager().kill_jobs_by_session(f"webui:{session_id}")
+        except Exception:
+            pass
+
         await db_delete(session_id)
         log.info("删除 WebUI 会话 #%s（id 已释放可复用）", session_id)
 
@@ -822,9 +867,9 @@ class SessionRegistry:
 
 
 def _context_title(context_data: Optional[List[Dict[str, Any]]]) -> str:
-    """从持久化消息提取展示标题（首条用户消息前 20 字）"""
+    """从持久化消息提取展示标题（首条真实用户消息前 20 字）"""
     for item in context_data or []:
-        if item.get("role") == "user":
+        if item.get("role") == "user" and not is_background_notice_text(item.get("content")):
             text = str(item.get("content") or "").strip().replace("\n", " ")
             if text:
                 return text[:20]
@@ -845,7 +890,7 @@ def _timeline_from_row(context_data: List[Dict[str, Any]]) -> List[Dict[str, Any
     """从持久化消息重建展示时间线（数据库形态：无媒体/思考内容）
 
     消息序列 user → assistant(tool_calls) → tool* → assistant(正文)，
-    重建时把工具结果归入其后带正文的助手条目。
+    重建时把工具结果归入其后带正文的助手条目；带系统后台通知前缀的条目还原为 system_notice。
     """
     timeline: List[Dict[str, Any]] = []
     pending_tools: List[Dict[str, Any]] = []
@@ -860,7 +905,15 @@ def _timeline_from_row(context_data: List[Dict[str, Any]]) -> List[Dict[str, Any
         role = item.get("role")
         if role == "user":
             flush_tools()
-            timeline.append({"type": "user", "text": item.get("content", ""), "files": [], "nonce": ""})
+            raw_content = item.get("content", "")
+            if is_background_notice_text(raw_content):
+                timeline.append({
+                    "type": "system_notice",
+                    "source": "后台任务完成通知",
+                    "text": strip_background_notice_prefix(raw_content),
+                })
+            else:
+                timeline.append({"type": "user", "text": raw_content, "files": [], "nonce": ""})
         elif role == "assistant":
             text = item.get("content") or ""
             if text:
@@ -1026,6 +1079,21 @@ async def start_turn(
     return True
 
 
+async def start_background_notification_turn(
+    session: ChatSession,
+    text: str,
+    settings: Dict[str, Any],
+    source: str = "后台任务完成通知",
+) -> bool:
+    """以系统后台通知方式启动新一轮回复（不伪造前端用户消息气泡，不破坏用户编辑序号 um_index）"""
+    if session.running:
+        return False
+    session.task = asyncio.create_task(
+        _run_background_notification_turn(session, text, settings, source)
+    )
+    return True
+
+
 async def start_regenerate(session: ChatSession, settings: Dict[str, Any]) -> bool:
     """编辑回退后的重发：上下文已就绪（末尾为用户消息），直接跑一轮 Agent"""
     if session.running:
@@ -1056,14 +1124,15 @@ def _validate_model(supplier: str, model: str) -> None:
 
 
 def edit_user_message(session: ChatSession, um_index: int, text: str) -> bool:
-    """编辑回退：截断到第 um_index 条用户消息（含）并替换其文本，同步时间线
+    """编辑回退：截断到第 um_index 条真实用户消息（含）并替换其文本，同步时间线
 
-    um_index 为该消息在全部用户消息中的序号（0 起）；
+    um_index 为该消息在全部真实用户消息中的序号（0 起，排除系统后台通知）；
     多模态消息只替换文本段、保留媒体段（附件无需重传）；序号越界返回 False。
     """
     user_positions = [
-        i for i, m in enumerate(session.context.messages)
-        if isinstance(m, UserMessage)
+        i
+        for i, m in enumerate(session.context.messages)
+        if isinstance(m, UserMessage) and not is_background_notice_text(m.content)
     ]
     if not isinstance(um_index, int) or not (0 <= um_index < len(user_positions)):
         return False
@@ -1112,7 +1181,7 @@ async def _run_turn(
         resolve_persona_text(session.persona_key, session.custom_persona)  # 仅校验人设存在
     except Exception as e:
         _broadcast_error(session, f"配置无效: {e}", type(e).__name__)
-        await _finish(session, "error")
+        await _finish(session, RunFinishReason.ERROR)
         return
 
     file_infos = [info for fid in file_ids if (info := get_attachment(fid)) is not None]
@@ -1128,6 +1197,42 @@ async def _run_turn(
         "text": text,
         "files": file_briefs,
         "ts": user_ts,
+    })
+
+    try:
+        await _run_agent(session, settings)
+    finally:
+        session.task = None
+
+
+async def _run_background_notification_turn(
+    session: ChatSession,
+    text: str,
+    settings: Dict[str, Any],
+    source: str,
+) -> None:
+    """后台任务完成通知回流执行体"""
+    session.touch()
+
+    supplier = settings.get("supplier") or ""
+    model = settings.get("model") or ""
+    _apply_persona_settings(session, settings)
+    try:
+        _validate_model(supplier, model)
+        resolve_persona_text(session.persona_key, session.custom_persona)
+    except Exception as e:
+        _broadcast_error(session, f"后台通知回合配置无效: {e}", type(e).__name__)
+        await _finish(session, RunFinishReason.ERROR)
+        return
+
+    clean_text = strip_background_notice_prefix(text)
+    session.context.add_user_message(f"{BG_NOTICE_PREFIX}{clean_text}")
+    notice_ts = session.append_system_notice_timeline(clean_text, source=source)
+    session.broadcast({
+        "type": "system_notice",
+        "source": source,
+        "text": clean_text,
+        "ts": notice_ts,
     })
 
     try:
@@ -1163,7 +1268,7 @@ async def _run_agent(session: ChatSession, settings: Dict[str, Any]) -> None:
             _validate_model(supplier, model)
         except Exception as e:
             _broadcast_error(session, f"模型配置无效: {e}", type(e).__name__)
-            await _finish(session, "error")
+            await _finish(session, RunFinishReason.ERROR)
             return
 
         # 系统提示词（人设 + 环境 + 待发现工具）
@@ -1171,7 +1276,7 @@ async def _run_agent(session: ChatSession, settings: Dict[str, Any]) -> None:
             session.context.play_role = build_system_prompt(session)
         except ValueError as e:
             _broadcast_error(session, str(e), "ValueError")
-            await _finish(session, "error")
+            await _finish(session, RunFinishReason.ERROR)
             return
 
         kwargs = _chat_parameter_kwargs(settings.get("params"), settings.get("extra_params"))
@@ -1193,10 +1298,10 @@ async def _run_agent(session: ChatSession, settings: Dict[str, Any]) -> None:
             )
         except Exception as e:
             _broadcast_error(session, f"Agent 初始化失败: {e}", type(e).__name__)
-            await _finish(session, "error")
+            await _finish(session, RunFinishReason.ERROR)
             return
 
-        finish_reason = "completed"
+        finish_reason: RunFinishReason | str = RunFinishReason.COMPLETED
         tools_summary: List[Dict[str, Any]] = []
         total_text = ""
         total_usage: Optional[Dict[str, Any]] = None
@@ -1230,7 +1335,7 @@ async def _run_agent(session: ChatSession, settings: Dict[str, Any]) -> None:
                             "is_error": bool(tc_info.get("is_error")),
                         })
                 elif name == "ERROR":
-                    finish_reason = "error"
+                    finish_reason = RunFinishReason.ERROR
         except asyncio.CancelledError:
             _broadcast_error(session, "已手动停止生成", "CancelledError")
             session.append_assistant_timeline({
@@ -1240,22 +1345,23 @@ async def _run_agent(session: ChatSession, settings: Dict[str, Any]) -> None:
                 "files": list(session.pending_files),
                 "usage": None,
                 "duration": round(time.monotonic() - turn_started, 1),
-                "finish_reason": "stopped",
+                "finish_reason": RunFinishReason.STOPPED.value,
                 "ts": time.time(),
             })
             session.pending_files.clear()
             collapse_agent_context_media(session.context.messages)
             try:
-                await _finish(session, "stopped", round(time.monotonic() - turn_started, 1))
+                await _finish(session, RunFinishReason.STOPPED, round(time.monotonic() - turn_started, 1))
             except asyncio.CancelledError:
                 pass
             raise
         except Exception as e:
             log.exception("WebUI 会话 #%s 运行异常", session.id)
-            finish_reason = "error"
+            finish_reason = RunFinishReason.ERROR
             _broadcast_error(session, str(e), type(e).__name__)
 
         duration = round(time.monotonic() - turn_started, 1)
+        reason_val = str(finish_reason)
         session.append_assistant_timeline({
             "text": total_text,
             "reasoning": joined_reasoning(),
@@ -1263,27 +1369,27 @@ async def _run_agent(session: ChatSession, settings: Dict[str, Any]) -> None:
             "files": list(session.pending_files),
             "usage": total_usage,
             "duration": duration,
-            "finish_reason": finish_reason,
+            "finish_reason": reason_val,
             "ts": time.time(),
         })
         session.pending_files.clear()
         collapse_agent_context_media(session.context.messages)
-        await _finish(session, finish_reason, duration)
+        await _finish(session, reason_val, duration)
     except Exception as e:
         # 兜底：循环之外的未预期异常（AgentData 构造等）也通知前端并正常收尾；
         # CancelledError 继承自 BaseException，不会被这里吞掉
         log.exception("WebUI 会话 #%s Agent 执行异常", session.id)
         _broadcast_error(session, str(e), type(e).__name__)
-        await _finish(session, "error")
+        await _finish(session, RunFinishReason.ERROR)
 
 
-async def _finish(session: ChatSession, finish_reason: str, duration: Optional[float] = None) -> None:
+async def _finish(session: ChatSession, finish_reason: RunFinishReason | str, duration: Optional[float] = None) -> None:
     try:
         await db_save(session)
     finally:
         session.broadcast({
             "type": "done",
-            "finish_reason": finish_reason,
+            "finish_reason": str(finish_reason),
             "duration": duration,
             "ts": time.time(),
         })

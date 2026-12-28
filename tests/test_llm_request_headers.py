@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+import aiohttp
 import pytest
 from fastapi import HTTPException
+from yarl import URL
 
 from atribot.common_utils.api_identity import session_uuid_for_user
 from atribot.common_utils.llm_request_headers import (
@@ -283,6 +285,84 @@ async def test_universal_api_omits_user_id_by_default_and_merges_extra_body_for_
     assert vec == [0.1, 0.2]
     assert "user_id" not in seen_bodies[-1]
     assert "session" not in seen_bodies[-1]
+
+
+@pytest.mark.asyncio
+async def test_account_pool_blocks_400_immediately_and_rotates_key_on_401() -> None:
+    req_info = aiohttp.RequestInfo(
+        url=URL("http://example.test/v1/chat/completions"),
+        method="POST",
+        headers={},  # type: ignore[arg-type]
+        real_url=URL("http://example.test/v1/chat/completions"),
+    )
+    pool = ai_api_account_pool(
+        api_key_pool=["sk-bad", "sk-good"],
+        base_url="http://example.test/v1/chat/completions",
+    )
+
+    used_auth: list[str] = []
+    next_statuses: list[int] = []
+
+    class _MockResp:
+        def __init__(self, status: int) -> None:
+            self.status = status
+            self.content = self._iter_sse()
+
+        async def _iter_sse(self):
+            yield b'data: {"choices":[{"delta":{"content":"ok"}}]}\n'
+            yield b"data: [DONE]\n"
+
+        async def json(self) -> dict[str, Any]:
+            if self.status != 200:
+                return {"error": "err"}
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+        async def text(self) -> str:
+            return '{"error": "err"}'
+
+        def raise_for_status(self) -> None:
+            if self.status >= 400:
+                raise aiohttp.ClientResponseError(
+                    req_info, (), status=self.status, message="HTTP Error"
+                )
+
+        async def __aenter__(self) -> "_MockResp":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    class _MockSession:
+        def post(self, url: str, **kwargs: Any) -> _MockResp:
+            headers = kwargs.get("headers") or {}
+            used_auth.append(headers.get("Authorization", ""))
+            return _MockResp(next_statuses.pop(0))
+
+    pool.client = _MockSession()  # type: ignore[assignment]
+
+    # 1) 流式 400（请求体非法）：立即阻断不重试
+    next_statuses[:] = [400, 200]
+    used_auth.clear()
+    with pytest.raises(aiohttp.ClientResponseError) as exc_400:
+        async for _ in pool.client_post_stream({"model": "m", "messages": []}):
+            pass
+    assert exc_400.value.status == 400
+    assert len(used_auth) == 1
+
+    # 2) 多 Key 号池遇到 401（单个 Key 失效）：自动轮换到下一张 Key 重试成功（流式 & 非流式一致）
+    next_statuses[:] = [401, 200]
+    used_auth.clear()
+    chunks = [c async for c in pool.client_post_stream({"model": "m", "messages": []})]
+    assert len(chunks) == 1
+    assert len(used_auth) == 2
+    assert used_auth[0] != used_auth[1]
+
+    next_statuses[:] = [401, 200]
+    used_auth.clear()
+    reply = await pool.generate_json_ample("m", {"messages": []})
+    assert reply["choices"][0]["message"]["content"] == "ok"
+    assert len(used_auth) == 2
+    assert used_auth[0] != used_auth[1]
 
 
 class _RecordingApi:

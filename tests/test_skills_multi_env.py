@@ -396,7 +396,11 @@ async def test_webui_and_subagent_inject_available_skills_prompt(
         assert "<available_skills>" in webui_prompt
         assert "data-helper" in webui_prompt
 
-        res = await sub_agent_mod.sub_agent_task(task="检查数据", message_data=dummy_msg)  # type: ignore[arg-type]
+        res = await sub_agent_mod.sub_agent_tool.execute(
+            message_data=dummy_msg,  # type: ignore[arg-type]
+            tasks=["检查数据"],
+            background=False,
+        )
         assert res == "ok"
         assert len(captured_play_role) == 1
         assert "<available_skills>" in captured_play_role[0]

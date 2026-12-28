@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
+from atribot.core.type.context_types import RunFinishReason
+
 if TYPE_CHECKING:
     from atribot.LLMchat.LLM_supervisor import GenerationResponse
 
@@ -271,7 +273,7 @@ class RunSummary(AgentSummary):
     total_content: str = ""
     total_reasoning: Optional[str] = None
     total_usage: Optional[Dict[str, Any]] = None
-    finish_reason: str = "completed"
+    finish_reason: RunFinishReason | str = RunFinishReason.COMPLETED
     metadata: Dict[str, Any] = field(default_factory=dict)
     event_type: Literal[AgentEventType.RUN_SUMMARY] = field(default=AgentEventType.RUN_SUMMARY, init=False)
 
@@ -293,7 +295,7 @@ class RunSummary(AgentSummary):
             "total_content": self.total_content,
             "total_reasoning": self.total_reasoning,
             "total_usage": self.total_usage,
-            "finish_reason": self.finish_reason,
+            "finish_reason": str(self.finish_reason),
             "metadata": self.metadata,
         }
 
@@ -432,7 +434,7 @@ def run_summary(
     total_content: str = "",
     total_reasoning: Optional[str] = None,
     total_usage: Optional[Dict[str, Any]] = None,
-    finish_reason: str = "completed",
+    finish_reason: RunFinishReason | str = RunFinishReason.COMPLETED,
     metadata: Optional[Dict[str, Any]] = None,
 ) -> RunSummary:
     """创建多步最终汇总事件"""

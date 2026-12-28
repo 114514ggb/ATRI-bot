@@ -103,12 +103,13 @@ async def test_incremental_messages_are_handed_to_next_turn():
     second = await submit_task
     await manager.wait_idle(second)
 
-    # 增量上下文为 ChatContext，保留原始多模态，不做文本化替换
+    # 增量上下文为 ChatContext，保留原始多模态，不做文本化替换（role="tool" 序列化时剥离 name）
     assert captured["messages"].to_history_dicts() == [
         {"role": "user", "content": rich_prompt},
         {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function"}]},
-        {"role": "tool", "tool_call_id": "a", "name": "web_search", "content": "结果A"},
+        {"role": "tool", "tool_call_id": "a", "content": "结果A"},
     ]
+    assert captured["messages"][2].name == "web_search"
     # 写回文本按轮次累积
     assert captured["user_message"] == "<context><prompt>旧问题</prompt></context>"
 
@@ -455,5 +456,14 @@ async def test_requesting_turn_preemption_keeps_full_incremental_messages_as_is(
     second = await submit_task
     await manager.wait_idle(second)
 
-    assert captured["messages"].to_history_dicts() == inherited_payload
+    assert captured["messages"].to_history_dicts() == [
+        {"role": "user", "content": "用户消息A"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "run_python_code"}}],
+        },
+        {"role": "tool", "tool_call_id": "t1", "content": "42"},
+    ]
+    assert captured["messages"][2].name == "run_python_code"
     assert captured["user_message"] == "用户消息A"

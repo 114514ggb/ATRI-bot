@@ -128,6 +128,8 @@ class LocalTool(FunctionTool):
         )
         self.handler: Awaitable = handler
         """异步处理函数"""
+        self.handler_module_path: str | None = handler_module_path
+        """handler 所在模块路径"""
 
     async def execute(
         self, message_data: atriMessageEvent, **kwargs: Any

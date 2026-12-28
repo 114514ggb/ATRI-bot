@@ -91,7 +91,11 @@ def _serialize_tool(tc, tool) -> Dict[str, Any]:
     if isinstance(tool, MCPTool):
         entry["source_detail"] = f"MCP 服务: {tool.mcp_server_name}"
     else:
-        entry["source_detail"] = getattr(tool.handler, "__module__", "") or None
+        entry["source_detail"] = (
+            getattr(tool, "handler_module_path", None)
+            or getattr(tool.handler, "__module__", "")
+            or None
+        )
         if _local_tool_needs_message_data(tool):
             entry["testable"] = False
             entry["testable_reason"] = "依赖聊天消息上下文(message_data)"

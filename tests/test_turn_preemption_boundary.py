@@ -75,7 +75,7 @@ async def test_preempt_finishes_after_tools_complete():
     second = await submit_task
     await manager.wait_idle(second)
 
-    # 增量上下文原样传递（含本轮原始 user 内容）
+    # 增量上下文原样传递（含本轮原始 user 内容，role="tool" 序列化时剥离 name）
     assert captured["messages"].to_history_dicts() == [
         {"role": "user", "content": "帮我算个数(原始多模态)"},
         {
@@ -83,7 +83,8 @@ async def test_preempt_finishes_after_tools_complete():
             "content": "",
             "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "run_python_code"}}],
         },
-        {"role": "tool", "tool_call_id": "t1", "name": "run_python_code", "content": "42"},
+        {"role": "tool", "tool_call_id": "t1", "content": "42"},
     ]
+    assert captured["messages"][2].name == "run_python_code"
     # 写回文本用累积值
     assert captured["user_message"] == "帮我算个数"

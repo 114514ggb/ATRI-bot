@@ -58,6 +58,14 @@ def _install_tools(bot: BotEnv, snapshot: RequestSnapshot) -> RequestJsonToolCal
     return tools
 
 
+def _expected_wire_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """将快照中的消息归一为实际发往 API 的字典（role='tool' 剥离 name 字段以兼容严格网关）"""
+    return [
+        {k: v for k, v in m.items() if not (m.get("role") == "tool" and k == "name")}
+        for m in messages
+    ]
+
+
 def _assert_first_payload(
     call: dict[str, Any],
     snapshot: RequestSnapshot,
@@ -68,7 +76,8 @@ def _assert_first_payload(
     payload = call["payload"]
     assert call["entry"] == ("client_post_stream" if stream else "generate_json_ample")
     assert call["model"] == snapshot.model
-    assert payload["messages"] == (snapshot.messages if messages is None else messages)
+    expected = _expected_wire_messages(snapshot.messages if messages is None else messages)
+    assert payload["messages"] == expected
     assert payload["tools"] == snapshot.tools
     for key, value in snapshot.parameters.items():
         if key == "stream" and not stream:

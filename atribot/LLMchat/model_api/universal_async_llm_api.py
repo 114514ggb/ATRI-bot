@@ -193,7 +193,7 @@ class universal_ai_api(model_api_basics, StreamProcessor):
                     return response_json
 
             except aiohttp.ClientResponseError as e:
-                if 400 <= e.status < 500 and e.status != 429:
+                if 400 <= e.status < 500 and e.status not in (408, 429):
                     self.log.warning(f"client_post请求被拒绝(不重试): {e}")
                     raise
                 self.log.warning(f"client_post内部请求(第 {attempt + 1} 次尝试失败): {e}")
@@ -265,7 +265,11 @@ class universal_ai_api(model_api_basics, StreamProcessor):
                     return
 
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-                if isinstance(e, aiohttp.ClientResponseError) and 400 <= e.status < 500 and e.status != 429:
+                if (
+                    isinstance(e, aiohttp.ClientResponseError)
+                    and 400 <= e.status < 500
+                    and e.status not in (408, 429)
+                ):
                     self.log.warning(f"流式请求被拒绝(不重试): {e}")
                     raise
 
