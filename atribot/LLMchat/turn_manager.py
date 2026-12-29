@@ -16,6 +16,9 @@ if TYPE_CHECKING:
 PREEMPT_GRACE_SECONDS = 8.0
 """软抢占等待旧轮次在边界退出的上限（秒），超时后强制取消"""
 
+MAX_PREEMPT_COUNT = 5
+"""单次回答周期内允许连续抢占的最大次数；达到上限且当前轮次仍在运行时直接忽略新聊天触发"""
+
 
 class TurnPhase(str, Enum):
     """轮次执行阶段：只有请求迭代阶段才允许把临时上下文交给下一轮"""
@@ -55,6 +58,8 @@ class TurnHandle:
     """结构化写回条目（群聊消息聚合用），跨轮继承后统一渲染"""
     incremental_messages: ChatContext = field(default_factory=ChatContext)
     """增量上下文"""
+    preempt_count: int = 0
+    """当前连续抢占接管次数"""
     phase: TurnPhase = TurnPhase.BUILDING
     """当前执行阶段；只有 REQUESTING 阶段被抢占才继承增量上下文"""
     task: asyncio.Task[None] | None = None
@@ -83,10 +88,17 @@ class TurnHandle:
 class ChatTurnManager:
     """按上下文 key 串行化聊天轮次"""
 
-    def __init__(self, log: Logger, grace_seconds: float = PREEMPT_GRACE_SECONDS) -> None:
+    def __init__(
+        self,
+        log: Logger,
+        grace_seconds: float = PREEMPT_GRACE_SECONDS,
+        max_preempt_count: int = MAX_PREEMPT_COUNT,
+    ) -> None:
         self.log: Logger = log.getChild("ChatTurn")
         self.grace_seconds = grace_seconds
         """软抢占等待旧轮次退出的上限（秒），超时后强制取消"""
+        self.max_preempt_count = max_preempt_count
+        """连续抢占次数上限，达到后对运行中轮次不再抢占并直接忽略新聊天触发"""
         self._epochs: dict[str, int] = {}
         self._handles: dict[str, TurnHandle] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -100,6 +112,15 @@ class ChatTurnManager:
         """返回指定上下文当前进行中轮次的阶段；空闲时返回 None"""
         return self._handles[key].phase if self.is_busy(key) else None
 
+    def can_preempt(self, key: str) -> bool:
+        """指定上下文当前是否允许继续触发受限抢占"""
+        if not self.is_busy(key):
+            return True
+        handle = self._handles[key]
+        if handle.phase is TurnPhase.FINISHING:
+            return True
+        return handle.preempt_count < self.max_preempt_count
+
     def is_current(self, handle: TurnHandle | None) -> bool:
         """句柄是否仍是该上下文当前有效的轮次（发送门）"""
         if handle is None:
@@ -110,15 +131,22 @@ class ChatTurnManager:
         self,
         key: str,
         runner: Callable[[TurnHandle], Awaitable[None]],
-    ) -> TurnHandle:
+        *,
+        enforce_preempt_limit: bool = False,
+    ) -> TurnHandle | None:
         """提交一个轮次：抢占该上下文上的旧轮次，然后启动本轮
+
+        当 ``enforce_preempt_limit=True``（如群聊用户新消息触发）且同一上下文连续抢占已达到
+        ``max_preempt_count``、当前轮次仍在运行（非收尾阶段）时，不再触发抢占，
+        直接返回 ``None`` 忽略本次新消息；其他来源（私聊、后台完成通知、定时自触发等）不受此限制。
 
         Args:
             key: 上下文 key
             runner: 轮次执行体，接收本轮句柄
+            enforce_preempt_limit: 是否启用连续抢占上限拦截（默认 False）
 
         Returns:
-            TurnHandle: 本轮句柄（其 ``task`` 已启动）
+            TurnHandle | None: 本轮句柄（其 ``task`` 已启动）；启用上限且被拦截时返回 ``None``
         """
         async with self._locks.setdefault(key, asyncio.Lock()):
 
@@ -126,9 +154,22 @@ class ChatTurnManager:
             inherited = ChatContext()
             user_message = ""
             stored_items: list[dict[str, Any]] = []
+            next_preempt_count = 0
             if self.is_busy(key):
+                assert previous is not None
                 phase = previous.phase
+                if enforce_preempt_limit and not self.can_preempt(key):
+                    self.log.warning(
+                        "上下文 %s 连续抢占已达上限(%d/%d)，忽略本次群聊用户消息触发以等待当前轮次(epoch=%d)完成",
+                        key,
+                        previous.preempt_count,
+                        self.max_preempt_count,
+                        previous.epoch,
+                    )
+                    return None
                 inherited, user_message = await self._preempt(previous)
+                if phase is not TurnPhase.FINISHING:
+                    next_preempt_count = previous.preempt_count + 1 if enforce_preempt_limit else previous.preempt_count
                 if phase is TurnPhase.REQUESTING:
                     stored_items = list(previous.stored_items)
 
@@ -139,6 +180,7 @@ class ChatTurnManager:
                 key=key,
                 epoch=epoch,
                 incremental_messages=inherited,
+                preempt_count=next_preempt_count,
                 user_message=user_message,
                 stored_items=stored_items,
             )

@@ -653,14 +653,10 @@ class ChatBasics(ABC):
         uid: str,
         dispatch_state: _ActionDispatchState | None = None,
     ) -> None:
-        """收尾提示：工具轮数耗尽时提示用户，或无任何有效 action 时发送兜底原文"""
+        """收尾提示：无任何有效 action 时发送兜底原文"""
         if not self.chat_manager.turns.is_current(
             dispatch_state.turn if dispatch_state else None
         ):
-            return
-
-        if response.tool_rounds_exhausted:
-            await event.deliver_merge_text(f"[{uid}]工具调用轮数过多，已强制结束")
             return
 
         if not (dispatch_state and dispatch_state.executed):
@@ -1163,7 +1159,7 @@ class ChatBasics(ABC):
 
     async def _append_recent_memory_snippet(
         self,
-        message_builder: Any,
+        message_builder: MessageBuilder,
         *,
         user_id: int | None,
         text: str,
@@ -1235,11 +1231,23 @@ class GroupChat(ChatBasics):
         event: MessageEventEnvelope,
         prompt: str,
         group_id: int,
-    ) -> None:
+        on_accepted: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
         """群聊天用的json处理版的加强版本,会携带消息中图片的位置信息
 
         同一上下文的新消息会抢占本轮：旧轮次在轮次边界退出并放弃提交，
         已完成的步骤通过 ``TurnHandle.incremental_messages`` 交给后面接管的那一轮。
+        连续性抢占上限由 ``turns.submit(enforce_preempt_limit=True)`` 在锁内判定，
+        达到上限时本轮不执行并返回 False。
+
+        Args:
+            event: 触发本轮的消息事件
+            prompt: 触发提示词
+            group_id: 群号
+            on_accepted: 轮次成功提交后的回调(在等待本轮结束前执行)
+
+        Returns:
+            本轮是否被接受执行
         """
         user_id = event.user_id
         uid: str = uuid.uuid4().hex
@@ -1249,8 +1257,14 @@ class GroupChat(ChatBasics):
             lambda handle: self._run_group_turn(
                 handle, event, prompt, group_id, user_id, uid
             ),
+            enforce_preempt_limit=True,
         )
+        if turn is None:
+            return False
+        if on_accepted is not None:
+            await on_accepted()
         await self.chat_manager.turns.wait_idle(turn)
+        return True
 
     async def _run_group_turn(
         self,
@@ -1369,6 +1383,7 @@ class GroupChat(ChatBasics):
                 handle, custom_prompt, event, group_id, user_id, uid
             ),
         )
+        assert turn is not None
         await self.chat_manager.turns.wait_idle(turn)
 
     async def _run_internal_thought(
@@ -1739,6 +1754,7 @@ class PrivateChat(ChatBasics):
             conversation_key,
             lambda handle: self._run_private_turn(handle, events, prompt, uid),
         )
+        assert turn is not None
         await self.chat_manager.turns.wait_idle(turn)
 
     async def _run_private_turn(
@@ -1871,6 +1887,7 @@ class PrivateChat(ChatBasics):
                 handle, custom_prompt, event, uid
             ),
         )
+        assert turn is not None
         await self.chat_manager.turns.wait_idle(turn)
 
     async def _run_private_internal_thought(

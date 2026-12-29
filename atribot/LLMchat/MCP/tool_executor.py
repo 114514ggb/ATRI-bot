@@ -23,12 +23,14 @@ class ToolCallResult:
         is_error: 是否执行出错
         exception: tool_search 抛出的约定异常(ToolSearchRequested)，
             不视为执行错误，由调用方解释处理；普通异常仍转为错误文本
+        index: 在本批 ``tool_calls`` 请求中的原始 0-based 位置索引
     """
     tool_name: str
     tool_call_id: str
     result: str | Any
     is_error: bool = False
     exception: Exception | None = None
+    index: int = 0
 
 
 class ToolExecutionEngine:
@@ -65,14 +67,14 @@ class ToolExecutionEngine:
         """
         results: list[ToolCallResult] = []
 
-        concurrent_items: list[tuple[FunctionTool, str, dict, str]] = []
-        sequential_items: list[tuple[FunctionTool, str, dict, str]] = []
+        concurrent_items: list[tuple[int, FunctionTool, str, dict, str]] = []
+        sequential_items: list[tuple[int, FunctionTool, str, dict, str]] = []
 
-        for tc in tool_calls:
-            function = tc.get("function", {})
+        for idx, tc in enumerate(tool_calls):
+            function = tc.get("function") or {}
             tool_name: str = function.get("name", "")
-            tool_input_str: str = function.get("arguments", "{}")
-            tool_call_id: str = tc.get("id", tool_name)
+            tool_input_str: str = function.get("arguments") or "{}"
+            tool_call_id: str = tc.get("id") or tool_name
 
             func_tool = get_func(tool_name)
             if func_tool is None:
@@ -80,6 +82,7 @@ class ToolExecutionEngine:
                     tool_name, tool_call_id,
                     f"工具 {tool_name} 未找到",
                     is_error=True,
+                    index=idx,
                 ))
                 continue
 
@@ -89,7 +92,7 @@ class ToolExecutionEngine:
                 args = {}
                 self.log.warning(f"工具 {tool_name} 参数解析失败: {tool_input_str[:200]}")
 
-            item = (func_tool, tool_name, args, tool_call_id)
+            item = (idx, func_tool, tool_name, args, tool_call_id)
 
             if func_tool.concurrent or func_tool.background:
                 concurrent_items.append(item)
@@ -98,20 +101,21 @@ class ToolExecutionEngine:
 
         if concurrent_items:
             async def _run_one(
-                item: tuple[FunctionTool, str, dict, str],
+                item: tuple[int, FunctionTool, str, dict, str],
             ) -> ToolCallResult:
-                _func_tool, _name, _args, _tid = item
+                _idx, _func_tool, _name, _args, _tid = item
                 try:
                     raw: str | CallToolResult = await _func_tool.execute(message_data=message_data, **_args)
-                    return ToolCallResult(_name, _tid, raw)
+                    return ToolCallResult(_name, _tid, raw, index=_idx)
                 except ToolSearchRequested as e:
-                    return ToolCallResult(_name, _tid, None, exception=e)
+                    return ToolCallResult(_name, _tid, None, exception=e, index=_idx)
                 except Exception as e:
                     self.log.error(f"工具 {_name} 执行失败: {e}", exc_info=True)
                     return ToolCallResult(
                         _name, _tid,
                         f"调用工具发生错误\nErrors:{e}",
                         is_error=True,
+                        index=_idx,
                     )
 
             gathered: list[ToolCallResult] = await asyncio.gather(
@@ -119,20 +123,22 @@ class ToolExecutionEngine:
             )
             results.extend(gathered)
 
-        for func_tool, tool_name, args, tool_call_id in sequential_items:
+        for idx, func_tool, tool_name, args, tool_call_id in sequential_items:
             async with self._get_semaphore(tool_name):
                 try:
                     raw = await func_tool.execute(message_data=message_data, **args)
-                    results.append(ToolCallResult(tool_name, tool_call_id, raw))
+                    results.append(ToolCallResult(tool_name, tool_call_id, raw, index=idx))
                 except ToolSearchRequested as e:
-                    results.append(ToolCallResult(tool_name, tool_call_id, None, exception=e))
+                    results.append(ToolCallResult(tool_name, tool_call_id, None, exception=e, index=idx))
                 except Exception as e:
                     self.log.error(f"工具 {tool_name} 执行失败: {e}", exc_info=True)
                     results.append(ToolCallResult(
                         tool_name, tool_call_id,
                         f"调用工具发生错误\nErrors:{e}",
                         is_error=True,
+                        index=idx,
                     ))
 
+        results.sort(key=lambda item: item.index)
         return results
 

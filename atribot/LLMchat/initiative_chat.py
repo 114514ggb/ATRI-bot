@@ -1,5 +1,5 @@
 from logging import Logger
-from typing import List, Literal, Optional
+from typing import List, Optional
 
 from atribot.core.atri_config import atriConfig
 from atribot.core.cache.management_chat_example import ChatManager
@@ -80,12 +80,13 @@ class initiativeChat:
 
         #被@检测
         if event.is_at:
-            decision =  await self._execute_reply(
+            decision = await self._execute_reply(
                 event, group_id, params,
                 log_msg=f"Bot was @ed by user {user_id}, preparing to respond.",
                 prompt="你现在被群里的人@到了，最好回复一下别人，除非你觉得不感兴趣或你在短时间连续发送了过多的消息或是面对多次重复或类似没有意义的输入,就选择静默不回复"
             )
-            await group_context.LLM_chat_decision_parameters.update_trigger_user(user_id)
+            if decision:
+                await params.update_trigger_user(user_id)
             return decision
 
         #要存在文本
@@ -109,7 +110,8 @@ class initiativeChat:
                         log_msg=f"Keyword '{value}' triggered by user {user_id}, preparing to respond.",
                         prompt=f"现在群里触发了关键词:{value},你该考虑一下是否回复他的消息了,无关就保持沉默"
                     )
-                    await group_context.LLM_chat_decision_parameters.update_trigger_user(user_id)
+                    if decision:
+                        await params.update_trigger_user(user_id)
                     return decision
                 
                 #"现在你的消息被引用，你需要好好想想要不要回复或是怎么回复"暂时不做
@@ -134,17 +136,25 @@ class initiativeChat:
         decision_params:LLMGroupChatCondition,
         log_msg:str, 
         prompt:str
-    ) -> Literal[True]:
-            """回复执行逻辑"""
+    ) -> bool:
+        """回复执行逻辑
+
+        是否真正发起本轮由 ``GroupChat.step`` 提交轮次时按连续抢占上限判定；
+        被拒绝(达到上限)时返回 False，并把本次消息计入未回复轮数。
+        """
+        async def _on_accepted() -> None:
             self.log.info(f"Group {group_id} {log_msg}")
-            await decision_params.reset_turns_since_last_llm() 
-            
-            await self.group_chat.step(
-                event=event,
-                group_id=group_id,
-                prompt=prompt
-            )
-            return True
+            await decision_params.reset_turns_since_last_llm()
+
+        accepted = await self.group_chat.step(
+            event=event,
+            group_id=group_id,
+            prompt=prompt,
+            on_accepted=_on_accepted,
+        )
+        if not accepted:
+            await decision_params.add_turns_since_last_llm()
+        return accepted
     
     @staticmethod
     def find_first_match(text: str, patterns: List[str]) -> Optional[str]:

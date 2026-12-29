@@ -20,6 +20,7 @@ from atribot.LLMchat.agent.message import (
     UserMessage,
     message_from_openai_dict,
 )
+from atribot.LLMchat.MCP.tool_repeat_guard import strip_hint_from_tool_message
 
 
 def _as_base_messages(
@@ -173,7 +174,12 @@ def sanitize_tool_messages(
             continue
 
         cleaned.append(message)
-        cleaned.extend(results[cid] for cid in tool_call_ids)
+        for cid in tool_call_ids:
+            t_msg = results[cid]
+            cleaned_msg = strip_hint_from_tool_message(t_msg)
+            if cleaned_msg is not t_msg:
+                changed = True
+            cleaned.append(cleaned_msg)
         index = cursor
 
     if drop_partial_tail and cleaned:

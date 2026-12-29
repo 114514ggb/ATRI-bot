@@ -467,3 +467,124 @@ async def test_requesting_turn_preemption_keeps_full_incremental_messages_as_is(
     ]
     assert captured["messages"][2].name == "run_python_code"
     assert captured["user_message"] == "用户消息A"
+
+
+@pytest.mark.asyncio
+async def test_max_preempt_count_drops_only_enforced_group_triggers_and_allows_unrestricted():
+    """连续抢占达到 MAX_PREEMPT_COUNT 后：
+    1. 仅拦截 enforce_preempt_limit=True 的群聊用户消息触发，跑完或进入 FINISHING 后自动放行；
+    2. 不开启 enforce_preempt_limit（私聊、后台任务完成通知、定时自触发）不受上限限制。
+    """
+    manager = ChatTurnManager(_Log(), grace_seconds=2.0, max_preempt_count=2)
+    events: dict[int, tuple[asyncio.Event, asyncio.Event]] = {}
+    executed_epochs: list[int] = []
+
+    def make_runner(idx: int):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        events[idx] = (started, release)
+
+        async def _runner(handle: TurnHandle) -> None:
+            executed_epochs.append(handle.epoch)
+            handle.phase = TurnPhase.REQUESTING
+            started.set()
+            await release.wait()
+            if handle.preempted:
+                raise TurnPreempted(None)
+
+        return _runner
+
+    # 初始群聊轮次 (preempt_count = 0)
+    h0 = await manager.submit("group:1000", make_runner(0), enforce_preempt_limit=True)
+    assert h0 is not None and h0.preempt_count == 0
+    await events[0][0].wait()
+    assert manager.can_preempt("group:1000") is True
+
+    # 第 1 次群聊用户抢占 (preempt_count = 1)
+    t1 = asyncio.create_task(manager.submit("group:1000", make_runner(1), enforce_preempt_limit=True))
+    await asyncio.sleep(0)
+    events[0][1].set()
+    h1 = await t1
+    assert h1 is not None and h1.preempt_count == 1
+    await events[1][0].wait()
+    assert manager.can_preempt("group:1000") is True
+
+    # 第 2 次群聊用户抢占 (preempt_count = 2 == max_preempt_count)
+    t2 = asyncio.create_task(manager.submit("group:1000", make_runner(2), enforce_preempt_limit=True))
+    await asyncio.sleep(0)
+    events[1][1].set()
+    h2 = await t2
+    assert h2 is not None and h2.preempt_count == 2
+    await events[2][0].wait()
+    assert manager.can_preempt("group:1000") is False
+
+    # 第 3 次群聊用户新消息 (enforce_preempt_limit=True)：已达上限 2，直接返回 None，且不置位 h2.preempt
+    dropped_called = False
+
+    async def dropped_runner(_handle: TurnHandle) -> None:
+        nonlocal dropped_called
+        dropped_called = True
+
+    h_dropped = await manager.submit("group:1000", dropped_runner, enforce_preempt_limit=True)
+    assert h_dropped is None
+    assert dropped_called is False
+    assert h2.preempted is False
+    assert manager.is_current(h2) is True
+
+    # 此时后台任务完成通知 / 定时自触发 / 私聊（enforce_preempt_limit=False）到来：不受限制正常接管
+    t_notify = asyncio.create_task(manager.submit("group:1000", make_runner(3)))
+    await asyncio.sleep(0)
+    events[2][1].set()
+    h_notify = await t_notify
+    assert h_notify is not None
+    assert h_notify.preempt_count == 2  # 保留计数，直到整轮完成才重置
+    await events[3][0].wait()
+
+    # 进入 FINISHING 阶段后，can_preempt 恢复为 True，群聊新消息可正常排队等待收尾完成并重置计数
+    h_notify.phase = TurnPhase.FINISHING
+    assert manager.can_preempt("group:1000") is True
+
+    done_fresh = asyncio.Event()
+
+    async def fresh_runner(handle: TurnHandle) -> None:
+        assert handle.preempt_count == 0
+        done_fresh.set()
+
+    t_fresh = asyncio.create_task(
+        manager.submit("group:1000", fresh_runner, enforce_preempt_limit=True)
+    )
+    await asyncio.sleep(0)
+    events[3][1].set()
+    h_fresh = await t_fresh
+    assert h_fresh is not None and h_fresh.preempt_count == 0
+    await manager.wait_idle(h_fresh)
+    assert done_fresh.is_set()
+    assert manager.is_busy("group:1000") is False
+    assert manager.can_preempt("group:1000") is True
+
+
+def test_sanitize_tool_messages_strips_residual_final_round_hint():
+    """抢占继承清洗时自动剥离旧轮次工具输出末尾的 <max_tool_rounds_hint>"""
+    from atribot.LLMchat.MCP.tool_repeat_guard import build_final_round_hint
+
+    hint = build_final_round_hint(20)
+    messages = sanitize_tool_messages(
+        [
+            {"role": "user", "content": "旧问题"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "t1", "function": {"name": "web_search"}}],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "t1",
+                "name": "web_search",
+                "content": f"搜索结果\n\n{hint}",
+            },
+        ],
+        drop_partial_tail=True,
+    )
+    dicts = messages.to_history_dicts()
+    assert dicts[2]["content"] == "搜索结果"
+    assert "<max_tool_rounds_hint>" not in dicts[2]["content"]

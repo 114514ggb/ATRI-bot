@@ -55,7 +55,13 @@ from atribot.LLMchat.context_hygiene import has_completed_steps, sanitize_tool_m
 from atribot.LLMchat.hooks import BaseLLMHooks, fire_hooks
 from atribot.LLMchat.MCP.tool_calls import ToolCalls
 from atribot.LLMchat.MCP.tool_model import ToolSet
-from atribot.LLMchat.MCP.tool_repeat_guard import ToolRepeatGuard, append_hint_to_output
+from atribot.LLMchat.MCP.tool_repeat_guard import (
+    ToolRepeatGuard,
+    append_hint_to_output,
+    build_final_round_hint,
+    is_penultimate_round,
+    strip_hint_from_tool_message,
+)
 from atribot.LLMchat.media_context import (
     MediaCapability,
     strip_unsupported_media_in_dicts,
@@ -101,7 +107,7 @@ class GenerationResponse():
     total_usage: dict[str, Any] = field(default_factory=dict)
     """本次生成内所有已完成轮次的累计用量"""
     tool_rounds_exhausted: bool = False
-    """是否因达到工具调用轮数上限而强制结束"""
+    """是否已到达工具调用轮数上限（最后一轮或已耗尽强制结束）"""
     
     
 @dataclass(slots=True)
@@ -281,7 +287,19 @@ class _RunState:
         self._cached_tool_names: tuple[str, ...] | None = None
         self._cached_tools_tokens: int = 0
         self.tool_rounds_exhausted: bool = False
-        """是否因达到工具调用轮数上限而强制结束"""
+        """是否已到达工具调用轮数上限（最后一轮或已耗尽强制结束）"""
+
+    def clean_history_copy(self) -> ChatContext:
+        """复制增量上下文；到达最后一轮时剥离单轮临时注入的收尾提示（不改动自身状态）"""
+        messages = self.history.copy()
+        if self.tool_rounds_exhausted:
+            for idx, msg in enumerate(messages.messages):
+                if not isinstance(msg, AgentToolMessage):
+                    continue
+                cleaned = strip_hint_from_tool_message(msg)
+                if cleaned is not msg:
+                    messages.messages[idx] = cleaned
+        return messages
 
     def payload_messages(self) -> list[dict[str, Any]]:
         """本轮实际要发送的增量消息字典列表"""
@@ -301,7 +319,7 @@ class _RunState:
         """构建最终响应"""
         return GenerationResponse(
             model=self.request.model,
-            messages=self.history.copy(),
+            messages=self.clean_history_copy(),
             reply_text=self.reply_text,
             reasoning_content=self.reasoning_content,
             metadata=self.metadata,
@@ -313,7 +331,7 @@ class _RunState:
         """构建当前进度的响应副本(不改动自身状态)"""
         reply_text = list(self.reply_text)
         reasoning_content = list(self.reasoning_content)
-        messages = self.history.copy()
+        messages = self.clean_history_copy()
 
         if accumulator is not None and accumulator.content:
             reply_text.append(accumulator.content)
@@ -331,6 +349,7 @@ class _RunState:
             reasoning_content=reasoning_content,
             metadata=self.metadata,
             total_usage=self.total_usage,
+            tool_rounds_exhausted=self.tool_rounds_exhausted,
         )
 
 
@@ -460,6 +479,9 @@ class LLMCoordinator():
             
             self._check_preempt(state)
 
+            if round_index == _MAX_TOOL_ROUNDS - 1:
+                state.tool_rounds_exhausted = True
+
             await self._ensure_context_budget(state)
 
             sent_tools_est = self._estimate_request_tools_tokens(state)
@@ -526,7 +548,11 @@ class LLMCoordinator():
             else:
                 state.last_api_total_tokens = None
 
-            async for event in self._execute_tools(state, tool_calls):
+            async for event in self._execute_tools(
+                state,
+                tool_calls,
+                inject_final_hint=is_penultimate_round(round_index, _MAX_TOOL_ROUNDS),
+            ):
                 yield event
 
             self._check_preempt(state)
@@ -674,7 +700,11 @@ class LLMCoordinator():
         )
 
     async def _execute_tools(
-        self, state: _RunState, tool_calls: list[ToolCallDict]
+        self,
+        state: _RunState,
+        tool_calls: list[ToolCallDict],
+        *,
+        inject_final_hint: bool = False,
     ) -> AsyncGenerator[AgentEvent, None]:
         """执行一批工具调用，产出结果事件并把工具消息写入上下文
 
@@ -717,16 +747,13 @@ class LLMCoordinator():
             message_data=request.message_data,
         )
 
-        # 恢复工具调用在原始请求中的顺序
-        order = {
-            (tool_call.get("id") or (tool_call.get("function") or {}).get("name", "")): index
-            for index, tool_call in enumerate(tool_calls)
-        }
-        results.sort(key=lambda item: order.get(item.tool_call_id, len(order)))
+        preempt_set = request.preempt is not None and request.preempt.is_set()
+        should_inject_final = bool(inject_final_hint and not preempt_set)
 
         outputs: list[tuple[str, str, CallToolResult | Any, bool]] = []
+        last_idx = len(results) - 1
 
-        for result in results:
+        for idx, result in enumerate(results):
             tool_name = result.tool_name
             tool_call_id = result.tool_call_id
 
@@ -750,6 +777,17 @@ class LLMCoordinator():
             if tool_name and (hint := state.repeat_guard.observe(tool_name)):
                 tool_output = append_hint_to_output(tool_output, hint)
                 self.log.info(f"检测到连续重复工具调用: {tool_name}")
+
+            # 全部工具执行完成且未被抢占时，在倒数第二轮最后一个工具末尾追加收尾提示
+            if should_inject_final and idx == last_idx:
+                tool_output = append_hint_to_output(
+                    tool_output,
+                    build_final_round_hint(_MAX_TOOL_ROUNDS),
+                )
+                state.tool_rounds_exhausted = True
+                self.log.info(
+                    f"工具调用即将到达最后一轮 ({state.step_index + 2}/{_MAX_TOOL_ROUNDS})，已注入收尾提示"
+                )
 
             self.log.debug(f"工具调用输出:{summarize_tool_result(tool_output)}")
             await fire_hooks(

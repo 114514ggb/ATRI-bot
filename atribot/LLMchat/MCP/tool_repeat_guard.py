@@ -7,17 +7,23 @@
 ``SubAgentRunner``)各自持有一个实例,因此计数只在单轮对话内累计。
 """
 
-from typing import TYPE_CHECKING, Sequence
+import re
+from typing import TYPE_CHECKING, Any, Sequence
 
 from atribot.core.type.llm_message_types import ChatContent, TextContentPart
 from atribot.LLMchat.agent.message import MessageSegment as AgentMessageSegment
-from atribot.LLMchat.agent.message import TextSegment
+from atribot.LLMchat.agent.message import TextSegment, ToolMessage
 
 if TYPE_CHECKING:
     from atribot.LLMchat.agent.message import MessageSegment
 
 REPEAT_CALL_THRESHOLD = 3
 """连续调用同一工具的提示阈值"""
+
+_FINAL_ROUND_HINT_RE = re.compile(
+    r"(?:\n\n)?<max_tool_rounds_hint>.*?</max_tool_rounds_hint>",
+    re.DOTALL,
+)
 
 
 def build_repeat_hint(tool_name: str, streak: int) -> str:
@@ -39,6 +45,37 @@ def build_repeat_hint(tool_name: str, streak: int) -> str:
     )
 
 
+def build_final_round_hint(max_rounds: int) -> str:
+    """构建到达工具调用轮数上限前(倒数第二轮结束时)注入给模型的提示文本
+
+    Args:
+        max_rounds: 允许的最大轮数上限
+
+    Returns:
+        str: 提示文本
+    """
+    return (
+        "<max_tool_rounds_hint>"
+        f"注意：下一轮将达到工具调用最大轮数上限（共 {max_rounds} 轮）。"
+        "请在下一轮停止调用任何工具，直接基于目前已获取的信息给出最终回答；"
+        "如果当前信息仍不足以完全完成任务，请在回答中如实说明已完成的进展、现有结论以及尚未完成的部分与原因"
+        "</max_tool_rounds_hint>"
+    )
+
+
+def is_penultimate_round(current_round: int, max_rounds: int) -> bool:
+    """判断当前是否为到达最大轮数前的倒数第二轮（下一轮即最后一轮）
+
+    Args:
+        current_round: 当前 0-based 轮次索引
+        max_rounds: 允许的最大轮数上限
+
+    Returns:
+        bool: 当 ``max_rounds >= 2`` 且 ``current_round == max_rounds - 2`` 时返回 True
+    """
+    return max_rounds >= 2 and current_round == max_rounds - 2
+
+
 def append_hint_to_output(
     content: ChatContent | Sequence[MessageSegment],
     hint: str,
@@ -58,11 +95,77 @@ def append_hint_to_output(
     if isinstance(content, str):
         return f"{content}\n\n{hint}" if content else hint
 
-    if content and isinstance(content[0], AgentMessageSegment):
-        return [*content, TextSegment(hint)]
+    if not content:
+        return [TextSegment(hint)]
 
-    text_part: TextContentPart = {"type": "text", "text": hint}
+    if isinstance(content[0], AgentMessageSegment):
+        sep_hint = f"\n\n{hint}" if any(isinstance(seg, TextSegment) and seg.text for seg in content) else hint
+        return [*content, TextSegment(sep_hint)]
+
+    sep_hint = (
+        f"\n\n{hint}"
+        if any(isinstance(part, dict) and part.get("type") == "text" and part.get("text") for part in content)
+        else hint
+    )
+    text_part: TextContentPart = {"type": "text", "text": sep_hint}
     return [*content, text_part]
+
+
+def strip_final_round_hint(
+    content: ChatContent | Sequence[MessageSegment],
+) -> ChatContent | list[MessageSegment]:
+    """剥离工具输出末尾临时注入的 ``<max_tool_rounds_hint>`` 提示标签
+
+    用于抢占继承清洗或写回长期共享历史时，避免将单轮收尾指令带入后续对话轮次。
+
+    Args:
+        content: 工具输出(纯文本、MessageSegment 列表或 OpenAI 内容段列表)
+
+    Returns:
+        剥离收尾提示后的工具输出（未包含该标签时原样返回）
+    """
+    if isinstance(content, str):
+        if "<max_tool_rounds_hint>" not in content:
+            return content
+        return _FINAL_ROUND_HINT_RE.sub("", content)
+
+    if not content:
+        return list(content)
+
+    if isinstance(content[0], AgentMessageSegment):
+        changed = False
+        cleaned_segments: list[MessageSegment] = []
+        for seg in content:
+            if isinstance(seg, TextSegment) and "<max_tool_rounds_hint>" in seg.text:
+                changed = True
+                new_text = _FINAL_ROUND_HINT_RE.sub("", seg.text)
+                if new_text:
+                    cleaned_segments.append(TextSegment(new_text))
+            else:
+                cleaned_segments.append(seg)
+        return cleaned_segments if changed else list(content)
+
+    changed = False
+    cleaned_parts: list[Any] = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "text":
+            raw_text = str(part.get("text") or "")
+            if "<max_tool_rounds_hint>" in raw_text:
+                changed = True
+                new_text = _FINAL_ROUND_HINT_RE.sub("", raw_text)
+                if new_text:
+                    cleaned_parts.append({**part, "text": new_text})
+                continue
+        cleaned_parts.append(part)
+    return cleaned_parts if changed else list(content)
+
+
+def strip_hint_from_tool_message(msg: ToolMessage) -> ToolMessage:
+    """返回剥离收尾提示后的工具消息（未包含提示时原样返回同一对象）"""
+    cleaned = strip_final_round_hint(msg.content)
+    if cleaned == msg.content:
+        return msg
+    return ToolMessage(name=msg.name, tool_call_id=msg.tool_call_id, content=cleaned)
 
 
 class ToolRepeatGuard:

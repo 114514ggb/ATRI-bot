@@ -851,3 +851,612 @@ async def test_call_tool_result_passthrough_and_notify_tracking() -> None:
     finally:
         await coord4.cleanup()
 
+
+@pytest.mark.asyncio
+async def test_final_round_hint_injected_on_penultimate_round_last_tool_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """倒数第二轮结束时，仅向该轮最后一个工具结果末尾注入最后一轮提示（覆盖 LLMCoordinator 与 SubAgentRunner）。"""
+    import logging
+
+    import atribot.LLMchat.LLM_supervisor as sup_mod
+    from atribot.core.service_container import container
+    from atribot.LLMchat.agent.agent_data import AgentData
+    from atribot.LLMchat.agent.context.context import AgentContext, ChatContext
+    from atribot.LLMchat.agent.runners.response import GenerationCompleted, RunSummary
+    from atribot.LLMchat.agent.runners.subagent.sub_agent_runner import SubAgentRunner
+    from atribot.LLMchat.LLM_supervisor import GenerationRequestSimplify, LLMCoordinator
+    from atribot.LLMchat.MCP.tool_repeat_guard import build_final_round_hint
+
+    # 1. 验证 LLMCoordinator：设 _MAX_TOOL_ROUNDS = 3
+    # round 0: 调用 2 个工具 -> 不含提示
+    # round 1 (倒数第二轮): 并发调用 2 个工具（故意乱序返回）-> 仅原始顺序最后一个工具末尾含提示
+    # round 2 (最后一轮): 模型收到提示后停止调用工具并给出结论，且请求仍保留 tools
+    monkeypatch.setattr(sup_mod, "_MAX_TOOL_ROUNDS", 3)
+
+    seen_payloads: list[dict[str, Any]] = []
+    scripted_replies = [
+        {
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "r0_c1", "type": "function", "function": {"name": "t_a", "arguments": "{}"}},
+                        {"id": "r0_c2", "type": "function", "function": {"name": "t_b", "arguments": "{}"}},
+                    ],
+                },
+            }],
+        },
+        {
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "r1_c1", "type": "function", "function": {"name": "t_a", "arguments": "{}"}},
+                        {"id": "r1_c2", "type": "function", "function": {"name": "t_b", "arguments": "{}"}},
+                    ],
+                },
+            }],
+        },
+        {
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "已完成总结，部分未完成原因如下"},
+            }],
+        },
+    ]
+
+    class _FakeModelAPI:
+        def __init__(self, scripts: list[dict[str, Any]]) -> None:
+            self._scripts = list(scripts)
+
+        async def generate_json_ample(self, model: str, remainder: dict[str, Any], **_: Any) -> dict[str, Any]:
+            seen_payloads.append(remainder)
+            return self._scripts.pop(0)
+
+        async def generate_text_tools(self, model: str, messages: list[dict[str, Any]], tools: list[Any], **_: Any) -> dict[str, Any]:
+            seen_payloads.append({"messages": messages, "tools": tools})
+            return self._scripts.pop(0)
+
+    class _FakeExecutor:
+        async def execute_batch(self, tool_calls: list[dict[str, Any]], **_: Any) -> list[Any]:
+            items = []
+            for idx, tc in enumerate(tool_calls):
+                t_name = (tc.get("function") or {}).get("name", "")
+                tc_id = tc.get("id", t_name)
+                items.append(
+                    SimpleNamespace(
+                        tool_name=t_name,
+                        tool_call_id=tc_id,
+                        result=f"out:{tc_id}",
+                        is_error=False,
+                        exception=None,
+                        index=idx,
+                    )
+                )
+            return items
+
+    fake_toolset = ToolSet([
+        SimpleNamespace(
+            name="t_a",
+            description="tool a",
+            active=True,
+            to_openai_Reading_format=lambda: {"type": "function", "function": {"name": "t_a"}},
+        )
+    ])
+
+    coordinator = LLMCoordinator.__new__(LLMCoordinator)
+    coordinator.log = logging.getLogger("atri-bot.TestMaxRoundHint")
+    coordinator.tool_management = SimpleNamespace(
+        executor=_FakeExecutor(),
+        get_func=lambda _n: None,
+        get_openai=lambda toolset=None: [{"type": "function", "function": {"name": "t_a"}}],
+    )
+
+    req = GenerationRequestSimplify(
+        model="fake-model",
+        messages=ChatContext(static_prompt="sys"),
+        increment_messages=ChatContext.from_openai_dicts([{"role": "user", "content": "开始任务"}]),
+        model_api=_FakeModelAPI(scripted_replies),  # type: ignore[arg-type]
+        tool_json=fake_toolset,
+        parameter={"stream": False},
+    )
+
+    events = [ev async for ev in coordinator.run(req)]
+    assert isinstance(events[-1], GenerationCompleted)
+    resp = events[-1].response
+    assert resp.tool_rounds_exhausted is True
+    assert resp.reply_text == ["已完成总结，部分未完成原因如下"]
+    # 收尾提示只在本轮内部最后一次请求可见，返回/写回历史的响应已自动剥离
+    assert all(
+        "<max_tool_rounds_hint>" not in str(m.get("content"))
+        for m in resp.messages.to_history_dicts()
+        if m.get("role") == "tool"
+    )
+
+    # 检查最后一轮请求看到的 messages 与 tools
+    assert len(seen_payloads) == 3
+    last_req_payload = seen_payloads[2]
+    assert last_req_payload.get("tools"), "最后一轮仍应保留 tools 定义"
+    tool_msgs = [m for m in last_req_payload["messages"] if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["r0_c1", "r0_c2", "r1_c1", "r1_c2"]
+
+    expected_hint = build_final_round_hint(3)
+    assert expected_hint not in tool_msgs[0]["content"]
+    assert expected_hint not in tool_msgs[1]["content"]
+    assert expected_hint not in tool_msgs[2]["content"]
+    assert tool_msgs[3]["content"] == f"out:r1_c2\n\n{expected_hint}"
+
+    # 2. 验证 SubAgentRunner.run(max_turns=3) 与 max_turns=1 边界
+    sub_payloads: list[dict[str, Any]] = []
+    sub_api = _FakeModelAPI([
+        {
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "s0_c1", "type": "function", "function": {"name": "t_a", "arguments": "{}"}},
+                    ],
+                },
+            }],
+        },
+        {
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "s1_c1", "type": "function", "function": {"name": "t_a", "arguments": "{}"}},
+                        {"id": "s1_c2", "type": "function", "function": {"name": "t_b", "arguments": "{}"}},
+                    ],
+                },
+            }],
+        },
+        {
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "子代理最终结论"},
+            }],
+        },
+    ])
+
+    async def _sub_gen_ample(model: str, remainder: dict[str, Any], **_: Any) -> dict[str, Any]:
+        sub_payloads.append(remainder)
+        return sub_api._scripts.pop(0)
+
+    sub_api.generate_json_ample = _sub_gen_ample  # type: ignore[method-assign]
+
+    fake_tool_calls_svc = SimpleNamespace(
+        executor=_FakeExecutor(),
+        _registry=SimpleNamespace(get_func=lambda _n: None),
+        resolve_toolset=lambda **_: fake_toolset,
+        get_openai=lambda toolset=None: [{"type": "function", "function": {"name": "t_a"}}],
+    )
+    fake_supplier_svc = SimpleNamespace(
+        connections={
+            "fake_sup": SimpleNamespace(
+                connection_object=sub_api,
+                model_dict={"fake-model": {}},
+            )
+        }
+    )
+
+    def _fake_get_by_type(cls: type) -> Any:
+        name = getattr(cls, "__name__", "")
+        if name == "Logger":
+            return logging.getLogger("atri-bot")
+        if name == "ToolCalls":
+            return fake_tool_calls_svc
+        if name == "MediaProcessor":
+            return SimpleNamespace()
+        if name == "LLMConnectionManager":
+            return fake_supplier_svc
+        raise ValueError(f"unexpected service lookup: {cls}")
+
+    monkeypatch.setattr(container, "get_by_type", _fake_get_by_type)
+
+    sub_ctx = AgentContext()
+    sub_ctx.add_user_message("执行子任务")
+    agent_data = AgentData(
+        context=sub_ctx,
+        model_name="fake-model",
+        supplier="fake_sup",
+        tool_preset="agency_Agent",
+        kwargs={"temperature": 0.3},
+    )
+    runner = SubAgentRunner(agent_data=agent_data, message_data=None)
+    sub_events = [ev async for ev in runner.run(max_turns=3)]
+    final_run = next(ev for ev in sub_events if isinstance(ev, RunSummary))
+    assert final_run.finish_reason is RunFinishReason.COMPLETED
+    assert final_run.total_content == "子代理最终结论"
+
+    assert len(sub_payloads) == 3
+    sub_last_payload = sub_payloads[2]
+    assert sub_last_payload.get("tools"), "SubAgentRunner 最后一轮仍应保留 tools"
+    sub_tool_msgs = [m for m in sub_last_payload["messages"] if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in sub_tool_msgs] == ["s0_c1", "s1_c1", "s1_c2"]
+    assert expected_hint not in sub_tool_msgs[0]["content"]
+    assert expected_hint not in sub_tool_msgs[1]["content"]
+    assert sub_tool_msgs[2]["content"] == f"out:s1_c2\n\n{expected_hint}"
+
+    # max_turns=1 边界：不应误加提示且以 MAX_TURNS 结束
+    sub_api_one = _FakeModelAPI([
+        {
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "one_c1", "type": "function", "function": {"name": "t_a", "arguments": "{}"}},
+                    ],
+                },
+            }],
+        },
+    ])
+    fake_supplier_svc.connections["fake_sup"].connection_object = sub_api_one
+    sub_ctx_one = AgentContext()
+    sub_ctx_one.add_user_message("单轮任务")
+    runner_one = SubAgentRunner(
+        agent_data=AgentData(
+            context=sub_ctx_one,
+            model_name="fake-model",
+            supplier="fake_sup",
+            tool_preset="agency_Agent",
+            kwargs={"temperature": 0.3},
+        ),
+        message_data=None,
+    )
+    one_events = [ev async for ev in runner_one.run(max_turns=1)]
+    one_summary = next(ev for ev in one_events if isinstance(ev, RunSummary))
+    assert one_summary.finish_reason is RunFinishReason.MAX_TURNS
+    one_tool_msgs = [m for m in sub_ctx_one.to_openai_list() if m.get("role") == "tool"]
+    assert len(one_tool_msgs) == 1
+    assert "<max_tool_rounds_hint>" not in one_tool_msgs[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_final_round_hint_edge_cases_and_hygiene(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """覆盖审核发现的边界条件：
+    1. 空 MessageSegment 列表与纯多模态段追加提示后 ToolMessage.refresh_cache() 不崩溃，且完成后持久化上下文剥离提示；
+    2. 缺失/空串 tool_call_id 的并发同名工具按原始索引保序，仅最后一个工具追加提示；
+    3. 倒数第二轮工具执行期间被 preempt 置位抢占时，不注入 <max_tool_rounds_hint>；多轮抢占后重新享有完整 _MAX_TOOL_ROUNDS；
+    4. 同轮内备用模型续写 (_restore_resume) 自动剥离残留提示并重新拥有完整轮数；
+    5. ToolCallResultChunk 事件 / on_tool_return 钩子与发给最后一轮模型的消息一致，且 SubAgentRunner 请求前携带 tools_est 修正值检查预算。
+    """
+    import logging
+
+    import atribot.LLMchat.LLM_supervisor as sup_mod
+    from atribot.core.service_container import container
+    from atribot.LLMchat.agent.agent_data import AgentData
+    from atribot.LLMchat.agent.context.context import AgentContext, ChatContext
+    from atribot.LLMchat.agent.message import ImageURLSegment, TextSegment, ToolMessage
+    from atribot.LLMchat.agent.runners.response import (
+        GenerationCompleted,
+        RunSummary,
+        ToolCallResultChunk,
+    )
+    from atribot.LLMchat.agent.runners.subagent.sub_agent_runner import SubAgentRunner
+    from atribot.LLMchat.LLM_supervisor import (
+        GenerationRequestSimplify,
+        GenerationResponse,
+        LLMCoordinator,
+    )
+    from atribot.LLMchat.MCP.tool_executor import ToolExecutionEngine
+    from atribot.LLMchat.MCP.tool_model import LocalTool
+    from atribot.LLMchat.MCP.tool_repeat_guard import (
+        append_hint_to_output,
+        build_final_round_hint,
+        strip_final_round_hint,
+    )
+    from atribot.LLMchat.turn_manager import TurnPreempted
+
+    # --- 1. 空列表与多模态 MessageSegment 追加和剥离提示安全，refresh_cache 不报错 ---
+    hint_text = build_final_round_hint(3)
+    empty_tool_msg = ToolMessage(name="mcp_img", tool_call_id="c_empty", content=[])
+    empty_tool_msg.content = append_hint_to_output(empty_tool_msg.content, hint_text)
+    empty_tool_msg.refresh_cache()
+    assert empty_tool_msg.to_openai_dict()["content"] == [{"type": "text", "text": hint_text}]
+    empty_tool_msg.content = strip_final_round_hint(empty_tool_msg.content)
+    empty_tool_msg.refresh_cache()
+    assert empty_tool_msg.to_openai_dict()["content"] == []
+
+    media_tool_msg = ToolMessage(
+        name="mcp_img",
+        tool_call_id="c_media",
+        content=[TextSegment("图描述"), ImageURLSegment(url="https://example.com/a.png")],
+    )
+    media_tool_msg.content = append_hint_to_output(media_tool_msg.content, hint_text)
+    media_tool_msg.refresh_cache()
+    assert media_tool_msg.to_openai_dict()["content"][-1] == {
+        "type": "text",
+        "text": f"\n\n{hint_text}",
+    }
+    media_tool_msg.content = strip_final_round_hint(media_tool_msg.content)
+    media_tool_msg.refresh_cache()
+    assert len(media_tool_msg.to_openai_dict()["content"]) == 2
+
+    # --- 2. 真实 ToolExecutionEngine：并发同名工具且 id="" 时严格按原始索引保序 ---
+    engine = ToolExecutionEngine(logging.getLogger("atri-bot.TestExecOrder"))
+
+    async def _variable_delay_tool(tag: str, delay: float) -> str:
+        await asyncio.sleep(delay)
+        return f"res:{tag}"
+
+    ft_dup = LocalTool(
+        name="dup_tool",
+        description="concurrent dup",
+        handler=_variable_delay_tool,
+        concurrent=True,
+    )
+    batch_results = await engine.execute_batch(
+        tool_calls=[
+            {"id": "", "type": "function", "function": {"name": "dup_tool", "arguments": '{"tag":"first","delay":0.04}'}},
+            {"id": "", "type": "function", "function": {"name": "dup_tool", "arguments": '{"tag":"second","delay":0.005}'}},
+        ],
+        get_func=lambda n: ft_dup if n == "dup_tool" else None,
+        message_data=None,
+    )
+    assert [r.result for r in batch_results] == ["res:first", "res:second"]
+    assert [r.index for r in batch_results] == [0, 1]
+
+    # --- 3. 倒数第二轮工具执行期间被抢占：不注入收尾提示；抢占继承后新轮次重新刷新完整配额 ---
+    monkeypatch.setattr(sup_mod, "_MAX_TOOL_ROUNDS", 2)
+    preempt_ev = asyncio.Event()
+
+    async def _preempting_tool() -> str:
+        preempt_ev.set()
+        return "tool_done_before_preempt"
+
+    ft_preempt = LocalTool(
+        name="p_tool",
+        description="sets preempt",
+        handler=_preempting_tool,
+    )
+    coord = LLMCoordinator.__new__(LLMCoordinator)
+    coord.log = logging.getLogger("atri-bot.TestPreemptHint")
+    coord.tool_management = SimpleNamespace(
+        executor=engine,
+        get_func=lambda n: ft_preempt if n == "p_tool" else None,
+        get_openai=lambda toolset=None: [{"type": "function", "function": {"name": "p_tool"}}],
+    )
+
+    class _ScriptAPI:
+        def __init__(self, replies: list[dict[str, Any]], payloads: list[dict[str, Any]]) -> None:
+            self._replies = list(replies)
+            self._payloads = payloads
+
+        async def generate_json_ample(self, model: str, remainder: dict[str, Any], **_: Any) -> dict[str, Any]:
+            self._payloads.append(remainder)
+            return self._replies.pop(0)
+
+    p_payloads: list[dict[str, Any]] = []
+    req_preempt = GenerationRequestSimplify(
+        model="fake-model",
+        messages=ChatContext(static_prompt="sys"),
+        increment_messages=ChatContext.from_openai_dicts([{"role": "user", "content": "问题1"}]),
+        model_api=_ScriptAPI(
+            [{
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "p_c1", "type": "function", "function": {"name": "p_tool", "arguments": "{}"}}],
+                    },
+                }],
+            }],
+            p_payloads,
+        ),  # type: ignore[arg-type]
+        tool_json=ToolSet([ft_preempt]),
+        parameter={"stream": False},
+        preempt=preempt_ev,
+    )
+
+    with pytest.raises(TurnPreempted) as exc_info:
+        _ = [ev async for ev in coord.run(req_preempt)]
+    assert exc_info.value.response is not None
+    inherited_dicts = exc_info.value.response.messages.to_history_dicts()
+    assert all("<max_tool_rounds_hint>" not in str(m.get("content")) for m in inherited_dicts)
+
+    # 模拟多轮抢占接管后的新轮次：即使继承了 1 轮工具历史，因 generation_response=None，仍重新享有完整 2 轮配额
+    next_turn_inc = exc_info.value.response.messages.copy()
+    next_turn_inc.add_user_message("追问问题2")
+    next_payloads: list[dict[str, Any]] = []
+    async def _plain_tool() -> str:
+        return "ok2"
+
+    ft_plain = LocalTool(name="p_tool", description="plain", handler=_plain_tool)
+    coord.tool_management.get_func = lambda n: ft_plain if n == "p_tool" else None
+    req_next_turn = GenerationRequestSimplify(
+        model="fake-model",
+        messages=ChatContext(static_prompt="sys"),
+        increment_messages=next_turn_inc,
+        model_api=_ScriptAPI(
+            [
+                {
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{"id": "n_c1", "type": "function", "function": {"name": "p_tool", "arguments": "{}"}}],
+                        },
+                    }],
+                },
+                {
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "抢占后新轮次完成两步"},
+                    }],
+                },
+            ],
+            next_payloads,
+        ),  # type: ignore[arg-type]
+        tool_json=ToolSet([ft_plain]),
+        parameter={"stream": False},
+    )
+    next_events = [ev async for ev in coord.run(req_next_turn)]
+    assert isinstance(next_events[-1], GenerationCompleted)
+    assert next_events[-1].response.reply_text == ["抢占后新轮次完成两步"]
+    assert len(next_payloads) == 2
+
+    # --- 4. 同轮备用模型续写 (_restore_resume)：自动剥离主模型残留的 <max_tool_rounds_hint>，重新拥有完整轮数 ---
+    monkeypatch.setattr(sup_mod, "_MAX_TOOL_ROUNDS", 3)
+    stale_hint = build_final_round_hint(3)
+    resumed_ctx = ChatContext.from_openai_dicts([
+        {"role": "user", "content": "主模型问题"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "m1", "type": "function", "function": {"name": "p_tool", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "m1", "content": "r1"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "m2", "type": "function", "function": {"name": "p_tool", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "m2", "content": f"r2\n\n{stale_hint}"},
+    ])
+    resume_payloads: list[dict[str, Any]] = []
+    req_resume = GenerationRequestSimplify(
+        model="standby-model",
+        messages=ChatContext(static_prompt="sys"),
+        increment_messages=ChatContext.from_openai_dicts([{"role": "user", "content": "主模型问题"}]),
+        generation_response=GenerationResponse(model="primary", messages=resumed_ctx),
+        model_api=_ScriptAPI(
+            [{
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "备用模型收尾完成"},
+                }],
+            }],
+            resume_payloads,
+        ),  # type: ignore[arg-type]
+        tool_json=ToolSet([ft_plain]),
+        parameter={"stream": False},
+    )
+    resume_events = [ev async for ev in coord.run(req_resume)]
+    assert isinstance(resume_events[-1], GenerationCompleted)
+    assert len(resume_payloads) == 1
+    resumed_tools = [m for m in resume_payloads[0]["messages"] if m.get("role") == "tool"]
+    assert resumed_tools[-1]["content"] == "r2"
+
+    # --- 5. SubAgentRunner：ToolCallResultChunk 事件与最后一轮请求一致、运行结束后上下文无残留提示、且请求前传入 extra_tokens ---
+    sub_payloads: list[dict[str, Any]] = []
+    sub_api = _ScriptAPI(
+        [
+            {
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "", "type": "function", "function": {"name": "dup_tool", "arguments": '{"tag":"a","delay":0.02}'}},
+                            {"id": "", "type": "function", "function": {"name": "dup_tool", "arguments": '{"tag":"b","delay":0.001}'}},
+                        ],
+                    },
+                }],
+            },
+            {
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "子代理收尾完成"},
+                }],
+            },
+        ],
+        sub_payloads,
+    )
+    fake_toolset = ToolSet([ft_dup])
+    fake_tool_calls_svc = SimpleNamespace(
+        executor=engine,
+        _registry=SimpleNamespace(get_func=lambda n: ft_dup if n == "dup_tool" else None),
+        resolve_toolset=lambda **_: fake_toolset,
+        get_openai=lambda toolset=None: [
+            {"type": "function", "function": {"name": "dup_tool", "description": "concurrent dup"}}
+        ],
+    )
+    fake_supplier_svc = SimpleNamespace(
+        connections={
+            "fake_sup": SimpleNamespace(
+                connection_object=sub_api,
+                model_dict={"fake-model": {}},
+            )
+        }
+    )
+
+    def _fake_get_by_type(cls: type) -> Any:
+        name = getattr(cls, "__name__", "")
+        if name == "Logger":
+            return logging.getLogger("atri-bot")
+        if name == "ToolCalls":
+            return fake_tool_calls_svc
+        if name == "MediaProcessor":
+            return SimpleNamespace()
+        if name == "LLMConnectionManager":
+            return fake_supplier_svc
+        raise ValueError(f"unexpected service lookup: {cls}")
+
+    monkeypatch.setattr(container, "get_by_type", _fake_get_by_type)
+
+    sub_ctx = AgentContext()
+    sub_ctx.add_user_message("并发无ID工具测试")
+    seen_extra_tokens: list[int] = []
+    orig_compress = AgentContext.compress_if_needed
+
+    async def _tracked_compress(self_ctx, *, current_tokens=None, extra_tokens: int = 0, strategies=None):
+        if self_ctx is sub_ctx:
+            seen_extra_tokens.append(extra_tokens)
+        return await orig_compress(
+            self_ctx,
+            current_tokens=current_tokens,
+            extra_tokens=extra_tokens,
+            strategies=strategies,
+        )
+
+    monkeypatch.setattr(AgentContext, "compress_if_needed", _tracked_compress)
+
+    runner = SubAgentRunner(
+        agent_data=AgentData(
+            context=sub_ctx,
+            model_name="fake-model",
+            supplier="fake_sup",
+            tool_preset="agency_Agent",
+            kwargs={"temperature": 0.2},
+        ),
+        message_data=None,
+    )
+    sub_events = [ev async for ev in runner.run(max_turns=2)]
+    run_sum = next(ev for ev in sub_events if isinstance(ev, RunSummary))
+    assert run_sum.finish_reason is RunFinishReason.COMPLETED
+    assert len(seen_extra_tokens) == 2 and all(t > 0 for t in seen_extra_tokens)
+
+    result_chunks = [ev for ev in sub_events if isinstance(ev, ToolCallResultChunk)]
+    assert len(result_chunks) == 2
+    expected_sub_hint = build_final_round_hint(2)
+    assert result_chunks[0].result == "res:a"
+    assert result_chunks[1].result == f"res:b\n\n{expected_sub_hint}"
+
+    # 最后一轮发送给模型的 payload 包含提示，但 run() 退出后持久化 context 已自动剥离提示避免污染后续轮次
+    sent_tools_in_last_req = [m for m in sub_payloads[1]["messages"] if m.get("role") == "tool"]
+    assert sent_tools_in_last_req[1]["content"] == f"res:b\n\n{expected_sub_hint}"
+    persisted_tools = [m for m in sub_ctx.to_openai_list() if m.get("role") == "tool"]
+    assert persisted_tools[1]["content"] == "res:b"
+
+

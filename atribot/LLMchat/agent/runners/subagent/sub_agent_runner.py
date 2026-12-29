@@ -4,6 +4,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 from mcp.types import BlobResourceContents, CallToolResult, TextResourceContents
 
+from atribot.common_utils.message_utils import estimate_tools_tokens
 from atribot.core.service_container import container
 from atribot.core.type.bot_types import atriMessageEvent
 from atribot.core.type.context_types import RunFinishReason, ToolSearchRequested
@@ -30,7 +31,13 @@ from atribot.LLMchat.agent.runners.response import (
 from atribot.LLMchat.agent.runners.stream_events import StreamAccumulator
 from atribot.LLMchat.MCP.tool_calls import ToolCalls
 from atribot.LLMchat.MCP.tool_model import ToolSet
-from atribot.LLMchat.MCP.tool_repeat_guard import ToolRepeatGuard
+from atribot.LLMchat.MCP.tool_repeat_guard import (
+    ToolRepeatGuard,
+    append_hint_to_output,
+    build_final_round_hint,
+    is_penultimate_round,
+    strip_final_round_hint,
+)
 from atribot.LLMchat.media_processor import MediaProcessor
 from atribot.LLMchat.model_api.ai_connection_manager import LLMConnectionManager
 from atribot.LLMchat.model_api.llm_types import ChatCompletion, ChatCompletionMessage
@@ -511,6 +518,9 @@ class SubAgentRunner(BaseAgentRunner):
     async def _execute_tool_batch(
         self,
         tool_calls: List[Dict[str, Any]],
+        *,
+        inject_final_hint: bool = False,
+        max_turns: int = 20,
     ) -> AsyncGenerator[AgentEvent, None]:
         """执行一批工具调用，将结果写入持久化上下文
 
@@ -521,11 +531,11 @@ class SubAgentRunner(BaseAgentRunner):
         Yields:
             ``ToolCallResultChunk`` 事件
         """
-        hint_by_call_id: Dict[str, str] = {}
-        for tc in tool_calls:
-            function = tc.get("function", {})
+        hint_by_index: Dict[int, str] = {}
+        for idx, tc in enumerate(tool_calls):
+            function = tc.get("function") or {}
             t_name: str = function.get("name", "")
-            arguments_str = function.get("arguments", "{}")
+            arguments_str = function.get("arguments") or "{}"
             try:
                 t_args: Dict[str, Any] = json.loads(arguments_str)
             except (json.JSONDecodeError, TypeError):
@@ -533,7 +543,7 @@ class SubAgentRunner(BaseAgentRunner):
             await self._trigger_on_tool_call(t_name, t_args)
             if t_name:
                 if hint := self._repeat_guard.observe(t_name):
-                    hint_by_call_id[tc.get("id", t_name)] = hint
+                    hint_by_index[idx] = hint
                     self.log.info(f"检测到连续重复工具调用: {t_name}")
 
         def _lookup_tool(name: str):
@@ -543,11 +553,15 @@ class SubAgentRunner(BaseAgentRunner):
                     return found
             return self._tool_calls_mgr._registry.get_func(name)
 
-        for result in await self._executor.execute_batch(
+        results = await self._executor.execute_batch(
             tool_calls=tool_calls,
             get_func=_lookup_tool,
             message_data=self._message_data,
-        ):
+        )
+
+        last_idx = len(results) - 1
+        for pos, result in enumerate(results):
+            call_idx = result.index
             tool_name = result.tool_name
             tool_call_id = result.tool_call_id
             is_error = result.is_error
@@ -572,16 +586,6 @@ class SubAgentRunner(BaseAgentRunner):
                     content=str(result.result),
                 )
 
-            await self._trigger_on_tool_return(tool_name, tool_msg.content)
-
-            yield tool_call_result(
-                tool_name=tool_name,
-                tool_call_id=tool_call_id,
-                result=tool_msg.content,
-                is_error=is_error,
-                step_index=self._step_index,
-            )
-
             # 截断过长结果
             if isinstance(tool_msg.content, str):
                 tool_msg.content = tool_msg.content[:_TOOL_OUTPUT_TRUNCATE]
@@ -597,18 +601,36 @@ class SubAgentRunner(BaseAgentRunner):
                 tool_msg.refresh_cache()
 
             # 命中重复调用提示时直接追加到工具结果尾部,不额外插入消息
-            if hint := hint_by_call_id.pop(tool_call_id, None):
-                if isinstance(tool_msg.content, str):
-                    tool_msg.content = f"{tool_msg.content}\n\n{hint}" if tool_msg.content else hint
-                else:
-                    tool_msg.content = [*tool_msg.content, TextSegment(hint)]
+            if hint := hint_by_index.pop(call_idx, None):
+                tool_msg.content = append_hint_to_output(tool_msg.content, hint)
                 tool_msg.refresh_cache()
+
+            # 全部工具执行完成时，在倒数第二轮最后一个工具末尾追加收尾提示
+            if inject_final_hint and pos == last_idx:
+                tool_msg.content = append_hint_to_output(
+                    tool_msg.content,
+                    build_final_round_hint(max_turns),
+                )
+                tool_msg.refresh_cache()
+                self.log.info(
+                    f"run() 即将进入最后一轮 ({self._step_index + 1}/{max_turns})，已向工具输出注入收尾提示"
+                )
+
+            await self._trigger_on_tool_return(tool_name, tool_msg.content)
 
             self.log.debug(
                 f"工具 {tool_name} 输出: {self._stringify_content(tool_msg.content)[:300]}..."
             )
 
             self.agent_data.context.append(tool_msg)
+
+            yield tool_call_result(
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                result=tool_msg.content,
+                is_error=is_error,
+                step_index=self._step_index,
+            )
 
     @staticmethod
     def _stringify_content(content: str | List[MessageSegment]) -> str:
@@ -692,6 +714,10 @@ class SubAgentRunner(BaseAgentRunner):
         """
         self.update_state(AgentState.RUNNING)
 
+        # 请求前检查上下文预算
+        tools_est = estimate_tools_tokens(self._get_tool_json() or [])
+        await self.agent_data.context.compress_if_needed(extra_tokens=tools_est)
+
         # 重置增量上下文
         self._increase_context = AgentContext()
 
@@ -714,8 +740,6 @@ class SubAgentRunner(BaseAgentRunner):
 
         # 扩展持久化上下文
         self.agent_data.context.extend(self._increase_context.messages)
-
-        await self.agent_data.context.compress_if_needed()
 
         self._last_summary = self._build_step_summary()
         self._step_index += 1
@@ -772,6 +796,7 @@ class SubAgentRunner(BaseAgentRunner):
             - 流式模式:各步的流式中间事件 + ToolCallResult + 每一步的 StepSummary
             - 最终:RunSummary(或 AgentError)
         """
+        max_turns = max(1, int(max_turns))
         steps: List[StepSummary] = []
         total_content = ""
         total_reasoning: Optional[str] = None
@@ -802,7 +827,9 @@ class SubAgentRunner(BaseAgentRunner):
 
                 if self._last_assistant_message and self._last_assistant_message.get("tool_calls"):
                     async for event in self._execute_tool_batch(
-                        self._last_assistant_message["tool_calls"]
+                        self._last_assistant_message["tool_calls"],
+                        inject_final_hint=is_penultimate_round(_turn, max_turns),
+                        max_turns=max_turns,
                     ):
                         yield event
 
@@ -867,4 +894,10 @@ class SubAgentRunner(BaseAgentRunner):
             )
 
         finally:
+            for msg in self.agent_data.context.messages:
+                if isinstance(msg, ToolMessage):
+                    cleaned = strip_final_round_hint(msg.content)
+                    if cleaned != msg.content:
+                        msg.content = cleaned
+                        msg.refresh_cache()
             self.update_state(AgentState.IDLE)
