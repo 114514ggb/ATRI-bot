@@ -85,9 +85,28 @@ async def api_stats(_: None = Depends(_auth)) -> Dict[str, Any]:
     active_contexts = await _safe_count(
         "SELECT COUNT(*) AS c FROM chat_context WHERE last_updated >= NOW() - interval '24 hours'"
     )
-    today_tokens = await _safe_count(
-        "SELECT COALESCE(SUM(cache_hit_tokens), 0) AS c FROM token_statistics WHERE created_at >= CURRENT_DATE"
-    )
+    today_prompt_tokens = 0
+    today_completion_tokens = 0
+    today_cache_hit_tokens = 0
+    try:
+        token_rows = await _db().execute_SQL(
+            """
+            SELECT
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(cache_hit_tokens), 0) AS cache_hit_tokens
+            FROM token_statistics
+            WHERE created_at >= CURRENT_DATE
+            """
+        )
+        if token_rows:
+            token_row = token_rows[0]
+            today_prompt_tokens = int(token_row["prompt_tokens"] or 0)
+            today_completion_tokens = int(token_row["completion_tokens"] or 0)
+            today_cache_hit_tokens = int(token_row["cache_hit_tokens"] or 0)
+    except Exception:
+        pass
+    today_tokens = today_prompt_tokens + today_completion_tokens
     return {
         "groups": groups,
         "users": users,
@@ -95,6 +114,9 @@ async def api_stats(_: None = Depends(_auth)) -> Dict[str, Any]:
         "memories": memories,
         "today_messages": today_messages,
         "today_tokens": today_tokens,
+        "today_prompt_tokens": today_prompt_tokens,
+        "today_completion_tokens": today_completion_tokens,
+        "today_cache_hit_tokens": today_cache_hit_tokens,
         "active_contexts": active_contexts,
     }
 
@@ -106,7 +128,10 @@ async def api_stats_tokens(days: int = 7, _: None = Depends(_auth)) -> Dict[str,
         rows = await _db().execute_SQL(
             """
             SELECT to_char(DATE(created_at), 'MM-DD') AS date,
-                   COALESCE(SUM(cache_hit_tokens), 0) AS total
+                   COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                   COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                   COALESCE(SUM(cache_hit_tokens), 0) AS cache_hit_tokens,
+                   COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0) AS total_tokens
             FROM token_statistics
             WHERE created_at >= CURRENT_DATE - $1 * interval '1 day'
             GROUP BY DATE(created_at)
@@ -114,7 +139,17 @@ async def api_stats_tokens(days: int = 7, _: None = Depends(_auth)) -> Dict[str,
             """,
             (days,),
         )
-        items = [{"date": r["date"], "total": r["total"]} for r in rows]
+        items = [
+            {
+                "date": r["date"],
+                "prompt_tokens": int(r["prompt_tokens"] or 0),
+                "completion_tokens": int(r["completion_tokens"] or 0),
+                "cache_hit_tokens": int(r["cache_hit_tokens"] or 0),
+                "total_tokens": int(r["total_tokens"] or 0),
+                "total": int(r["total_tokens"] or 0),
+            }
+            for r in rows
+        ]
     except Exception:
         items = []
     return {"items": items}

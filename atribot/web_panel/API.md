@@ -73,8 +73,8 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/status` | 运行状态：账号、当前模型/供应商、连接类型、运行时长、各平台适配器启停状态、沙盒/MCP/RAG 是否启用 |
-| GET | `/api/stats` | 统计概览：群数、用户数、消息总数、记忆总数、今日消息数、今日 token、24h 活跃上下文 |
-| GET | `/api/stats/tokens` | 近 N 天 token 用量（按天聚合）。Query：`days`（默认 7，1–30）。返回 `{ items: [{date, total}] }` |
+| GET | `/api/stats` | 统计概览：群数、用户数、消息总数、记忆总数、今日消息数、今日 token 总量（`today_tokens = today_prompt_tokens + today_completion_tokens`，另返回今日输入/输出/缓存命中明细）、24h 活跃上下文 |
+| GET | `/api/stats/tokens` | 近 N 天 token 用量（按天聚合）。Query：`days`（默认 7，1–30）。返回 `{ items: [{date, prompt_tokens, completion_tokens, cache_hit_tokens, total_tokens, total}] }`，其中 `total_tokens = total = prompt_tokens + completion_tokens` |
 | GET | `/api/platforms` | 平台适配器实时状态列表。返回 `{ items: [{name, type, is_started, is_connected}] }`；平台管理器不可用时 503 |
 
 ## 数据浏览（data.py）

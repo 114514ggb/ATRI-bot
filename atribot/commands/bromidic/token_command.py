@@ -55,26 +55,33 @@ async def main(message_data: MessageEventEnvelope, group: int | None, user: int 
             days=MODEL_BREAKDOWN_DAYS,
         )
 
-        model_total = sum(row['model_hit'] or 0 for row in model_stats)
+        prompt_tokens = int(period_stats.get('prompt_tokens', 0) or 0)
+        cache_hit_tokens = int(period_stats.get('cache_hit_tokens', 0) or 0)
+        hit_percent = cache_hit_tokens / prompt_tokens * 100 if prompt_tokens else 0
 
         reply_lines = [
             "📊 Token 消耗统计",
             f"对象：{target_name}",
             "",
             f"[最近 {PERIOD_DAYS} 天汇总]",
-            f"输入：{format_token_count(period_stats.get('prompt_tokens', 0))} Tokens",
+            f"总计：{format_token_count(period_stats.get('total_tokens', 0))} Tokens",
+            f"输入：{format_token_count(prompt_tokens)} Tokens（缓存命中 {format_token_count(cache_hit_tokens)}，占输入 {hit_percent:.1f}%）",
             f"输出：{format_token_count(period_stats.get('completion_tokens', 0))} Tokens",
-            f"命中：{format_token_count(period_stats.get('cache_hit_tokens', 0))} Tokens",
             "",
-            f"[最近 {MODEL_BREAKDOWN_DAYS} 天模型分布]",
+            f"[最近 {MODEL_BREAKDOWN_DAYS} 天模型排行（按总量）]",
         ]
 
         if model_stats:
-            for row in model_stats[:MAX_MODEL_ROWS]:
-                row_total = row['model_hit'] or 0
-                percent = row_total / model_total * 100 if model_total else 0
+            for index, row in enumerate(model_stats[:MAX_MODEL_ROWS], start=1):
+                rank = int(row['rank'] or index)
+                percent = float(row['percent'] or 0)
                 reply_lines.append(
-                    f"- {row['model']}:{format_token_count(row_total)} Tokens({percent:.1f}%)"
+                    f"{rank}. {row['model']}：{format_token_count(row['total_tokens'])} Tokens（{percent:.1f}%）"
+                )
+                reply_lines.append(
+                    f"   输入 {format_token_count(row['prompt_tokens'])} / "
+                    f"输出 {format_token_count(row['completion_tokens'])} / "
+                    f"缓存命中 {format_token_count(row['cache_hit_tokens'])}"
                 )
 
             hidden_count = len(model_stats) - MAX_MODEL_ROWS

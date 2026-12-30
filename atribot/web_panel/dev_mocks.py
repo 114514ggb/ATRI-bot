@@ -126,9 +126,27 @@ class MockDatabase:
         """按 FROM 表名返回（含 LIKE 过滤、等值过滤、LIMIT/OFFSET 分页）的行集"""
         table = next((t for t in ("user_group", "users", "message", "atri_memory") if f"from {t}" in s), None)
         if table is None and "token_statistics" in s:
+            if "model_stats" in s:  # 按模型总量排行
+                return [
+                    {"model": "deepseek-chat", "prompt_tokens": 42000, "completion_tokens": 9800, "cache_hit_tokens": 26000, "total_tokens": 51800, "rank": 1, "percent": 64.8},
+                    {"model": "deepseek-reasoner", "prompt_tokens": 21000, "completion_tokens": 7200, "cache_hit_tokens": 9000, "total_tokens": 28200, "rank": 2, "percent": 35.2},
+                ]
             if "group by" in s:  # 按天明细
-                return [{"date": f"09-{7 + i}", "total": 52800 - i * 6100} for i in range(7)]
-            return [{"c": 52800}]  # 今日汇总
+                rows = []
+                for i in range(7):
+                    total = 52800 - i * 6100
+                    prompt = int(total * 0.72)
+                    completion = total - prompt
+                    rows.append({
+                        "date": f"09-{7 + i}",
+                        "prompt_tokens": prompt,
+                        "completion_tokens": completion,
+                        "cache_hit_tokens": int(prompt * 0.6),
+                        "total_tokens": total,
+                        "total": total,
+                    })
+                return rows
+            return [{"c": 52800, "prompt_tokens": 42000, "completion_tokens": 10800, "cache_hit_tokens": 25200}]  # 今日汇总
         if table is None:
             return []
         rows = list({

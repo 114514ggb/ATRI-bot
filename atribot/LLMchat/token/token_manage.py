@@ -37,10 +37,30 @@ class TokenManager:
             self.log.error(f"记录 token 消耗统计失败: {e}\n{traceback.format_exc()}")
             return False
 
+    @staticmethod
+    def _normalize_stats(row) -> dict:
+        """把数据库汇总行归一化为统一字段（总量 = 输入 + 输出，缓存命中仅作子指标）"""
+        if not row:
+            return {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0, "total_tokens": 0}
+        prompt_tokens = int(row["prompt_tokens"] or 0)
+        completion_tokens = int(row["completion_tokens"] or 0)
+        return {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cache_hit_tokens": int(row["cache_hit_tokens"] or 0),
+            "total_tokens": prompt_tokens + completion_tokens,
+        }
+
     async def get_token_statistics(self, user_id: Optional[int] = None, group_id: Optional[int] = None) -> dict:
         """获取 Token 使用量统计"""
         try:
-            query = "SELECT SUM(prompt_tokens) as prompt_tokens, SUM(completion_tokens) as completion_tokens, SUM(cache_hit_tokens) as cache_hit_tokens FROM token_statistics WHERE 1=1"
+            query = """
+            SELECT
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(cache_hit_tokens), 0) AS cache_hit_tokens
+            FROM token_statistics WHERE 1=1
+            """
             params = []
             if user_id is not None:
                 params.append(user_id)
@@ -48,22 +68,25 @@ class TokenManager:
             if group_id is not None:
                 params.append(group_id)
                 query += f" AND group_id = ${len(params)}"
-            async with self.db as db:    
+            async with self.db as db:
                 row = await db.execute_with_pool(query, tuple(params), fetch_type="one")
-            
-            return {
-                "prompt_tokens": row["prompt_tokens"] if row and row["prompt_tokens"] else 0,
-                "completion_tokens": row["completion_tokens"] if row and row["completion_tokens"] else 0,
-                "cache_hit_tokens": row["cache_hit_tokens"] if row and row["cache_hit_tokens"] else 0
-            }
+
+            return self._normalize_stats(row)
         except Exception as e:
             self.log.error(f"获取 token 消耗统计失败: {e}\n{traceback.format_exc()}")
-            return {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
+            return {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0, "total_tokens": 0}
 
     async def get_period_token_statistics(self, user_id: Optional[int] = None, group_id: Optional[int] = None, days: int = 30) -> dict:
         """获取指定时间范围内的 Token 使用量统计"""
         try:
-            query = "SELECT SUM(prompt_tokens) as prompt_tokens, SUM(completion_tokens) as completion_tokens, SUM(cache_hit_tokens) as cache_hit_tokens FROM token_statistics WHERE created_at >= NOW() - $1 * interval '1 day'"
+            query = """
+            SELECT
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(cache_hit_tokens), 0) AS cache_hit_tokens
+            FROM token_statistics
+            WHERE created_at >= NOW() - $1 * interval '1 day'
+            """
             params = [days]
             if user_id is not None:
                 params.append(user_id)
@@ -74,22 +97,23 @@ class TokenManager:
 
             async with self.db as db:
                 row = await db.execute_with_pool(query, tuple(params), fetch_type="one")
-            
-            return {
-                "prompt_tokens": row["prompt_tokens"] if row and row["prompt_tokens"] else 0,
-                "completion_tokens": row["completion_tokens"] if row and row["completion_tokens"] else 0,
-                "cache_hit_tokens": row["cache_hit_tokens"] if row and row["cache_hit_tokens"] else 0
-            }
+
+            return self._normalize_stats(row)
         except Exception as e:
             self.log.error(f"获取时期 token 消耗统计失败: {e}\n{traceback.format_exc()}")
-            return {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
+            return {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0, "total_tokens": 0}
 
     async def get_daily_token_breakdown(self, user_id: Optional[int] = None, group_id: Optional[int] = None, days: int = 7) -> list:
-        """获取最近N天按天的消耗明细"""
+        """获取最近N天按天的消耗明细（总量由数据库直接计算）"""
         try:
             query = """
-            SELECT DATE(created_at) as date, SUM(cache_hit_tokens) as daily_cache_hit
-            FROM token_statistics 
+            SELECT
+                DATE(created_at) AS date,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(cache_hit_tokens), 0) AS cache_hit_tokens,
+                COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0) AS total_tokens
+            FROM token_statistics
             WHERE created_at >= CURRENT_DATE - $1 * interval '1 day'
             """
             params = [days]
@@ -99,9 +123,9 @@ class TokenManager:
             if group_id is not None:
                 params.append(group_id)
                 query += f" AND group_id = ${len(params)}"
-            
+
             query += " GROUP BY DATE(created_at) ORDER BY DATE(created_at) ASC"
-            
+
             async with self.db as db:
                 rows = await db.execute_with_pool(query, tuple(params), fetch_type="all")
             return rows if rows else []
@@ -110,12 +134,18 @@ class TokenManager:
             return []
 
     async def get_model_token_breakdown(self, user_id: Optional[int] = None, group_id: Optional[int] = None, days: int = 7) -> list:
-        """获取最近N天按模型的消耗明细"""
+        """获取最近N天按模型总量排行的消耗明细（数据库直接返回排名与占比）"""
         try:
             query = """
-            SELECT model, SUM(cache_hit_tokens) as model_hit
-            FROM token_statistics 
-            WHERE created_at >= CURRENT_DATE - $1 * interval '1 day'
+            WITH model_stats AS (
+                SELECT
+                    COALESCE(NULLIF(model, ''), '未知模型') AS model,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                    COALESCE(SUM(cache_hit_tokens), 0) AS cache_hit_tokens,
+                    COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0) AS total_tokens
+                FROM token_statistics
+                WHERE created_at >= CURRENT_DATE - $1 * interval '1 day'
             """
             params = [days]
             if user_id is not None:
@@ -124,8 +154,25 @@ class TokenManager:
             if group_id is not None:
                 params.append(group_id)
                 query += f" AND group_id = ${len(params)}"
-            
-            query += " GROUP BY model ORDER BY SUM(cache_hit_tokens) DESC"
+
+            query += """
+                GROUP BY COALESCE(NULLIF(model, ''), '未知模型')
+            )
+            SELECT
+                model,
+                prompt_tokens,
+                completion_tokens,
+                cache_hit_tokens,
+                total_tokens,
+                DENSE_RANK() OVER (ORDER BY total_tokens DESC) AS rank,
+                CASE
+                    WHEN SUM(total_tokens) OVER () > 0
+                    THEN ROUND(total_tokens * 100.0 / SUM(total_tokens) OVER (), 1)
+                    ELSE 0
+                END AS percent
+            FROM model_stats
+            ORDER BY total_tokens DESC, model ASC
+            """
             async with self.db as db:
                 rows = await db.execute_with_pool(query, tuple(params), fetch_type="all")
             return rows if rows else []
