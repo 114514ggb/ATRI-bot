@@ -1,4 +1,6 @@
-from typing import Literal, NotRequired, TypedDict, Union
+import base64
+from dataclasses import dataclass, field
+from typing import Any, Literal, NotRequired, TypedDict, Union
 
 from atribot.core.type.llm_message_types import ExtraContent, GoogleThought, ToolCallDict
 
@@ -12,14 +14,117 @@ __all__ = [
     "ContentFilterResults",
     "Delta",
     "ExtraContent",
+    "GeneratedImageItem",
     "GoogleThought",
+    "ImageApiStyle",
+    "ImageGenerationResult",
     "PromptTokensDetails",
     "ToolCall",
     "ToolCallDict",
     "ToolCallFunction",
     "Usage",
-    "choices"
+    "choices",
 ]
+
+ImageApiStyle = Literal[
+    "auto",
+    "openai_generations",
+    "openai_edits",
+    "openai_chat",
+]
+"""OpenAI 兼容图像生成请求协议风格"""
+
+
+@dataclass(slots=True)
+class GeneratedImageItem:
+    """单张生成图片结果。
+
+    Attributes:
+        b64_json: 纯 Base64 编码的图片字符串（不含 ``data:`` 前缀）。
+        url: 图片直链 URL。
+        mime_type: 图片 MIME 类型，默认 ``"image/png"``。
+        revised_prompt: 上游模型返回的修订后提示词。
+    """
+
+    b64_json: str | None = None
+    url: str | None = None
+    mime_type: str = "image/png"
+    revised_prompt: str | None = None
+
+    @property
+    def data_uri(self) -> str | None:
+        """返回 ``data:<mime>;base64,<b64>`` URI；仅有 URL 时返回 None。"""
+        if self.b64_json:
+            return f"data:{self.mime_type};base64,{self.b64_json}"
+        return None
+
+    @property
+    def base64_uri(self) -> str | None:
+        """返回 OneBot 兼容的 ``base64://<b64>`` URI；仅有 URL 时返回 None。"""
+        if self.b64_json:
+            return f"base64://{self.b64_json}"
+        return None
+
+    def to_bytes(self) -> bytes | None:
+        """将 ``b64_json`` 解码为原始图片字节；仅有 URL 时返回 None。
+
+        Returns:
+            bytes | None: 解码后的二进制图片数据，无 ``b64_json`` 时返回 None。
+        """
+        if not self.b64_json:
+            return None
+        padding = "=" * (-len(self.b64_json) % 4)
+        return base64.b64decode(self.b64_json + padding)
+
+    def as_source(self) -> str:
+        """返回可直接用于后续传参或发送的图片源字符串（优先 data URI，其次 URL）。
+
+        Returns:
+            str: data URI 或图片直链 URL，均为空时返回空字符串。
+        """
+        return self.data_uri or self.url or ""
+
+
+@dataclass(slots=True)
+class ImageGenerationResult:
+    """统一的 OpenAI 兼容图像生成响应结果。
+
+    Attributes:
+        images: 生成的图片条目列表。
+        text: 模型伴随输出的文本说明（如 ``openai_chat`` 模式下的正文）。
+        model: 实际使用的模型名称。
+        usage: Token 用量统计字典。
+        raw_response: 上游返回的原始 JSON 字典。
+    """
+
+    images: list[GeneratedImageItem] = field(default_factory=list)
+    text: str = ""
+    model: str = ""
+    usage: dict[str, Any] | None = None
+    raw_response: dict[str, Any] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return bool(self.images)
+
+    @property
+    def first(self) -> GeneratedImageItem | None:
+        """返回第一张生成图片，无结果时为 None。"""
+        return self.images[0] if self.images else None
+
+    @property
+    def b64_list(self) -> list[str]:
+        """提取所有非空的纯 Base64 字符串列表。"""
+        return [item.b64_json for item in self.images if item.b64_json]
+
+    @property
+    def url_list(self) -> list[str]:
+        """提取所有非空的图片 URL 列表。"""
+        return [item.url for item in self.images if item.url]
+
+    @property
+    def data_uri_list(self) -> list[str]:
+        """提取所有非空的 data URI 列表。"""
+        return [uri for item in self.images if (uri := item.data_uri)]
 
 
 class ToolCallFunction(TypedDict):

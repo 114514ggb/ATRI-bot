@@ -1,7 +1,8 @@
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from logging import Logger
-from typing import Any, AsyncGenerator
+from pathlib import Path
+from typing import Any, AsyncGenerator, Literal
 
 from atribot.core.service_container import container
 from atribot.core.type.llm_message_types import ChatMessages
@@ -9,6 +10,8 @@ from atribot.LLMchat.model_api.llm_types import (
     ChatCompletion,
     ChatCompletionChunk,
     ChatCompletionMessage,
+    ImageApiStyle,
+    ImageGenerationResult,
 )
 
 
@@ -224,75 +227,70 @@ class model_api_basics(ABC):
         except EOFError:
             raise ValueError(data)
 
+    @abstractmethod
     async def generate_image(
         self,
         model: str,
         prompt: str,
-        response_format: str = "b64_json",
-        n: int = 1,
+        *,
+        image_paths: Sequence[str | Path] | None = None,
+        image_urls: Sequence[str] | None = None,
+        mask_path: str | Path | None = None,
+        mask_url: str | None = None,
+        messages: ChatMessages | None = None,
+        api_style: ImageApiStyle = "auto",
+        url: str | None = None,
+        n: int | None = 1,
         size: str | None = None,
         quality: str | None = None,
         style: str | None = None,
-        extra_body: dict | None = None,
         background: str | None = None,
         output_format: str | None = None,
         output_compression: int | None = None,
-        **kwargs,
-    ) -> list[str]:
-        """调用图像生成接口(open_ai兼容),返回图片数据列表
+        input_fidelity: str | None = None,
+        moderation: str | None = None,
+        response_format: str | None = None,
+        multipart_image_field: Literal["image", "image[]"] = "image",
+        extra_body: Mapping[str, Any] | None = None,
+        headers: Mapping[str, Any] | None = None,
+        user_id: str | int | None = None,
+        max_attempts: int = 3,
+        **kwargs: Any,
+    ) -> ImageGenerationResult:
+        """调用 OpenAI 兼容图像生成/编辑接口，返回结构化结果
 
         Args:
-            model: 图像生成模型名称
-            prompt: 描述目标图像内容的文本提示词
-            response_format: 返回图片的格式,可选值为 b64_json 或 url,默认 b64_json
-            n: 本次请求生成的图片数量,默认为 1
-            size: 图片尺寸
-            quality: 图片质量
-            style: 图片风格
-            extra_body: 一些额外的参数
-            background: 图片背景
-            output_format: 输出图片格式
-                可选: "png" | "jpeg" | "webp"
-            output_compression: 输出图片压缩率 0-100(仅webp/jpeg 时有效)
-            **kwargs: 传递给底层 API 的其他额外参数
+            model: 图像生成模型名称（如 ``"gpt-image-1"``、``"dall-e-3"``）
+            prompt: 必填的生图或编辑提示文本（为空时抛出 ``ValueError``）
+            image_paths: 本地参考图文件路径列表（每个元素为本地路径或 ``file://`` 路径）
+            image_urls: 远程参考图 HTTP(S) URL 列表（每个元素为 ``http(s)://`` URL）
+            mask_path: 本地局部重绘蒙版文件路径（用于 ``openai_edits``，与 ``mask_url`` 二选一）
+            mask_url: 远程局部重绘蒙版 HTTP(S) URL（用于 ``openai_edits``，与 ``mask_path`` 二选一）
+            messages: 可选的前置对话上下文列表（用于 ``openai_chat`` 对话式生图）
+            api_style: OpenAI 协议风格，支持 ``"auto"``、``"openai_generations"``、
+                ``"openai_edits"``、``"openai_chat"``
+            url: 显式覆盖本次请求的完整接口地址；缺省使用实例 ``self.base_url``
+            n: 生成图片张数，默认 1
+            size: 图像尺寸（如 ``"1024x1024"``、``"1536x1024"``、``"auto"``）
+            quality: 图像质量（如 ``"low"``、``"medium"``、``"high"``、``"hd"``、``"standard"``）
+            style: 图像风格（``"vivid"`` / ``"natural"``）
+            background: 背景透明度（``"transparent"`` / ``"opaque"`` / ``"auto"``）
+            output_format: 输出图片格式（``"png"`` / ``"jpeg"`` / ``"webp"``）
+            output_compression: 输出压缩率 0-100
+            input_fidelity: OpenAI Edits 参考图保真度（``"high"`` / ``"low"``）
+            moderation: OpenAI 内容审核级别（``"auto"`` / ``"low"``）
+            response_format: 返回格式（``"b64_json"`` / ``"url"``；``None`` 时不发送以兼容 ``gpt-image-1``）
+            multipart_image_field: ``openai_edits`` 多图上传时的表单字段名，默认 ``"image"``，部分网关需要 ``"image[]"``
+            extra_body: 合并到请求体或表单中的额外参数字典
+            headers: 本次请求覆盖的自定义请求头
+            user_id: 请求侧用户标识（用于解析自定义请求头中的 ``{{user_id}}`` / ``{{session_uuid}}`` 占位符）
+            max_attempts: 最大尝试次数，默认 3
+            **kwargs: 其他透传到顶层请求体或表单的额外关键字参数
 
         Returns:
-            长度为 n 的字符串列表当 response_format="b64_json" 时,
-            列表元素为 Base64 编码的图片字符串；当 response_format="url"
-            时,列表元素为可直接访问的图片 URL
-
-        Raises:
-            ValueError: 当 API 返回错误或响应格式不符合预期时抛出
+            ImageGenerationResult: 包含生成图片列表（``images``）、伴随文本（``text``）、``usage`` 与 ``raw_response``
         """
-        remainder: dict = {
-            "prompt": prompt,
-            "response_format": response_format,
-            "n": n,
-            **kwargs
-        }
-        if size is not None:
-            remainder["size"] = size
-        if quality is not None:
-            remainder["quality"] = quality
-        if style is not None:
-            remainder["style"] = style
-        if background is not None:
-            remainder["background"] = background
-        if extra_body is not None:
-            remainder["extra_body"] = extra_body
-        if output_format is not None:
-            remainder["output_format"] = output_format
-        if output_compression is not None:
-            remainder["output_compression"] = output_compression
-
-        data = await self.generate_json_ample(model, remainder=remainder)
-        try:
-            items = data["data"]
-            if response_format == "url":
-                return [item["url"] for item in items]
-            return [item["b64_json"] for item in items]
-        except (KeyError, TypeError):
-            raise ValueError(data)
+        ...
 
     def __str__(self) -> str:
         return f"<model_api,url:{self.base_url}>"
