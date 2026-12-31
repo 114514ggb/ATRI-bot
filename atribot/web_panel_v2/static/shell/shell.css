@@ -1,24 +1,12 @@
-:root {
-  --bg: #f5f6f8;
-  --surface: #ffffff;
-  --text: #1f2328;
-  --muted: #6b7280;
-  --border: #e5e7eb;
-  --primary: #4f7cff;
-  --danger: #d33c3c;
-  --radius: 8px;
-  --space: 12px;
-}
-
 * { box-sizing: border-box; }
-body { margin: 0; font: 14px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+body { margin: 0; font: var(--font); background: var(--bg); color: var(--text); }
 [hidden] { display: none !important; }
 
 button {
   border: 1px solid var(--border); border-radius: var(--radius);
   padding: 6px 14px; background: var(--surface); color: var(--text); cursor: pointer;
 }
-button[type="submit"] { background: var(--primary); border-color: var(--primary); color: #fff; }
+button[type="submit"] { background: var(--primary); border-color: var(--primary); color: var(--primary-text); }
 button:disabled { opacity: .6; cursor: not-allowed; }
 input { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px; font: inherit; }
 
@@ -45,3 +33,18 @@ input { border: 1px solid var(--border); border-radius: var(--radius); padding: 
 }
 .session-left { color: var(--muted); }
 .content { grid-area: main; padding: 20px; }
+
+input { background: var(--surface); color: var(--text); }
+.topbar .spacer { flex: 1; }
+.stream-status { color: var(--muted); font-size: 12px; }
+.stream-status[data-state="open"] { color: var(--success); }
+.stream-status[data-state="reconnecting"], .stream-status[data-state="connecting"] { color: var(--warning); }
+.error-card { padding: 16px; border: 1px solid var(--danger); border-radius: var(--radius); background: var(--surface); }
+.error-card pre { margin: 8px 0 0; white-space: pre-wrap; color: var(--danger); font: var(--font-mono); }
+.log-view {
+  height: calc(100vh - 160px); overflow: auto; margin: 0; padding: var(--space);
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  font: var(--font-mono); white-space: pre-wrap;
+}
+.log-line[data-level="WARNING"] { color: var(--warning); }
+.log-line[data-level="ERROR"], .log-line[data-level="CRITICAL"] { color: var(--danger); }

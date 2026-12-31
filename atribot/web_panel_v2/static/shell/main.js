@@ -1,5 +1,8 @@
 // 外壳：登录页（锁定倒计时）、布局、会话到期自动退出
 import { api, auth, events } from '/static/sdk/api.js';
+import { Router } from '/static/sdk/router.js';
+import { stream } from '/static/sdk/stream.js';
+import { toggleTheme } from '/static/sdk/theme.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -8,6 +11,7 @@ let sessionTimer = null;
 
 function showLogin(message = '') {
   clearInterval(sessionTimer);
+  hideApp();
   $('app').hidden = true;
   $('login').hidden = false;
   $('login-error').textContent = message;
@@ -54,21 +58,96 @@ function startSessionTimer() {
   sessionTimer = setInterval(tick, 1000);
 }
 
+const homeView = {
+  title: '概览',
+  mount(container) {
+    const title = document.createElement('h2');
+    title.textContent = '欢迎使用 ATRI 管理面板';
+    container.append(title);
+  },
+};
+
+// 实时日志：验证 stream 订阅与断线续订
+const MAX_LOG_LINES = 1000;
+const logsView = {
+  title: '日志',
+  mount(container) {
+    const box = document.createElement('pre');
+    box.className = 'log-view';
+    container.append(box);
+    const append = (entries) => {
+      const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
+      for (const item of entries) {
+        const line = document.createElement('div');
+        line.className = 'log-line';
+        line.dataset.level = item.level;
+        line.textContent = `${item.time} [${item.level}] ${item.name} | ${item.message}`;
+        box.append(line);
+      }
+      while (box.childElementCount > MAX_LOG_LINES) box.firstElementChild.remove();
+      if (stick) box.scrollTop = box.scrollHeight;
+    };
+    this.off = stream.subscribe(
+      'logs',
+      (item) => append([item]),
+      (items) => { box.replaceChildren(); append(items); },
+    );
+  },
+  unmount() {
+    this.off?.();
+    this.off = null;
+  },
+};
+
+const STREAM_LABELS = {
+  connecting: '连接中…',
+  open: '已连接',
+  reconnecting: '重连中…',
+  closed: '',
+  unauthorized: '',
+};
+
+const router = new Router($('content'));
+router.register('/', homeView).register('/logs', logsView);
+
+function renderNav() {
+  const nav = $('nav');
+  nav.replaceChildren();
+  for (const [path, view] of router.routes) {
+    const link = document.createElement('a');
+    link.href = `#${path}`;
+    link.textContent = view.title;
+    link.dataset.path = path;
+    nav.append(link);
+  }
+}
+
+router.addEventListener('change', (ev) => {
+  const { path, view } = ev.detail;
+  for (const link of $('nav').children) link.classList.toggle('active', link.dataset.path === path);
+  $('page-title').textContent = view.title;
+  document.title = `${view.title} · ATRI 管理面板`;
+});
+
+stream.addEventListener('status', (ev) => {
+  const el = $('stream-status');
+  el.dataset.state = ev.detail.state;
+  el.textContent = STREAM_LABELS[ev.detail.state] ?? '';
+});
+
+async function hideApp() {
+  stream.stop();
+  await router.stop();
+}
+
 function showApp() {
   $('login').hidden = true;
   $('app').hidden = false;
-  $('nav').replaceChildren();
-  const home = document.createElement('a');
-  home.href = '#/';
-  home.className = 'active';
-  home.textContent = '概览';
-  $('nav').append(home);
-  const title = document.createElement('h2');
-  title.textContent = '欢迎使用 ATRI 管理面板';
-  $('content').replaceChildren(title);
+  renderNav();
+  stream.start();
+  router.start();
   startSessionTimer();
 }
-
 async function onLogin(ev) {
   ev.preventDefault();
   const submit = $('login-submit');
@@ -103,6 +182,7 @@ async function onLogout() {
 async function boot() {
   $('login-form').addEventListener('submit', onLogin);
   $('logout').addEventListener('click', onLogout);
+  $('theme-toggle').addEventListener('click', toggleTheme);
   events.addEventListener('logout', () => showLogin('会话已失效，请重新登录'));
 
   if (!auth.token) {

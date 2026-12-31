@@ -458,3 +458,12 @@ def test_jobs_api(client: TestClient, state: PanelState) -> None:
     assert resp.json()["data"]["result"] == "done"
     assert client.get("/api/v1/jobs/missing", headers=headers).json()["error"]["code"] == "jobs.not_found"
     assert client.get(f"/api/v1/jobs/{job.id}").status_code == 401
+
+
+def test_shell_assets_public(client: TestClient) -> None:
+    html = client.get("/").text
+    for path in ("/static/sdk/theme-init.js", "/static/sdk/styles/tokens.css", "/static/shell/main.js"):
+        assert path in html or path == "/static/shell/main.js"
+        assert client.get(path).status_code == 200
+    for path in ("/static/sdk/router.js", "/static/sdk/stream.js", "/static/sdk/theme.js"):
+        assert client.get(path).status_code == 200

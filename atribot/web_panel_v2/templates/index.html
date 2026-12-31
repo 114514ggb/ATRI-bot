@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ATRI 管理面板</title>
+  <script src="/static/sdk/theme-init.js"></script>
+  <link rel="stylesheet" href="/static/sdk/styles/tokens.css">
   <link rel="stylesheet" href="/static/shell/shell.css">
   <script type="module" src="/static/shell/main.js"></script>
 </head>
@@ -24,6 +26,10 @@
       <nav id="nav"></nav>
     </aside>
     <header class="topbar">
+      <span id="page-title"></span>
+      <span class="spacer"></span>
+      <span id="stream-status" class="stream-status"></span>
+      <button id="theme-toggle" type="button">主题</button>
       <span id="session-left" class="session-left"></span>
       <button id="logout" type="button">退出</button>
     </header>

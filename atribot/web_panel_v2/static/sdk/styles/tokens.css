@@ -1,0 +1,35 @@
+/* 设计令牌：组件只引用这些变量，切换主题只改 <html data-theme> */
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f6f8;
+  --surface: #ffffff;
+  --surface-2: #f0f2f5;
+  --text: #1f2328;
+  --muted: #6b7280;
+  --border: #e5e7eb;
+  --primary: #4f7cff;
+  --primary-text: #ffffff;
+  --danger: #d33c3c;
+  --warning: #c98a00;
+  --success: #2f9e55;
+  --radius: 8px;
+  --space: 12px;
+  --font: 14px/1.5 system-ui, sans-serif;
+  --font-mono: 12px/1.5 ui-monospace, Consolas, monospace;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #16181d;
+  --surface: #1f2228;
+  --surface-2: #272b33;
+  --text: #e6e8eb;
+  --muted: #9aa1ab;
+  --border: #343944;
+  --primary: #6d93ff;
+  --primary-text: #0d1020;
+  --danger: #f06262;
+  --warning: #e0a92a;
+  --success: #4cc27a;
+}
