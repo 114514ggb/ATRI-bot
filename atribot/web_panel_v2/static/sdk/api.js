@@ -42,7 +42,7 @@ function newRequestId() {
   return crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : String(Date.now());
 }
 
-export async function request(method, path, body) {
+export async function request(method, path, body, options = {}) {
   const headers = { 'X-Request-ID': newRequestId() };
   if (auth.token) headers.Authorization = `Bearer ${auth.token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -60,7 +60,12 @@ export async function request(method, path, body) {
 
   const payload = await resp.json().catch(() => null);
   const requestId = payload?.meta?.request_id || resp.headers.get('X-Request-ID');
-  if (resp.ok) return payload?.data;
+  if (resp.ok) {
+    if (options?.raw) {
+      return { data: payload?.data, meta: payload?.meta ?? { request_id: requestId } };
+    }
+    return payload?.data;
+  }
 
   const err = payload?.error || {};
   const error = new ApiError(
@@ -80,6 +85,7 @@ export async function request(method, path, body) {
 
 export const api = {
   get: (path) => request('GET', path),
+  getPage: (path) => request('GET', path, undefined, { raw: true }),
   post: (path, body) => request('POST', path, body ?? {}),
   put: (path, body) => request('PUT', path, body ?? {}),
   delete: (path) => request('DELETE', path),

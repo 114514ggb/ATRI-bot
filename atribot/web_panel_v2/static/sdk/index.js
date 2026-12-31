@@ -19,6 +19,7 @@ export function createExtApi(extId) {
   };
   return {
     get: (sub) => request('GET', norm(sub)),
+    getPage: (sub) => request('GET', norm(sub), undefined, { raw: true }),
     post: (sub, body) => request('POST', norm(sub), body ?? {}),
     put: (sub, body) => request('PUT', norm(sub), body ?? {}),
     delete: (sub) => request('DELETE', norm(sub)),

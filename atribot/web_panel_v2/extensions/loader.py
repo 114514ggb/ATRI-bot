@@ -614,16 +614,32 @@ class ExtensionLoader:
             return rec
 
         # 4. 构建子应用并注册上线
-        sub_app = (
-            build_extension_sub_app(
-                spec.router,
-                panel_state=self._state,
-                ext_context=ctx,
-                ext_id=spec.id,
+        try:
+            sub_app = (
+                build_extension_sub_app(
+                    spec.router,
+                    panel_state=self._state,
+                    ext_context=ctx,
+                    ext_id=spec.id,
+                )
+                if spec.router is not None
+                else None
             )
-            if spec.router is not None
-            else None
-        )
+        except Exception as exc:
+            await ctx.cancel_tasks(timeout=self._drain_timeout)
+            log.exception("扩展 '%s' 构建路由子应用失败", spec.id)
+            rec = ExtensionRecord(
+                ext_id=spec.id,
+                origin=origin,
+                status=ExtensionStatus.FAILED,
+                spec=spec,
+                module_name=module_name,
+                source_dir=source_dir,
+                error=f"router build failed: {exc}",
+            )
+            self._state.extensions.put(rec)
+            self._notify_changed("failed", spec.id)
+            return rec
         asset_version = compute_asset_tag(spec.version, spec.static_dir, source_dir)
         rec = ExtensionRecord(
             ext_id=spec.id,

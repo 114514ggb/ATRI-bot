@@ -1262,3 +1262,445 @@ def test_m6_15_16_template_copy_and_builtin_extensions_page(tmp_path) -> None:
         assert hello2.json()["data"]["calls"] == 2
 
 
+# --- M7.1–M7.5 内置扩展迁移测试 -------------------------------------------
+
+
+def _make_builtin_panel() -> tuple[PanelState, TestClient, dict]:
+    from atribot.web_panel_v2.extensions import MemoryExtensionStateBackend
+
+    st = PanelState(
+        token_provider=lambda: TOKEN,
+        fail_delay=0,
+        ext_state=MemoryExtensionStateBackend(),
+    )
+    cli = TestClient(create_app(st), raise_server_exceptions=False)
+    headers = auth_header(cli)
+    return st, cli, headers
+
+
+def test_m7_builtin_manifest_and_dashboard(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from atribot.web_panel_v2.builtin.dashboard import service as dash_svc
+
+    class FakeDB:
+        async def execute_SQL(self, sql: str, args=None):
+            if "token_statistics" in sql and "GROUP BY" in sql:
+                return [
+                    {
+                        "date": "12-30",
+                        "prompt_tokens": 120,
+                        "completion_tokens": 80,
+                        "cache_hit_tokens": 40,
+                        "total_tokens": 200,
+                    },
+                    {
+                        "date": "12-31",
+                        "prompt_tokens": 300,
+                        "completion_tokens": 150,
+                        "cache_hit_tokens": 100,
+                        "total_tokens": 450,
+                    },
+                ]
+            if "token_statistics" in sql:
+                return [{"prompt_tokens": 300, "completion_tokens": 150, "cache_hit_tokens": 100}]
+            if "FROM user_group" in sql:
+                return [{"c": 12}]
+            if "FROM users" in sql:
+                return [{"c": 58}]
+            if "FROM atri_memory" in sql:
+                return [{"c": 240}]
+            if "FROM chat_context" in sql:
+                return [{"c": 6}]
+            if "CURRENT_DATE" in sql:
+                return [{"c": 35}]
+            return [{"c": 1024}]
+
+    fake_cfg = SimpleNamespace(
+        account=SimpleNamespace(id=10001, name="ATRI"),
+        _raw_config={
+            "model": {"connect": {"supplier": "openai", "model_name": "gpt-4o"}, "RAG": {"enable": True}},
+            "platforms": {"napcat": {"connection_type": "WebSocket_client"}},
+        },
+    )
+    monkeypatch.setattr(dash_svc, "_get_config", lambda: fake_cfg)
+    monkeypatch.setattr(dash_svc, "_get_db", lambda: FakeDB())
+    monkeypatch.setattr(
+        dash_svc,
+        "get_adapter_status",
+        lambda: {"napcat": {"type": "napcat", "is_started": True, "is_connected": True}},
+    )
+
+    _, cli, headers = _make_builtin_panel()
+    with cli:
+        manifest = cli.get("/api/v1/extensions", headers=headers).json()["data"]
+        loaded_ids = {e["id"] for e in manifest["extensions"] if e["status"] == "loaded"}
+        assert {"dashboard", "personas", "memory", "data", "logs", "extensions"}.issubset(loaded_ids)
+
+        st_res = cli.get("/api/v1/ext/dashboard/status", headers=headers)
+        assert st_res.status_code == 200
+        st_data = st_res.json()["data"]
+        assert st_data["account_id"] == 10001
+        assert st_data["model"] == "gpt-4o"
+        assert st_data["platforms"]["napcat"]["is_connected"] is True
+
+        stats_res = cli.get("/api/v1/ext/dashboard/stats", headers=headers)
+        assert stats_res.status_code == 200
+        stats = stats_res.json()["data"]
+        assert stats["groups"] == 12
+        assert stats["users"] == 58
+        assert stats["today_tokens"] == 450
+
+        tok_res = cli.get("/api/v1/ext/dashboard/stats/tokens?days=7", headers=headers)
+        assert tok_res.status_code == 200
+        assert len(tok_res.json()["data"]["items"]) == 2
+
+        plat_res = cli.get("/api/v1/ext/dashboard/platforms", headers=headers)
+        assert plat_res.status_code == 200
+        assert plat_res.json()["data"]["items"][0]["name"] == "napcat"
+
+
+def test_m7_2_personas_crud_and_path_safety(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from types import SimpleNamespace
+    from atribot.web_panel_v2.builtin.personas import service as persona_svc
+
+    persona_dir = tmp_path / "personas"
+    persona_dir.mkdir()
+    (persona_dir / "ATRI.txt").write_text("我是高性能的 ATRI", encoding="utf-8")
+
+    cfg_file = tmp_path / "config.json"
+    raw_cfg = {"ai_chat": {"playRole": "ATRI"}}
+    cfg_file.write_text(json.dumps(raw_cfg), encoding="utf-8")
+
+    fake_cfg = SimpleNamespace(
+        file_path=SimpleNamespace(chat_manager=persona_dir),
+        _raw_config=raw_cfg,
+        config_file_path=cfg_file,
+        ai_chat=SimpleNamespace(playRole="ATRI"),
+    )
+    fake_mgr = SimpleNamespace(
+        play_role_list={"ATRI": "我是高性能的 ATRI"},
+        default_play_role="ATRI",
+        lifecycle_manager=SimpleNamespace(default_play_role="ATRI"),
+    )
+    fake_mgr.anew_character_settings = lambda: fake_mgr.play_role_list.update(
+        {p.stem: p.read_text(encoding="utf-8") for p in persona_dir.glob("*.txt")}
+    )
+
+    monkeypatch.setattr(persona_svc, "_get_config", lambda: fake_cfg)
+    monkeypatch.setattr(persona_svc, "_get_chat_manager", lambda: fake_mgr)
+
+    _, cli, headers = _make_builtin_panel()
+    with cli:
+        # 1. 列表与读取
+        ls = cli.get("/api/v1/ext/personas", headers=headers)
+        assert ls.status_code == 200
+        assert ls.json()["data"]["default"] == "ATRI"
+        assert ls.json()["data"]["items"][0]["is_default"] is True
+
+        detail = cli.get("/api/v1/ext/personas/ATRI", headers=headers)
+        assert detail.status_code == 200
+        assert detail.json()["data"]["content"] == "我是高性能的 ATRI"
+
+        # 2. 新建、保存（带 .bak 备份）与重复创建拦截
+        cr = cli.post("/api/v1/ext/personas", headers=headers, json={"key": "Neuro", "content": "v1"})
+        assert cr.status_code == 200
+        cr_dup = cli.post("/api/v1/ext/personas", headers=headers, json={"key": "Neuro", "content": "v2"})
+        assert cr_dup.status_code == 409
+
+        sv = cli.put("/api/v1/ext/personas/Neuro", headers=headers, json={"content": "v2-updated"})
+        assert sv.status_code == 200 and sv.json()["data"]["refreshed"] is True
+        assert (persona_dir / "Neuro.txt.bak").read_text(encoding="utf-8") == "v1"
+
+        # 3. 默认人设禁止直接删除；切换默认后可删除旧人设
+        del_def = cli.delete("/api/v1/ext/personas/ATRI", headers=headers)
+        assert del_def.status_code == 409
+
+        sw = cli.post("/api/v1/ext/personas/default", headers=headers, json={"key": "Neuro"})
+        assert sw.status_code == 200
+        assert fake_mgr.default_play_role == "Neuro"
+
+        del_old = cli.delete("/api/v1/ext/personas/ATRI", headers=headers)
+        assert del_old.status_code == 200
+        assert not (persona_dir / "ATRI.txt").exists()
+        assert (persona_dir / "ATRI.txt.bak").exists()
+
+        # 4. 非法名称 / 越界拦截
+        bad = cli.post("/api/v1/ext/personas", headers=headers, json={"key": "../evil", "content": "x"})
+        assert bad.status_code == 400
+
+
+def test_m7_3_memory_cursor_crud_and_consolidate_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+    from atribot.web_panel_v2.builtin.memory import service as mem_svc
+
+    rows_store = [
+        {
+            "memory_id": i,
+            "user_id": 1001,
+            "group_id": 2001,
+            "event_time": 1700000000 + i,
+            "event": f"记忆条目 #{i}",
+            "category": "fact" if i % 2 == 0 else "preference",
+            "importance": 6,
+            "credibility": 7,
+            "access_count": i,
+        }
+        for i in range(1, 6)
+    ]
+
+    class FakeDB:
+        async def execute_SQL(self, sql: str, args=()):
+            # 模拟按 memory_id DESC 游标查询
+            limit = int(args[-1])
+            items = sorted(rows_store, key=lambda r: r["memory_id"], reverse=True)
+            idx = 0
+            if "memory_id <" in sql:
+                cur_val = int(args[idx])
+                idx += 1
+                items = [r for r in items if r["memory_id"] < cur_val]
+            if "::memory_category" in sql:
+                cat = args[idx]
+                idx += 1
+                items = [r for r in items if r["category"] == cat]
+            return items[:limit]
+
+    class FakeVectorStore:
+        async def batch_delete_memories(self, ids):
+            before = len(rows_store)
+            rows_store[:] = [r for r in rows_store if r["memory_id"] not in set(ids)]
+            return before - len(rows_store)
+
+    consolidated_calls = []
+
+    class FakeMemorySystem:
+        vector_store = FakeVectorStore()
+
+        async def update_memory(self, memory_id: int, **kwargs) -> bool:
+            for r in rows_store:
+                if r["memory_id"] == memory_id:
+                    for k, v in kwargs.items():
+                        if v is not None:
+                            r[k] = v
+                    return True
+            return False
+
+        async def delete_memory(self, memory_id: int) -> bool:
+            for idx, r in enumerate(rows_store):
+                if r["memory_id"] == memory_id:
+                    rows_store.pop(idx)
+                    return True
+            return False
+
+        async def cleanup_expired_memories(self) -> None:
+            consolidated_calls.append("cleanup")
+
+        async def consolidate_memories(self, **kwargs) -> None:
+            consolidated_calls.append(("consolidate", kwargs))
+
+    monkeypatch.setattr(mem_svc, "_require_db", lambda: FakeDB())
+    monkeypatch.setattr(mem_svc, "_get_memory_system", lambda: FakeMemorySystem())
+
+    _, cli, headers = _make_builtin_panel()
+    with cli:
+        # 1. 游标分页：5 条记录，limit=2 -> 第一页 [5,4], next_cursor="4"；第二页 [3,2], next_cursor="2"
+        p1 = cli.get("/api/v1/ext/memory?limit=2", headers=headers)
+        assert p1.status_code == 200
+        b1 = p1.json()
+        assert [x["memory_id"] for x in b1["data"]] == [5, 4]
+        assert b1["meta"]["page"]["next_cursor"] == "4"
+
+        p2 = cli.get("/api/v1/ext/memory?limit=2&cursor=4", headers=headers)
+        b2 = p2.json()
+        assert [x["memory_id"] for x in b2["data"]] == [3, 2]
+        assert b2["meta"]["page"]["next_cursor"] == "2"
+
+        p3 = cli.get("/api/v1/ext/memory?limit=2&cursor=2", headers=headers)
+        b3 = p3.json()
+        assert [x["memory_id"] for x in b3["data"]] == [1]
+        assert b3["meta"]["page"]["next_cursor"] is None
+
+        # 2. 更新、单删、批删
+        up = cli.put(
+            "/api/v1/ext/memory/5",
+            headers=headers,
+            json={"event": "已修改记忆", "category": "knowledge", "importance": 9},
+        )
+        assert up.status_code == 200
+        assert next(r for r in rows_store if r["memory_id"] == 5)["event"] == "已修改记忆"
+
+        bad_cat = cli.put("/api/v1/ext/memory/5", headers=headers, json={"category": "invalid_cat"})
+        assert bad_cat.status_code == 400
+
+        d1 = cli.delete("/api/v1/ext/memory/1", headers=headers)
+        assert d1.status_code == 200
+        assert cli.delete("/api/v1/ext/memory/999", headers=headers).status_code == 404
+
+        bd = cli.post("/api/v1/ext/memory/batch-delete", headers=headers, json={"ids": [2, 3]})
+        assert bd.status_code == 200 and bd.json()["data"]["deleted"] == 2
+
+        # 3. 记忆整理后台 Job：202 + GET /api/v1/jobs/{id} 可查到 succeeded
+        job_res = cli.post(
+            "/api/v1/ext/memory/consolidate",
+            headers=headers,
+            json={"cleanup_expired": True, "recent_days": 14, "threshold": 0.2},
+        )
+        assert job_res.status_code == 202
+        job_id = job_res.json()["data"]["id"]
+
+        for _ in range(30):
+            jr = cli.get(f"/api/v1/jobs/{job_id}", headers=headers).json()["data"]
+            if jr["status"] in ("succeeded", "failed"):
+                break
+            time.sleep(0.02)
+        assert jr["status"] == "succeeded"
+        assert consolidated_calls[0] == "cleanup"
+        assert consolidated_calls[1][0] == "consolidate"
+        assert consolidated_calls[1][1]["recent_days"] == 14
+
+
+def test_m7_4_data_cursor_pages_and_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from atribot.core.command.command_parsing import Command
+    from atribot.web_panel_v2.builtin.data import service as data_svc
+
+    groups = [{"group_id": 100 + i, "group_name": f"测试群{i}"} for i in range(1, 5)]
+    users = [
+        {"user_id": 10001, "nickname": "RootUser", "last_updated": "2026-12-31 12:00:00", "permission_type": "administrator"},
+        {"user_id": 10002, "nickname": "Alice", "last_updated": "2026-12-31 11:00:00", "permission_type": None},
+        {"user_id": 10003, "nickname": "Bob", "last_updated": "2026-12-31 10:00:00", "permission_type": "blacklist"},
+    ]
+    messages = [
+        {
+            "sole_id": i,
+            "message_id": 900 + i,
+            "user_id": 10002,
+            "group_id": 101,
+            "time": 1700000000 + i,
+            "message_content": f"hello {i}",
+            "nickname": "Alice",
+        }
+        for i in range(1, 5)
+    ]
+
+    class FakeDB:
+        async def execute_SQL(self, sql: str, args=()):
+            limit = int(args[-1])
+            if "FROM user_group" in sql:
+                data = list(groups)
+                if "group_id >" in sql:
+                    data = [g for g in data if g["group_id"] > int(args[0])]
+                return data[:limit]
+            if "FROM users u" in sql:
+                data = list(users)
+                if "u.user_id >" in sql:
+                    data = [u for u in data if u["user_id"] > int(args[0])]
+                return data[:limit]
+            if "FROM message m" in sql:
+                data = sorted(messages, key=lambda m: m["sole_id"], reverse=True)
+                if "m.sole_id <" in sql:
+                    data = [m for m in data if m["sole_id"] < int(args[0])]
+                return data[:limit]
+            return []
+
+    monkeypatch.setattr(data_svc, "_require_db", lambda: FakeDB())
+    monkeypatch.setattr(data_svc, "_get_config", lambda: SimpleNamespace(_raw_config={"root_user_id": 10001}))
+
+    async def _dummy_handler(message_data, arg1: str = "x") -> None:
+        return None
+
+    fake_cmd_sys = SimpleNamespace(
+        command_registry={
+            "help": Command(name="help", handler=_dummy_handler, description="查看帮助", aliases=["h"], authority_level=1),
+            "reload": Command(name="reload", handler=_dummy_handler, description="热重载命令", authority_level=3),
+            "ban": Command(name="ban", handler=_dummy_handler, description="群禁言", authority_level=2),
+        }
+    )
+    from atribot.core.command.command_parsing import CommandSystem
+    from atribot.core.service_container import container
+
+    orig_get_by_type = container.get_by_type
+
+    def _patched_get_by_type(cls):
+        if cls is CommandSystem:
+            return fake_cmd_sys
+        return orig_get_by_type(cls)
+
+    monkeypatch.setattr(container, "get_by_type", _patched_get_by_type)
+
+    _, cli, headers = _make_builtin_panel()
+    with cli:
+        g1 = cli.get("/api/v1/ext/data/groups?limit=2", headers=headers).json()
+        assert [x["group_id"] for x in g1["data"]] == [101, 102]
+        assert g1["meta"]["page"]["next_cursor"] == "102"
+        g2 = cli.get("/api/v1/ext/data/groups?limit=2&cursor=102", headers=headers).json()
+        assert [x["group_id"] for x in g2["data"]] == [103, 104]
+        assert g2["meta"]["page"]["next_cursor"] is None
+
+        u1 = cli.get("/api/v1/ext/data/users?limit=2", headers=headers).json()
+        assert u1["data"][0]["is_root"] is True
+        assert u1["data"][1]["is_root"] is False
+        assert u1["meta"]["page"]["next_cursor"] == "10002"
+
+        m1 = cli.get("/api/v1/ext/data/messages?limit=2", headers=headers).json()
+        assert [x["sole_id"] for x in m1["data"]] == [4, 3]
+        assert m1["meta"]["page"]["next_cursor"] == "3"
+
+        c1 = cli.get("/api/v1/ext/data/commands?limit=2", headers=headers).json()
+        assert [x["name"] for x in c1["data"]] == ["ban", "help"]
+        assert c1["meta"]["page"]["next_cursor"] == "help"
+        c2 = cli.get("/api/v1/ext/data/commands?limit=2&cursor=help", headers=headers).json()
+        assert [x["name"] for x in c2["data"]] == ["reload"]
+        assert c2["meta"]["page"]["next_cursor"] is None
+
+
+def test_m7_5_logs_files_history_and_redaction(tmp_path) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    sample = "\n".join(
+        [
+            "12-31 10:00:01 [INFO] atri-bot.Core | 系统启动正常",
+            "12-31 10:00:02 [WARNING] atri-bot.HTTP | Authorization: Bearer super-secret-token-value",
+            "12-31 10:00:03 [ERROR] atri-bot.DB | 查询异常",
+            "Traceback (most recent call last):",
+            "  ValueError: bad query",
+            "12-31 10:00:04 [INFO] atri-bot.Chat | 收到群聊消息",
+        ]
+    )
+    (log_dir / "atri_log_").write_text(sample, encoding="utf-8")
+
+    st, cli, headers = _make_builtin_panel()
+    with cli:
+        rec = st.extensions.get("logs")
+        assert rec is not None and rec.context is not None
+        rec.context.data["log_dir"] = log_dir
+
+        files_res = cli.get("/api/v1/ext/logs/files", headers=headers)
+        assert files_res.status_code == 200
+        files = files_res.json()["data"]["items"]
+        assert len(files) == 1 and files[0]["name"] == "atri_log_" and files[0]["is_current"] is True
+
+        # 分页读取最近 2 条 -> 应拿到 seq 3 (ERROR 含合并堆栈) 和 seq 4 (INFO)，且 next_cursor="3"
+        h1 = cli.get("/api/v1/ext/logs/history?file=atri_log_&limit=2", headers=headers)
+        assert h1.status_code == 200
+        b1 = h1.json()
+        assert len(b1["data"]) == 2
+        assert b1["data"][0]["level"] == "ERROR"
+        assert "ValueError: bad query" in b1["data"][0]["message"]
+        assert b1["meta"]["page"]["next_cursor"] == "3"
+
+        # 向前翻页 cursor=3 -> 拿到 seq 1 与 seq 2，且 Bearer 令牌已被脱敏
+        h2 = cli.get("/api/v1/ext/logs/history?file=atri_log_&limit=2&cursor=3", headers=headers)
+        b2 = h2.json()
+        assert len(b2["data"]) == 2
+        assert "super-secret-token-value" not in b2["data"][1]["message"]
+        assert b2["meta"]["page"]["next_cursor"] is None
+
+        # 级别过滤与路径穿越拦截
+        err_only = cli.get("/api/v1/ext/logs/history?file=atri_log_&level=ERROR", headers=headers).json()
+        assert len(err_only["data"]) == 1 and err_only["data"][0]["level"] == "ERROR"
+
+        bad = cli.get("/api/v1/ext/logs/history?file=../pyproject.toml", headers=headers)
+        assert bad.status_code == 400
+
+
