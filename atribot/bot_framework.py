@@ -106,6 +106,8 @@ class BotFramework:
         """平台管理器实例"""
         self._admin_server: uvicorn.Server | None = None
         """管理面板的 uvicorn 服务器，关闭时用于通知其平滑退出"""
+        self._admin_v2: Any = None
+        """web_panel.v2 开启时的新面板（PanelServer）"""
 
     @classmethod
     async def create(cls):
@@ -237,6 +239,22 @@ class BotFramework:
             self.log.info("管理面板已在配置中禁用（web_panel.enable = false），跳过启动")
             return
 
+        admin_host, admin_port = self._admin_panel_address()
+        sock = try_bind_port(admin_host, admin_port)
+        if sock is None:
+            self.log.warning(
+                f"管理面板端口 {admin_host}:{admin_port} 已被占用，本次跳过管理面板启动，"
+                f"不影响机器人运行（请检查是否已有实例在运行，或修改 config 中 web_panel.port）"
+            )
+            return
+
+        if self.config.web_panel.v2:
+            from atribot.web_panel_v2.server import PanelServer
+
+            self._admin_v2 = PanelServer(admin_host, admin_port)
+            await self._admin_v2.start(sock)
+            return
+
         from atribot.web_panel.panel_router import (
             _ensure_log_handler,
             install_security_headers,
@@ -256,22 +274,6 @@ class BotFramework:
             """访问根路径时重定向到管理面板"""
             return RedirectResponse(url="/admin/")
 
-        admin_host: str = os.environ.get("ATRI_WEB_PANEL_HOST") or self.config.web_panel.host
-        raw_port = os.environ.get("ATRI_WEB_PANEL_PORT") or self.config.web_panel.port
-        try:
-            admin_port = int(raw_port)
-        except (TypeError, ValueError):
-            self.log.warning(f"管理面板端口配置无效（{raw_port!r}），已回退到默认端口 5125")
-            admin_port = 5125
-
-        sock = try_bind_port(admin_host, admin_port)
-        if sock is None:
-            self.log.warning(
-                f"管理面板端口 {admin_host}:{admin_port} 已被占用，本次跳过管理面板启动，"
-                f"不影响机器人运行（请检查是否已有实例在运行，或修改 config 中 web_panel.port）"
-            )
-            return
-
         cfg = uvicorn.Config(
             admin_app,
             host=admin_host,
@@ -286,6 +288,16 @@ class BotFramework:
         self.log.info(f"管理面板已就绪: http://{admin_host}:{admin_port}/admin/")
         # 传入预绑定的 socket：绕开 uvicorn 绑定失败时内部 sys.exit 拖垮整个进程的分支
         await server.serve(sockets=[sock])
+
+    def _admin_panel_address(self) -> tuple[str, int]:
+        """面板监听地址：环境变量 > config.web_panel > 默认 5125"""
+        admin_host: str = os.environ.get("ATRI_WEB_PANEL_HOST") or self.config.web_panel.host
+        raw_port = os.environ.get("ATRI_WEB_PANEL_PORT") or self.config.web_panel.port
+        try:
+            return admin_host, int(raw_port)
+        except (TypeError, ValueError):
+            self.log.warning(f"管理面板端口配置无效（{raw_port!r}），已回退到默认端口 5125")
+            return admin_host, 5125
 
     def create_background_task(self, coro: Awaitable[Any], *, name: str | None = None) -> asyncio.Task[Any]:
         """创建受控后台任务"""
@@ -357,11 +369,17 @@ class BotFramework:
 
     async def _stop_admin_panel(self) -> None:
         """通知管理面板平滑退出"""
-        server = self._admin_server
-        if server is None or server.should_exit:
-            return
+        v2 = self._admin_v2
+        if v2 is not None:
+            if not v2.running:
+                return
+            v2.stop()
+        else:
+            server = self._admin_server
+            if server is None or server.should_exit:
+                return
+            server.should_exit = True
 
-        server.should_exit = True
         panel_task = next(
             (t for t in self._background_tasks if t.get_name() == "BotFramework.admin_panel"),
             None,
@@ -375,6 +393,8 @@ class BotFramework:
             # 强制退出标记：确保 panel_task 随后被取消时 uvicorn 能立即停下
             if self._admin_server is not None:
                 self._admin_server.force_exit = True
+            if self._admin_v2 is not None:
+                self._admin_v2.stop(force=True)
 
     async def _cancel_background_tasks(self) -> None:
         """取消并等待所有受控后台任务"""

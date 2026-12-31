@@ -283,6 +283,8 @@ class WebPanelConfig:
     """是否硬性拒绝弱主令牌登录"""
     db_console_readonly: bool = False
     """SQL 控制台是否只允许查询语句"""
+    v2: bool = False
+    """启用重写中的新面板（atribot/web_panel_v2，替换旧面板、同端口）"""
 
 
 @dataclass(slots=True)

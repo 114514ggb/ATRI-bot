@@ -1,0 +1,44 @@
+"""统一响应格式：成功 ``{"data", "meta"}``，失败见 errors.py"""
+
+from __future__ import annotations
+
+from contextvars import ContextVar
+from typing import Any, Generic, List, Optional, TypeVar
+
+from pydantic import BaseModel
+
+request_id_var: ContextVar[str] = ContextVar("panel_request_id", default="")
+"""当前请求的 request_id，由 RequestIdMiddleware 写入"""
+
+T = TypeVar("T")
+
+MAX_PAGE_LIMIT = 200
+
+
+class Page(BaseModel, Generic[T]):
+    """游标分页结果：``next_cursor`` 为 None 表示没有下一页"""
+
+    items: List[T]
+    next_cursor: Optional[str] = None
+    limit: int
+
+
+def clamp_limit(limit: int, default: int = 50) -> int:
+    if limit <= 0:
+        return default
+    return min(limit, MAX_PAGE_LIMIT)
+
+
+def build_meta(extra: Optional[dict] = None) -> dict:
+    meta = {"request_id": request_id_var.get()}
+    if extra:
+        meta.update(extra)
+    return meta
+
+
+def ok(data: Any = None, meta: Optional[dict] = None) -> dict:
+    """成功响应体；传入 Page 时自动把分页信息放进 ``meta.page``"""
+    if isinstance(data, Page):
+        page_meta = {"next_cursor": data.next_cursor, "limit": data.limit}
+        return {"data": data.items, "meta": build_meta({**(meta or {}), "page": page_meta})}
+    return {"data": data, "meta": build_meta(meta)}
