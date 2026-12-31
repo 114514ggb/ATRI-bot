@@ -301,3 +301,160 @@ def test_warn_if_exposed(host: str, warned: bool, caplog: pytest.LogCaptureFixtu
     with caplog.at_level(logging.WARNING, logger="atri-bot.WebPanel"):
         assert warn_if_exposed(host) is warned
     assert ("HTTPS" in caplog.text) is warned
+
+
+# --- M3 WebSocket 通道 ----------------------------------------------------
+
+import asyncio  # noqa: E402
+
+from starlette.websockets import WebSocketDisconnect  # noqa: E402
+
+from atribot.web_panel_v2.core.jobs import JobManager  # noqa: E402
+from atribot.web_panel_v2.core.logs import StreamLogHandler  # noqa: E402
+from atribot.web_panel_v2.core.stream import StreamHub  # noqa: E402
+
+
+def ws_protocols(client: TestClient) -> list:
+    return ["atri.v1", "bearer." + login(client).json()["data"]["token"]]
+
+
+def test_ws_rejects_without_token(client: TestClient) -> None:
+    with client.websocket_connect("/api/v1/stream", subprotocols=["atri.v1"]) as ws:
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+    assert exc.value.code == 4401
+
+
+def test_ws_rejects_bad_token(client: TestClient) -> None:
+    with client.websocket_connect("/api/v1/stream", subprotocols=["atri.v1", "bearer.nope"]) as ws:
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+    assert exc.value.code == 4401
+
+
+def test_ws_connects_with_session(client: TestClient) -> None:
+    with client.websocket_connect("/api/v1/stream", subprotocols=ws_protocols(client)) as ws:
+        assert ws.accepted_subprotocol == "atri.v1"
+        assert ws.receive_json()["type"] == "ready"
+
+
+def test_ws_expired_session_closed_4401(client: TestClient, state: PanelState, clock: FakeClock) -> None:
+    state.ws_revalidate_interval = 0.05
+    with client.websocket_connect("/api/v1/stream", subprotocols=ws_protocols(client)) as ws:
+        assert ws.receive_json()["type"] == "ready"
+        clock.now += 5 * 3600
+        with pytest.raises(WebSocketDisconnect) as exc:
+            while True:
+                ws.receive_json()
+    assert exc.value.code == 4401
+
+
+def test_ws_heartbeat_ping(client: TestClient, state: PanelState) -> None:
+    state.ws_revalidate_interval = 0.05
+    with client.websocket_connect("/api/v1/stream", subprotocols=ws_protocols(client)) as ws:
+        ws.receive_json()
+        assert ws.receive_json()["type"] == "ping"
+
+
+def test_ws_subscribe_receives_only_subscribed(client: TestClient, state: PanelState) -> None:
+    with client.websocket_connect("/api/v1/stream", subprotocols=ws_protocols(client)) as ws:
+        ws.receive_json()
+        ws.send_json({"op": "subscribe", "topic": "chat.s1"})
+        assert ws.receive_json() == {"type": "subscribed", "topic": "chat.s1"}
+        ws.portal.call(state.hub.publish, "chat.s2", {"n": 0})
+        ws.portal.call(state.hub.publish, "chat.s1", {"n": 1})
+        assert ws.receive_json() == {"type": "event", "topic": "chat.s1", "data": {"n": 1}}
+        ws.send_json({"op": "unsubscribe", "topic": "chat.s1"})
+        assert ws.receive_json()["type"] == "unsubscribed"
+
+
+def test_ws_bad_messages(client: TestClient) -> None:
+    with client.websocket_connect("/api/v1/stream", subprotocols=ws_protocols(client)) as ws:
+        ws.receive_json()
+        ws.send_text("not json")
+        assert ws.receive_json()["code"] == "stream.bad_json"
+        ws.send_json({"op": "subscribe", "topic": "../x"})
+        assert ws.receive_json()["code"] == "stream.bad_topic"
+        ws.send_json({"op": "dance"})
+        assert ws.receive_json()["code"] == "stream.unknown_op"
+
+
+def test_log_handler_snapshot_and_publish(caplog: pytest.LogCaptureFixture) -> None:
+    hub = StreamHub()
+    handler = StreamLogHandler(hub, history_size=2)
+    logger = logging.getLogger("atri-bot.TestStream")
+    logger.addHandler(handler)
+    try:
+        for i in range(3):
+            logger.warning("line %d token=%s", i, "s3cr3t")
+    finally:
+        logger.removeHandler(handler)
+    history = hub.snapshot("logs")
+    assert [item["message"] for item in history] == ["line 1 token=***", "line 2 token=***"]
+    assert history[-1]["seq"] == 3
+
+
+def test_ws_logs_topic_snapshot(client: TestClient, state: PanelState) -> None:
+    handler = StreamLogHandler(state.hub)
+    logger = logging.getLogger("atri-bot.TestStream")
+    logger.addHandler(handler)
+    try:
+        logger.warning("hello panel")
+        with client.websocket_connect("/api/v1/stream", subprotocols=ws_protocols(client)) as ws:
+            ws.receive_json()
+            ws.send_json({"op": "subscribe", "topic": "logs"})
+            ws.receive_json()
+            snap = ws.receive_json()
+            assert snap["type"] == "snapshot"
+            assert snap["data"][-1]["message"] == "hello panel"
+    finally:
+        logger.removeHandler(handler)
+
+
+# --- M3.5 后台任务 --------------------------------------------------------
+
+
+def test_job_manager_lifecycle() -> None:
+    async def run() -> None:
+        manager = JobManager(StreamHub())
+
+        async def work(ctx) -> int:
+            ctx.progress(0.5, "half")
+            return 42
+
+        async def bad(ctx) -> None:
+            raise ValueError("bad input")
+
+        good = manager.submit("demo", work)
+        failed = manager.submit("demo", bad)
+        await asyncio.sleep(0.01)
+        assert good.status == "succeeded" and good.result == 42 and good.progress == 1.0
+        assert failed.status == "failed" and failed.error == "bad input"
+
+        async def slow(ctx) -> None:
+            await asyncio.sleep(10)
+
+        pending = manager.submit("slow", slow)
+        await asyncio.sleep(0)
+        assert manager.cancel(pending.id)
+        await asyncio.sleep(0.01)
+        assert pending.status == "cancelled"
+
+    asyncio.run(run())
+
+
+def test_jobs_api(client: TestClient, state: PanelState) -> None:
+    headers = auth_header(client)
+
+    async def work(ctx) -> str:
+        return "done"
+
+    with client:  # 进入后 client.portal 可用，lifespan 也会执行
+        job = client.portal.call(state.jobs.submit, "demo", work)
+        client.portal.call(asyncio.sleep, 0.01)
+        resp = client.get(f"/api/v1/jobs/{job.id}", headers=headers)
+        assert resp.status_code == 200
+    assert resp.json()["data"]["status"] == "succeeded"
+    assert resp.json()["data"]["result"] == "done"
+    assert client.get("/api/v1/jobs/missing", headers=headers).json()["error"]["code"] == "jobs.not_found"
+    assert client.get(f"/api/v1/jobs/{job.id}").status_code == 401

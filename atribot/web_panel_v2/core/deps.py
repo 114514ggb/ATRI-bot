@@ -10,13 +10,18 @@ import hashlib
 import hmac
 import os
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar
 
 from fastapi import Request
+from starlette.requests import HTTPConnection
 
 from .errors import ApiError
 from .security.login_guard import LoginGuard
 from .security.sessions import SessionStore
+from .stream import StreamHub
+
+if TYPE_CHECKING:
+    from .jobs import JobManager
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -56,7 +61,16 @@ class PanelState:
     ttl_hours_provider: Callable[[], float] = _config_ttl_hours
     fail_delay: float = 1.0
     """登录失败后的固定延迟（秒），拖慢逐个尝试"""
+    hub: StreamHub = field(default_factory=StreamHub)
+    ws_revalidate_interval: float = 30.0
+    """WS 会话复验与心跳间隔（秒）"""
+    jobs: "JobManager" = field(init=False)
     _master_digest: Optional[str] = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        from .jobs import JobManager
+
+        self.jobs = JobManager(self.hub)
 
     def master_token(self) -> Optional[str]:
         token = self.token_provider() or None
@@ -98,8 +112,11 @@ def bearer_token(request: Request) -> str:
     return value.strip() if scheme.lower() == "bearer" else ""
 
 
-async def require_session(request: Request) -> None:
+async def require_session(request: HTTPConnection) -> None:
     """全局依赖：未标记 public 的端点必须带有效会话密钥"""
+    # WebSocket 在握手后自行鉴权（见 ws.py），这里只管 HTTP
+    if request.scope["type"] != "http":
+        return
     endpoint = request.scope.get("endpoint")
     if getattr(endpoint, "__panel_public__", False):
         return
