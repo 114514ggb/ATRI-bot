@@ -1730,6 +1730,7 @@ def test_v2_enabled_by_default_and_admin_redirect() -> None:
             "sandbox",
             "terminal",
             "database",
+            "chat",
             "system",
         }
         assert expected.issubset(loaded_ids)
@@ -2004,5 +2005,421 @@ def test_m7_9_10_11_12_14_tools_database_terminal_system(
         assert sys_info["account"]["name"] == "ATRI"
         sys_stop = cli.post("/api/v1/ext/system/stop", headers=headers)
         assert sys_stop.status_code == 200 and stopped_called == [True]
+
+
+# --- M7.13a–f 内置 AI 聊天扩展（会话 CRUD、chat.<id> 流推送、附件安全上传与后台通知回流） ---
+
+
+def test_m7_13a_chat_sessions_crud_and_static_entry(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from types import SimpleNamespace
+    from atribot.web_panel_v2.core import config_io
+    from atribot.web_panel_v2.services import chat_service
+
+    # 隔离会话表与配置
+    monkeypatch.setattr(chat_service.registry, "sessions", {})
+    db_rows: dict[int, dict] = {}
+
+    class FakeChatDB:
+        async def execute_SQL(self, sql: str, args=()):
+            if "SELECT user_id FROM chat_context" in sql:
+                return [{"user_id": k} for k in sorted(db_rows)]
+            if "SELECT user_id, play_role" in sql:
+                return [
+                    {
+                        "user_id": k,
+                        "play_role": v["play_role"],
+                        "total_tokens": v["total_tokens"],
+                        "last_updated": "2027-01-01 00:00:00",
+                        "context_data": v["context_data"],
+                    }
+                    for k, v in sorted(db_rows.items())
+                ]
+            if "SELECT context_data, play_role" in sql:
+                sid = int(args[0])
+                return [db_rows[sid]] if sid in db_rows else []
+            if "INSERT INTO chat_context" in sql:
+                sid = int(args[0])
+                db_rows[sid] = {
+                    "context_data": json.loads(args[1]),
+                    "total_tokens": int(args[2]),
+                    "play_role": args[3],
+                    "last_updated": "2027-01-01 00:00:00",
+                }
+                return []
+            if "DELETE FROM chat_context" in sql:
+                db_rows.pop(int(args[0]), None)
+                return []
+            return []
+
+    monkeypatch.setattr(chat_service, "_db", lambda: FakeChatDB())
+
+    personas_dir = tmp_path / "personas"
+    personas_dir.mkdir()
+    (personas_dir / "atri.txt").write_text("我是高性能的亚托莉", encoding="utf-8")
+
+    cfg_path = tmp_path / "config.json"
+    raw_cfg = {
+        "model": {"connect": {"supplier": "mock_sup", "model_name": "mock-gpt"}, "chat_parameter": {"temperature": 0.5}},
+        "ai_chat": {"playRole": "atri"},
+        "tool_presets": {"webui": ["web_search"]},
+    }
+    cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+    fake_cfg = SimpleNamespace(
+        config_file_path=cfg_path,
+        file_path=SimpleNamespace(
+            project_root=tmp_path,
+            chat_manager=personas_dir,
+            supplier_config_path=tmp_path / "supplier.json",
+        ),
+        model=SimpleNamespace(chat_parameter={"temperature": 0.5}),
+        _raw_config=raw_cfg,
+        reload_section=lambda k: None,
+    )
+    monkeypatch.setattr(chat_service, "_try_get_config", lambda: fake_cfg)
+    monkeypatch.setattr(config_io, "get_config", lambda: fake_cfg)
+
+    st, cli, headers = _make_builtin_panel()
+    with cli:
+        # 1) 前端静态入口与 CSS 可正常加载
+        rec = st.extensions.get("chat")
+        assert rec is not None and rec.asset_version
+        js_res = cli.get(f"/static/ext/chat/{rec.asset_version}/index.js")
+        css_res = cli.get(f"/static/ext/chat/{rec.asset_version}/style.css")
+        assert js_res.status_code == 200 and "setSafeHtml" in js_res.text
+        assert css_res.status_code == 200 and ".atri-chat-root" in css_res.text
+
+        # 2) 启动信息与 webui 工具预设更新
+        info = cli.get("/api/v1/ext/chat/info", headers=headers).json()["data"]
+        assert info["defaults"]["supplier"] == "mock_sup"
+        assert info["defaults"]["persona"] == "atri"
+        assert any(p["key"] == "atri" and p["is_default"] for p in info["personas"])
+
+        bad_tools = cli.put(
+            "/api/v1/ext/chat/tools",
+            headers=headers,
+            json={"tools": ["web_search"], "deferred": ["run_command"]},
+        )
+        assert bad_tools.status_code == 400
+
+        ok_tools = cli.put(
+            "/api/v1/ext/chat/tools",
+            headers=headers,
+            json={"tools": ["web_search", "tool_search"], "deferred": ["run_command"]},
+        )
+        assert ok_tools.status_code == 200
+        assert ok_tools.json()["data"]["deferred"] == ["run_command"]
+
+        # 3) 会话创建（最小空闲 ID 分配）、读取、列表、删除与 ID 复用
+        s1 = cli.post("/api/v1/ext/chat/sessions", headers=headers, json={"persona_key": "atri"}).json()["data"]
+        s2 = cli.post("/api/v1/ext/chat/sessions", headers=headers, json={"persona_key": "none"}).json()["data"]
+        assert s1["id"] == 1 and s2["id"] == 2
+
+        ov = cli.get("/api/v1/ext/chat/sessions", headers=headers).json()["data"]["items"]
+        assert [x["id"] for x in ov] == [1, 2]
+
+        del_res = cli.delete("/api/v1/ext/chat/sessions/1", headers=headers)
+        assert del_res.status_code == 200 and del_res.json()["data"]["deleted"] == 1
+        assert cli.get("/api/v1/ext/chat/sessions/1", headers=headers).status_code == 404
+
+        # 再次新建应复用刚释放的最小空闲 ID = 1
+        s3 = cli.post("/api/v1/ext/chat/sessions", headers=headers).json()["data"]
+        assert s3["id"] == 1
+
+        # 模拟仅落库未在内存的会话自动恢复
+        db_rows[5] = {
+            "context_data": [
+                {"role": "user", "content": "你好亚托莉"},
+                {"role": "assistant", "content": "你好呀主人！"},
+            ],
+            "total_tokens": 42,
+            "play_role": "atri",
+            "last_updated": "2027-01-01 00:00:00",
+        }
+        restored = cli.get("/api/v1/ext/chat/sessions/5", headers=headers).json()["data"]
+        assert restored["id"] == 5 and restored["title"] == "你好亚托莉"
+        assert len(restored["items"]) == 2
+
+
+def test_m7_13b_chat_stream_topic_edit_and_stop(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from atribot.web_panel_v2.services import chat_service
+
+    monkeypatch.setattr(chat_service.registry, "sessions", {})
+    monkeypatch.setattr(
+        chat_service,
+        "get_supplier_manager",
+        lambda: SimpleNamespace(connections={"mock": SimpleNamespace(model_dict={"m1": {}})}),
+    )
+
+    class _FakeEvent:
+        def __init__(self, d: dict) -> None:
+            self._d = d
+
+        def to_dict(self) -> dict:
+            return dict(self._d)
+
+    slow_mode = {"enabled": False}
+
+    class _FakeRunner:
+        def __init__(self, session) -> None:
+            self.session = session
+
+        async def run(self, max_turns: int = 20):
+            if slow_mode["enabled"]:
+                yield _FakeEvent({"event_type": "TEXT_DELTA", "step_index": 0, "delta": "正在长考"})
+                await asyncio.sleep(5.0)
+                return
+            last_user = self.session.context.messages[-1].content
+            yield _FakeEvent({"event_type": "REASONING_DELTA", "step_index": 0, "delta": "先想一下"})
+            yield _FakeEvent({"event_type": "TEXT_DELTA", "step_index": 0, "delta": f"回复:{last_user}"})
+            yield _FakeEvent(
+                {
+                    "event_type": "STEP_SUMMARY",
+                    "step_index": 0,
+                    "content": f"回复:{last_user}",
+                    "tool_calls": [],
+                    "usage": {"total_tokens": 18},
+                }
+            )
+            yield _FakeEvent(
+                {
+                    "event_type": "RUN_SUMMARY",
+                    "finish_reason": "completed",
+                    "total_content": f"回复:{last_user}",
+                    "total_usage": {"total_tokens": 18},
+                }
+            )
+
+    monkeypatch.setattr(
+        chat_service,
+        "_create_sub_agent_runner",
+        lambda session, supplier, model, kwargs: _FakeRunner(session),
+    )
+
+    _, cli, headers = _make_builtin_panel()
+    token = headers["Authorization"].split(" ", 1)[1]
+
+    with cli:
+        sess = cli.post("/api/v1/ext/chat/sessions", headers=headers).json()["data"]
+        sid = sess["id"]
+
+        with cli.websocket_connect(
+            "/api/v1/stream",
+            subprotocols=["atri.v1", f"bearer.{token}"],
+        ) as ws:
+            assert ws.receive_json()["type"] == "ready"
+            ws.send_json({"op": "subscribe", "topic": f"chat.{sid}"})
+            assert ws.receive_json()["type"] == "subscribed"
+
+            # 空消息校验
+            empty_resp = cli.post(
+                f"/api/v1/ext/chat/sessions/{sid}/messages",
+                headers=headers,
+                json={"text": "   ", "files": []},
+            )
+            assert empty_resp.status_code == 400
+
+            # 发送首轮消息并从 chat.<sid> 主题接收完整流式事件
+            send_resp = cli.post(
+                f"/api/v1/ext/chat/sessions/{sid}/messages",
+                headers=headers,
+                json={
+                    "text": "第一问",
+                    "nonce": "n1",
+                    "settings": {"supplier": "mock", "model": "m1", "persona_key": "none"},
+                },
+            )
+            assert send_resp.status_code == 200
+
+            received: list[dict] = []
+            for _ in range(12):
+                msg = ws.receive_json()
+                if msg.get("type") == "event" and msg.get("topic") == f"chat.{sid}":
+                    received.append(msg["data"])
+                    if msg["data"].get("type") == "done":
+                        break
+
+            types = [x["type"] for x in received]
+            assert "user_message" in types
+            assert "event" in types
+            assert types[-1] == "done"
+            text_deltas = [
+                x["event"]["delta"]
+                for x in received
+                if x["type"] == "event" and x["event"].get("event_type") == "TEXT_DELTA"
+            ]
+            assert "".join(text_deltas) == "回复:第一问"
+
+            # 编辑回退并重发 (resend=True)
+            edit_resp = cli.post(
+                f"/api/v1/ext/chat/sessions/{sid}/edit",
+                headers=headers,
+                json={
+                    "um_index": 0,
+                    "text": "改后第一问",
+                    "resend": True,
+                    "settings": {"supplier": "mock", "model": "m1", "persona_key": "none"},
+                },
+            )
+            assert edit_resp.status_code == 200 and edit_resp.json()["data"]["regenerating"] is True
+
+            regen_events: list[dict] = []
+            for _ in range(15):
+                msg = ws.receive_json()
+                if msg.get("type") == "event" and msg.get("topic") == f"chat.{sid}":
+                    regen_events.append(msg["data"])
+                    if msg["data"].get("type") == "done":
+                        break
+            assert any(x.get("type") == "history" for x in regen_events)
+            detail = cli.get(f"/api/v1/ext/chat/sessions/{sid}", headers=headers).json()["data"]
+            assert detail["items"][0]["text"] == "改后第一问"
+            assert detail["items"][1]["text"] == "回复:改后第一问"
+
+            # 慢生成期间并发发送应返 409，调用 /stop 应优雅中断并以 stopped 收尾
+            slow_mode["enabled"] = True
+            s_slow = cli.post(
+                f"/api/v1/ext/chat/sessions/{sid}/messages",
+                headers=headers,
+                json={
+                    "text": "慢请求",
+                    "settings": {"supplier": "mock", "model": "m1", "persona_key": "none"},
+                },
+            )
+            assert s_slow.status_code == 200
+
+            # 等收到第一帧输出确保任务已在跑
+            for _ in range(10):
+                msg = ws.receive_json()
+                if (
+                    msg.get("type") == "event"
+                    and msg["data"].get("type") == "event"
+                    and msg["data"]["event"].get("event_type") == "TEXT_DELTA"
+                ):
+                    break
+
+            busy_resp = cli.post(
+                f"/api/v1/ext/chat/sessions/{sid}/messages",
+                headers=headers,
+                json={"text": "抢发", "settings": {"supplier": "mock", "model": "m1"}},
+            )
+            assert busy_resp.status_code == 409
+
+            stop_resp = cli.post(f"/api/v1/ext/chat/sessions/{sid}/stop", headers=headers)
+            assert stop_resp.status_code == 200 and stop_resp.json()["data"]["stopping"] is True
+
+            stop_done = None
+            for _ in range(12):
+                msg = ws.receive_json()
+                if msg.get("type") == "event" and msg["data"].get("type") == "done":
+                    stop_done = msg["data"]
+                    break
+            assert stop_done is not None and stop_done["finish_reason"] == "stopped"
+
+
+def test_m7_13c_chat_attachments_upload_limits_and_sanitization(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from atribot.web_panel_v2.services import chat_service
+
+    upload_folder = tmp_path / "uploads"
+    chat_service.set_upload_dir_override(upload_folder)
+    monkeypatch.setattr(chat_service, "_attachments", {})
+
+    try:
+        _, cli, headers = _make_builtin_panel()
+        with cli:
+            # 1) 正常上传 PNG，校验随机文件名落盘、路径穿越净化与受鉴权下载
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+            up = cli.post(
+                "/api/v1/ext/chat/attachments",
+                headers=headers,
+                files={"file": ("../../evil_name.png", png_bytes, "image/png")},
+            )
+            assert up.status_code == 200
+            f_brief = up.json()["data"]["file"]
+            assert f_brief["name"] == "evil_name.png"
+            assert f_brief["kind"] == "image"
+            assert f_brief["mime"] == "image/png"
+
+            saved_files = list(upload_folder.iterdir())
+            assert len(saved_files) == 1
+            assert saved_files[0].name == f"{f_brief['id']}.png"
+            assert "evil_name" not in saved_files[0].name
+
+            # 未带 Bearer 访问附件应被 401 拒绝
+            unauth_dl = cli.get(f_brief["url"])
+            assert unauth_dl.status_code == 401
+
+            dl = cli.get(f_brief["url"], headers=headers)
+            assert dl.status_code == 200
+            assert dl.content == png_bytes
+            assert dl.headers["Content-Security-Policy"] == "default-src 'none'"
+
+            # 2) HTML/SVG 伪装成 image/png 上传时，服务端绝不信任客户端 content_type，一律降级为 octet-stream
+            xss_up = cli.post(
+                "/api/v1/ext/chat/attachments",
+                headers=headers,
+                files={"file": ("payload.html", b"<script>alert(1)</script>", "image/png")},
+            )
+            assert xss_up.status_code == 200
+            assert xss_up.json()["data"]["file"]["mime"] == "application/octet-stream"
+
+            # 3) 超出类别大小上限返回 413
+            monkeypatch.setattr(chat_service, "IMAGE_LIMIT", 32)
+            too_big = cli.post(
+                "/api/v1/ext/chat/attachments",
+                headers=headers,
+                files={"file": ("huge.png", png_bytes, "image/png")},
+            )
+            assert too_big.status_code == 413
+            assert too_big.json()["error"]["code"] == "chat.attachment_too_large"
+    finally:
+        chat_service.set_upload_dir_override(None)
+
+
+@pytest.mark.asyncio
+async def test_m7_13_background_tool_routes_to_v2_chat_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from atribot.LLMchat.MCP.background_tool import BackgroundOrigin, BackgroundTaskCoordinator
+    from atribot.web_panel_v2.services import chat_service
+
+    monkeypatch.setattr(chat_service.registry, "sessions", {})
+    session = chat_service.ChatSession(777)
+    session.last_settings = {"supplier": "mock", "model": "m1"}
+    chat_service.registry.sessions[777] = session
+
+    captured: list[tuple[int, str]] = []
+
+    async def _fake_bg_turn(session, text: str, settings: dict, source: str = "后台任务完成通知") -> bool:
+        captured.append((session.id, text))
+        return True
+
+    monkeypatch.setattr(chat_service, "start_background_notification_turn", _fake_bg_turn)
+
+    ev = chat_service.WebuiMessageEvent(777)
+    origin = BackgroundOrigin.from_message_data(ev)
+    assert origin.session_key == "webui:777"
+    assert origin.webui_generation_id == session.generation_id
+
+    coord = BackgroundTaskCoordinator()
+    try:
+        await coord._deliver_webui_notification(777, "子代理任务已完成", generation_id=session.generation_id)
+        pump = coord._webui_pumps.get(777)
+        if pump is not None:
+            await pump
+        assert captured == [(777, "子代理任务已完成")]
+    finally:
+        await coord.cleanup()
+        chat_service.registry.sessions.pop(777, None)
 
 

@@ -126,6 +126,40 @@ class ConcurrencyLimitExceeded(RuntimeError):
         )
 
 
+def _resolve_webui_chat_engine(session_id: int | None = None) -> Any | None:
+    """解析当前活跃的 WebUI 聊天引擎模块（优先匹配持有该活动会话或已启用 v2 面板的引擎，兼容旧 web_panel）"""
+    v2_engine: Any | None = None
+    v1_engine: Any | None = None
+    try:
+        from atribot.web_panel_v2.services import chat_service as _v2
+
+        v2_engine = _v2
+    except Exception:
+        pass
+    try:
+        from atribot.web_panel.routes import chat_engine as _v1
+
+        v1_engine = _v1
+    except Exception:
+        pass
+
+    if session_id is not None:
+        if v2_engine is not None and v2_engine.registry.get(session_id) is not None:
+            return v2_engine
+        if v1_engine is not None and v1_engine.registry.get(session_id) is not None:
+            return v1_engine
+
+    if v2_engine is not None and getattr(v2_engine, "has_active_hub", lambda: False)():
+        return v2_engine
+    try:
+        cfg = container.get("config")
+        if bool(getattr(getattr(cfg, "web_panel", None), "v2", True)) and v2_engine is not None:
+            return v2_engine
+    except Exception:
+        pass
+    return v2_engine or v1_engine
+
+
 @dataclass(slots=True)
 class BackgroundOrigin:
     """触发后台任务的会话来源快照，用于完成后回流通知"""
@@ -165,11 +199,11 @@ class BackgroundOrigin:
                 webui_gen_id = ""
         if not webui_gen_id and source == "webui" and isinstance(user_id, int) and not isinstance(user_id, bool):
             try:
-                from atribot.web_panel.routes import chat_engine
-
-                live_sess = chat_engine.registry.get(user_id)
-                if live_sess is not None:
-                    webui_gen_id = getattr(live_sess, "generation_id", "") or ""
+                chat_engine = _resolve_webui_chat_engine(user_id)
+                if chat_engine is not None:
+                    live_sess = chat_engine.registry.get(user_id)
+                    if live_sess is not None:
+                        webui_gen_id = getattr(live_sess, "generation_id", "") or ""
             except Exception:
                 pass
 
@@ -822,9 +856,13 @@ class BackgroundTaskCoordinator:
 
     async def _pump_webui_session(self, session_id: int) -> None:
         try:
-            from atribot.web_panel.routes import chat_engine
+            chat_engine = _resolve_webui_chat_engine(session_id)
+            if chat_engine is None:
+                self._webui_pending.pop(session_id, None)
+                return
 
             while items := self._webui_pending.get(session_id):
+                chat_engine = _resolve_webui_chat_engine(session_id) or chat_engine
                 session = chat_engine.registry.get(session_id)
                 if session is None:
                     try:
