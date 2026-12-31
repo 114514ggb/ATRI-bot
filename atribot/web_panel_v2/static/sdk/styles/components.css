@@ -252,3 +252,134 @@ atri-spinner {
 atri-spinner[data-size="sm"] .atri-spinner-ring { width: 14px; height: 14px; border-width: 2px; }
 atri-spinner[data-size="lg"] .atri-spinner-ring { width: 28px; height: 28px; border-width: 3px; }
 .atri-spinner-label { font-size: 13px; }
+
+/* M5.8 atri-table */
+atri-table { display: flex; flex-direction: column; gap: 8px; }
+.atri-table-wrap {
+  position: relative; overflow-x: auto;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+}
+.atri-table-native {
+  width: 100%; border-collapse: collapse; font: var(--font); text-align: left;
+}
+.atri-table-native th, .atri-table-native td {
+  padding: 8px 12px; border-bottom: 1px solid var(--border); vertical-align: middle;
+}
+.atri-table-native tbody tr:last-child td { border-bottom: none; }
+.atri-table-native thead th {
+  background: var(--surface-2); font-weight: 600; font-size: 13px; color: var(--muted);
+  user-select: none; white-space: nowrap;
+}
+.atri-table-native th[data-align="right"], .atri-table-native td[data-align="right"] { text-align: right; }
+.atri-table-native th[data-align="center"], .atri-table-native td[data-align="center"] { text-align: center; }
+.atri-table-native tbody tr:hover { background: color-mix(in srgb, var(--primary) 6%, transparent); }
+.atri-table-native tbody tr.is-selected { background: color-mix(in srgb, var(--primary) 12%, transparent); }
+.atri-table-sel-col { width: 36px; text-align: center !important; }
+.atri-table-sort-btn {
+  border: none; background: transparent; color: inherit; font: inherit; font-weight: 600;
+  cursor: pointer; padding: 0; display: inline-flex; align-items: center; gap: 4px;
+}
+.atri-table-sort-btn:hover, .atri-table-sort-btn.is-sorted { color: var(--primary); }
+.atri-table-empty-cell {
+  text-align: center !important; color: var(--muted); padding: 28px 16px !important;
+}
+.atri-table-loading {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+}
+.atri-table-pager {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  font-size: 12px; color: var(--muted);
+}
+.atri-table-pager-btns { display: flex; gap: 6px; }
+
+/* M5.9 atri-code-editor & atri-json-editor */
+.atri-editor-box {
+  display: flex; position: relative; overflow: hidden;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); font: var(--font-mono);
+}
+.atri-editor-box:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 25%, transparent);
+}
+.atri-editor-host[invalid] .atri-editor-box { border-color: var(--danger); }
+.atri-editor-box.is-disabled { background: var(--surface-2); opacity: .75; }
+.atri-editor-gutter {
+  margin: 0; padding: 8px 8px 8px 10px; min-width: 36px; text-align: right;
+  background: var(--surface-2); border-right: 1px solid var(--border);
+  color: var(--muted); user-select: none; overflow: hidden; font: inherit;
+}
+.atri-editor-area { position: relative; flex: 1; min-width: 0; }
+.atri-editor-highlight, .atri-editor-input {
+  margin: 0; padding: 8px 10px; width: 100%; height: 100%; box-sizing: border-box;
+  font: inherit; line-height: 1.5; tab-size: 2; white-space: pre; overflow: auto;
+  border: none; outline: none;
+}
+.atri-editor-highlight {
+  position: absolute; inset: 0; pointer-events: none; color: var(--text); background: transparent;
+}
+.atri-editor-input {
+  position: relative; display: block; resize: vertical; min-height: inherit;
+  background: transparent; color: transparent; caret-color: var(--text);
+}
+.atri-editor-input::placeholder { color: var(--muted); }
+.atri-tok-key { color: var(--primary); }
+.atri-tok-str { color: var(--success); }
+.atri-tok-num { color: var(--warning); }
+.atri-tok-bool, .atri-tok-kw { color: var(--primary); font-weight: 600; }
+.atri-tok-null, .atri-tok-comment { color: var(--muted); font-style: italic; }
+.atri-editor-status { font-size: 12px; font-family: var(--font-mono); }
+.atri-editor-status.is-ok { color: var(--success); }
+.atri-editor-status.is-err { color: var(--danger); }
+.atri-editor-status.is-muted { color: var(--muted); }
+
+/* M5.10 atri-log-view */
+atri-log-view {
+  display: flex; flex-direction: column; gap: 8px;
+}
+.atri-log-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.atri-log-level { width: auto; min-width: 110px; }
+.atri-log-filter { flex: 1; min-width: 160px; max-width: 320px; }
+.atri-log-count { font-size: 12px; color: var(--muted); margin-left: auto; font-variant-numeric: tabular-nums; }
+.atri-log-viewport {
+  position: relative; height: 320px; overflow: auto;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); font: var(--font-mono);
+}
+.atri-log-viewport:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.atri-log-spacer { width: 1px; pointer-events: none; }
+.atri-log-slice {
+  position: absolute; top: 0; left: 0; right: 0;
+  will-change: transform;
+}
+.atri-log-row {
+  padding: 0 10px; white-space: pre; overflow: hidden; text-overflow: ellipsis;
+  color: var(--text);
+}
+.atri-log-row:hover { background: var(--surface-2); }
+.atri-log-row[data-level="WARNING"], .atri-log-row[data-level="WARN"] { color: var(--warning); }
+.atri-log-row[data-level="ERROR"], .atri-log-row[data-level="CRITICAL"] { color: var(--danger); }
+.atri-log-row[data-level="DEBUG"] { color: var(--muted); }
+
+/* M5.12 & M5.13 atri-form */
+atri-form { display: block; }
+.atri-schema-form { display: flex; flex-direction: column; gap: 14px; }
+.atri-form-fields { display: flex; flex-direction: column; gap: 12px; }
+.atri-form-group {
+  margin: 0; padding: 12px 14px 14px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+}
+.atri-form-group-title { padding: 0 6px; font-weight: 600; font-size: 13px; color: var(--text); }
+.atri-form-group-desc { font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+.atri-form-dirty-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 12px; border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning) 14%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+  font-size: 13px;
+}
+.atri-form-dirty-text { font-weight: 500; color: var(--text); }
+.atri-form-actions { display: flex; align-items: center; gap: 8px; padding-top: 4px; }

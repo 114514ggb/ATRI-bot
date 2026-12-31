@@ -1,0 +1,310 @@
+// 数据表格（M5.8）：排序（本地或外部）、行选择、空态/加载态、游标分页对接。
+//
+// columns: [{ key, label, sortable?, width?, align?: 'left'|'center'|'right', render?: (value, row, idx) => Node | string }]
+// rows:    Array<object>
+// selectable: '' | 'single' | 'multiple'
+// row-key: 默认 'id'（也可用 rowKeyFn 自定义）
+// 游标分页：
+//   1) 受控模式：设置 nextCursor / hasPrev，监听 page 事件 { action: 'next'|'prev'|'reset', cursor }
+//   2) 数据源模式：设置 loader = async ({ cursor, limit, sortBy, sortDir }) => ({ data, meta } | { items, next_cursor })
+//      调用 table.reload() 即可自动管理游标栈与 loading 状态。
+import { AtriElement, define, el } from './base.js';
+
+function parseArrayProp(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function compareValues(a, b) {
+  if (a === b) return 0;
+  if (a === null || a === undefined) return 1;
+  if (b === null || b === undefined) return -1;
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  return String(a).localeCompare(String(b), 'zh-CN', { numeric: true });
+}
+
+export class AtriTable extends AtriElement {
+  static properties = {
+    columns: { reflect: false, default: null },
+    rows: { reflect: false, default: null },
+    rowKey: { type: String, default: 'id' },
+    rowKeyFn: { reflect: false, default: null },
+    selectable: { type: String, default: '' },
+    selectedKeys: { reflect: false, default: null },
+    sortBy: { type: String, default: '' },
+    sortDir: { type: String, default: 'asc' },
+    remoteSort: { type: Boolean, default: false },
+    loading: { type: Boolean, default: false },
+    emptyText: { type: String, default: '暂无数据' },
+    nextCursor: { type: String, default: '' },
+    hasPrev: { type: Boolean, default: false },
+    pageSize: { type: Number, default: 50 },
+    loader: { reflect: false, default: null },
+  };
+
+  constructor() {
+    super();
+    this._cursorStack = [];
+    this._currentCursor = null;
+  }
+
+  build(root) {
+    this._headRow = el('tr');
+    this._tbody = el('tbody', { attrs: { part: 'tbody' } });
+    this._table = el('table', { className: 'atri-table-native', attrs: { part: 'table' } },
+      el('thead', { attrs: { part: 'thead' } }, this._headRow),
+      this._tbody,
+    );
+    this._loadingMask = el('div', { className: 'atri-table-loading', hidden: true },
+      el('atri-spinner', { attrs: { size: 'sm', label: '加载中…' } }),
+    );
+    this._wrap = el('div', { className: 'atri-table-wrap', attrs: { part: 'wrap' } },
+      this._table,
+      this._loadingMask,
+    );
+
+    this._pageInfo = el('span', { className: 'atri-table-page-info' });
+    this._prevBtn = el('atri-button', {
+      textContent: '上一页',
+      attrs: { size: 'sm' },
+      on: { click: () => this._onPageAction('prev') },
+    });
+    this._nextBtn = el('atri-button', {
+      textContent: '下一页',
+      attrs: { size: 'sm' },
+      on: { click: () => this._onPageAction('next') },
+    });
+    this._pager = el('div', { className: 'atri-table-pager', hidden: true, attrs: { part: 'pager' } },
+      this._pageInfo,
+      el('div', { className: 'atri-table-pager-btns' }, this._prevBtn, this._nextBtn),
+    );
+    root.append(this._wrap, this._pager);
+  }
+
+  _getKey(row, index) {
+    if (typeof this.rowKeyFn === 'function') return String(this.rowKeyFn(row, index));
+    const keyField = this.rowKey || 'id';
+    const raw = row?.[keyField];
+    return raw !== undefined && raw !== null ? String(raw) : String(index);
+  }
+
+  _getSelectedSet() {
+    const arr = parseArrayProp(this.selectedKeys);
+    return new Set(arr.map((k) => String(k)));
+  }
+
+  get selectedRows() {
+    const rows = parseArrayProp(this.rows);
+    const set = this._getSelectedSet();
+    return rows.filter((row, i) => set.has(this._getKey(row, i)));
+  }
+
+  _displayRows() {
+    const rows = parseArrayProp(this.rows);
+    if (!this.sortBy || this.remoteSort || typeof this.loader === 'function') return rows;
+    const key = this.sortBy;
+    const sign = this.sortDir === 'desc' ? -1 : 1;
+    return [...rows].sort((a, b) => sign * compareValues(a?.[key], b?.[key]));
+  }
+
+  _toggleSort(colKey) {
+    if (this.sortBy === colKey) {
+      this.sortDir = this.sortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      this.sortBy = colKey;
+      this.sortDir = 'asc';
+    }
+    this.emit('sort', { sortBy: this.sortBy, sortDir: this.sortDir });
+    if (typeof this.loader === 'function') {
+      this.reload();
+    }
+  }
+
+  _setSelection(nextSet) {
+    const keys = [...nextSet];
+    this.selectedKeys = keys;
+    this.emit('select', { keys, rows: this.selectedRows });
+  }
+
+  _toggleRow(key, checked) {
+    if (this.selectable === 'single') {
+      this._setSelection(checked ? new Set([key]) : new Set());
+      return;
+    }
+    const set = this._getSelectedSet();
+    if (checked) set.add(key);
+    else set.delete(key);
+    this._setSelection(set);
+  }
+
+  _toggleAll(checked, visibleKeys) {
+    const set = this._getSelectedSet();
+    for (const k of visibleKeys) {
+      if (checked) set.add(k);
+      else set.delete(k);
+    }
+    this._setSelection(set);
+  }
+
+  async reload() {
+    this._cursorStack = [];
+    this._currentCursor = null;
+    return this._runLoader(null);
+  }
+
+  async _runLoader(cursor) {
+    if (typeof this.loader !== 'function') return;
+    this.loading = true;
+    try {
+      const res = await this.loader({
+        cursor,
+        limit: this.pageSize || 50,
+        sortBy: this.sortBy || '',
+        sortDir: this.sortDir || 'asc',
+      });
+      const items = Array.isArray(res?.data) ? res.data : Array.isArray(res?.items) ? res.items : [];
+      const next = res?.meta?.page?.next_cursor ?? res?.next_cursor ?? '';
+      this._currentCursor = cursor;
+      this.rows = items;
+      this.nextCursor = next || '';
+      this.hasPrev = this._cursorStack.length > 0;
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  _onPageAction(action) {
+    if (this.loading) return;
+    if (typeof this.loader === 'function') {
+      if (action === 'next' && this.nextCursor) {
+        this._cursorStack.push(this._currentCursor);
+        this._runLoader(this.nextCursor);
+      } else if (action === 'prev' && this._cursorStack.length > 0) {
+        const prev = this._cursorStack.pop() ?? null;
+        this._runLoader(prev);
+      }
+      return;
+    }
+    const cursor = action === 'next' ? this.nextCursor : '';
+    this.emit('page', { action, cursor });
+  }
+
+  update() {
+    const cols = parseArrayProp(this.columns);
+    const rows = this._displayRows();
+    const selMode = this.selectable;
+    const selected = this._getSelectedSet();
+    const visibleKeys = rows.map((r, i) => this._getKey(r, i));
+
+    this._loadingMask.hidden = !this.loading;
+    this._table.setAttribute('aria-busy', this.loading ? 'true' : 'false');
+
+    // 表头
+    this._headRow.replaceChildren();
+    if (selMode === 'multiple') {
+      const allChecked = visibleKeys.length > 0 && visibleKeys.every((k) => selected.has(k));
+      const someChecked = !allChecked && visibleKeys.some((k) => selected.has(k));
+      const cb = el('input', {
+        type: 'checkbox',
+        className: 'atri-toggle-input',
+        checked: allChecked,
+        attrs: { form: '', 'aria-label': '全选当前页' },
+        on: { change: () => this._toggleAll(cb.checked, visibleKeys) },
+      });
+      cb.indeterminate = someChecked;
+      this._headRow.append(el('th', { className: 'atri-table-sel-col' }, cb));
+    } else if (selMode === 'single') {
+      this._headRow.append(el('th', { className: 'atri-table-sel-col' }));
+    }
+
+    for (const col of cols) {
+      const isSorted = this.sortBy === col.key;
+      const th = el('th', {
+        dataset: { align: col.align || 'left' },
+        attrs: {
+          scope: 'col',
+          ...(isSorted ? { 'aria-sort': this.sortDir === 'desc' ? 'descending' : 'ascending' } : {}),
+        },
+      });
+      if (col.width) th.style.width = col.width;
+      if (col.sortable) {
+        const indicator = isSorted ? (this.sortDir === 'desc' ? ' ↓' : ' ↑') : ' ⇅';
+        const btn = el('button', {
+          type: 'button',
+          className: `atri-table-sort-btn${isSorted ? ' is-sorted' : ''}`,
+          textContent: `${col.label ?? col.key}${indicator}`,
+          on: { click: () => this._toggleSort(col.key) },
+        });
+        th.append(btn);
+      } else {
+        th.textContent = col.label ?? col.key;
+      }
+      this._headRow.append(th);
+    }
+
+    // 表体
+    this._tbody.replaceChildren();
+    const totalCols = cols.length + (selMode === 'single' || selMode === 'multiple' ? 1 : 0) || 1;
+    if (rows.length === 0) {
+      const emptyCell = el('td', {
+        className: 'atri-table-empty-cell',
+        attrs: { colspan: totalCols },
+        textContent: this.loading ? '正在加载…' : this.emptyText,
+      });
+      this._tbody.append(el('tr', { className: 'atri-table-empty-row' }, emptyCell));
+    } else {
+      rows.forEach((row, idx) => {
+        const key = visibleKeys[idx];
+        const isChecked = selected.has(key);
+        const tr = el('tr', {
+          className: isChecked ? 'is-selected' : '',
+          dataset: { rowKey: key },
+        });
+        if (selMode === 'multiple' || selMode === 'single') {
+          const input = el('input', {
+            type: selMode === 'single' ? 'radio' : 'checkbox',
+            className: 'atri-toggle-input',
+            checked: isChecked,
+            attrs: { form: '', 'aria-label': `选择行 ${key}` },
+            on: { change: () => this._toggleRow(key, input.checked) },
+          });
+          tr.append(el('td', { className: 'atri-table-sel-col' }, input));
+        }
+        for (const col of cols) {
+          const td = el('td', { dataset: { align: col.align || 'left' } });
+          const rawVal = row?.[col.key];
+          if (typeof col.render === 'function') {
+            const rendered = col.render(rawVal, row, idx);
+            if (rendered instanceof Node) td.append(rendered);
+            else td.textContent = rendered === null || rendered === undefined ? '' : String(rendered);
+          } else {
+            td.textContent = rawVal === null || rawVal === undefined ? '' : String(rawVal);
+          }
+          tr.append(td);
+        }
+        this._tbody.append(tr);
+      });
+    }
+
+    // 游标分页栏
+    const showPager = Boolean(this.hasPrev || this.nextCursor || typeof this.loader === 'function');
+    this._pager.hidden = !showPager;
+    if (showPager) {
+      const pageNum = this._cursorStack.length + 1;
+      const selInfo = selected.size > 0 ? ` · 已选 ${selected.size} 项` : '';
+      this._pageInfo.textContent = `当前 ${rows.length} 条${typeof this.loader === 'function' ? `（第 ${pageNum} 页）` : ''}${selInfo}`;
+      this._prevBtn.disabled = this.loading || !this.hasPrev;
+      this._nextBtn.disabled = this.loading || !this.nextCursor;
+    }
+  }
+}
+
+define('atri-table', AtriTable);

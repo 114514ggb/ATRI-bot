@@ -468,6 +468,36 @@ def test_shell_assets_public(client: TestClient) -> None:
     for path in ("/static/sdk/router.js", "/static/sdk/stream.js", "/static/sdk/theme.js"):
         assert client.get(path).status_code == 200
     assert "/static/sdk/styles/components.css" in html
-    for path in ("/static/sdk/ui/index.js", "/static/sdk/ui/base.js", "/static/sdk/ui/inputs.js",
-                 "/static/sdk/styles/components.css", "/static/shell/gallery.js"):
+    for path in (
+        "/static/sdk/ui/index.js",
+        "/static/sdk/ui/base.js",
+        "/static/sdk/ui/inputs.js",
+        "/static/sdk/ui/table.js",
+        "/static/sdk/ui/editors.js",
+        "/static/sdk/ui/log-view.js",
+        "/static/sdk/ui/safe-html.js",
+        "/static/sdk/ui/form.js",
+        "/static/sdk/styles/components.css",
+        "/static/shell/gallery.js",
+    ):
         assert client.get(path).status_code == 200
+
+
+# --- M1.7 独立开发服务器 ---------------------------------------------------
+
+
+def test_dev_server_app_works_standalone() -> None:
+    from atribot.web_panel_v2.dev import DEV_TOKEN, create_dev_app
+
+    app = create_dev_app(fake_logs=False)
+    with TestClient(app) as dev_client:
+        assert dev_client.get("/api/v1/ping").json()["data"] == "pong"
+        login_res = dev_client.post("/api/v1/auth/login", json={"token": DEV_TOKEN})
+        assert login_res.status_code == 200
+        session_token = login_res.json()["data"]["token"]
+        me_res = dev_client.get(
+            "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {session_token}"},
+        )
+        assert me_res.status_code == 200
+        assert me_res.json()["data"]["expires_in"] > 3600

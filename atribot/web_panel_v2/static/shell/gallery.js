@@ -1,5 +1,5 @@
-// 组件展示页（M5.14 起逐步补充）
-import { el, toast, confirm, prompt } from '/static/sdk/ui/index.js';
+// 组件展示页（M5.14：完整覆盖 M5.1–M5.13 全部组件）
+import { el, toast, confirm, prompt, setSafeHtml } from '/static/sdk/ui/index.js';
 
 function section(title, ...children) {
   return el('section', { className: 'gallery-section' }, el('h3', { textContent: title }), ...children);
@@ -151,11 +151,141 @@ export const galleryView = {
       ),
     );
 
+    // M5.8 数据表格（排序、多选、模拟游标分页 loader）
+    const mockDataset = [
+      { id: 'm-1', category: 'fact', content: '用户喜欢草莓蛋糕', importance: 8, hits: 24 },
+      { id: 'm-2', category: 'preference', content: '习惯深色主题与等宽字体', importance: 7, hits: 15 },
+      { id: 'm-3', category: 'knowledge', content: 'PostgreSQL HNSW 向量维度 1024', importance: 9, hits: 42 },
+      { id: 'm-4', category: 'experience', content: '上周完成了 WebSocket 通道改造', importance: 6, hits: 9 },
+      { id: 'm-5', category: 'guideline', content: '所有异步 IO 必须走 async/await', importance: 10, hits: 63 },
+      { id: 'm-6', category: 'emotion', content: '调试通过时心情愉快', importance: 5, hits: 4 },
+      { id: 'm-7', category: 'domain', content: 'OneBot v11 echo 与事件共用连接', importance: 9, hits: 31 },
+    ];
+    const tableOut = el('pre', { className: 'gallery-output', textContent: '选择或翻页结果会显示在这里' });
+    const demoTable = el('atri-table', {
+      columns: [
+        { key: 'id', label: 'ID', width: '72px' },
+        { key: 'category', label: '分类', sortable: true },
+        { key: 'content', label: '内容摘要' },
+        { key: 'importance', label: '重要度', sortable: true, align: 'right' },
+        { key: 'hits', label: '命中', sortable: true, align: 'right' },
+      ],
+      attrs: { selectable: 'multiple', 'page-size': 3, 'sort-by': 'importance', 'sort-dir': 'desc' },
+      loader: async ({ cursor, limit, sortBy, sortDir }) => {
+        const sorted = [...mockDataset].sort((a, b) => {
+          if (!sortBy) return 0;
+          const sign = sortDir === 'desc' ? -1 : 1;
+          return sign * (a[sortBy] > b[sortBy] ? 1 : a[sortBy] < b[sortBy] ? -1 : 0);
+        });
+        const start = cursor ? Number(cursor) : 0;
+        const slice = sorted.slice(start, start + limit);
+        const next = start + limit < sorted.length ? String(start + limit) : null;
+        return { data: slice, meta: { page: { next_cursor: next, limit } } };
+      },
+    });
+    demoTable.addEventListener('select', (ev) => {
+      tableOut.textContent = `已选 ${ev.detail.keys.length} 项: ${JSON.stringify(ev.detail.keys)}`;
+    });
+    queueMicrotask(() => demoTable.reload());
+
+    // M5.9 JSON 编辑器 & 代码编辑器
+    const jsonEditor = el('atri-json-editor', {
+      value: JSON.stringify({ supplier: 'openai', temperature: 0.7, stream: true, tags: ['atri', 'v2'] }, null, 2),
+      attrs: { label: 'JSON 配置编辑器（实时语法校验 + Tab 缩进）', rows: 6 },
+    });
+    const codeEditor = el('atri-code-editor', {
+      value: '# Python 沙盒片段\nasync def greet(name: str) -> str:\n  return f"Hello, {name}!"',
+      attrs: { label: '代码编辑器（行号 + 词法着色）', language: 'python', rows: 4 },
+    });
+    const editorBlock = el('div', { className: 'gallery-form' },
+      jsonEditor,
+      el('div', { className: 'gallery-row' },
+        el('atri-button', {
+          textContent: '格式化 JSON',
+          attrs: { size: 'sm' },
+          on: { click: () => toast(jsonEditor.format() ? '已格式化' : 'JSON 语法错误，无法格式化') },
+        }),
+      ),
+      codeEditor,
+    );
+
+    // M5.10 虚拟滚动日志视图（1000 条本地演示）
+    const demoLog = el('atri-log-view', { attrs: { 'max-lines': 2000 } });
+    const levels = ['INFO', 'INFO', 'DEBUG', 'WARNING', 'ERROR'];
+    queueMicrotask(() => {
+      demoLog.setEntries(
+        Array.from({ length: 1000 }, (_, i) => ({
+          time: `18:${String(Math.floor(i / 60) % 60).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}`,
+          level: levels[i % levels.length],
+          name: 'atri-bot.Gallery',
+          message: `虚拟滚动日志示例行 #${i + 1} — 仅渲染可视窗口 DOM 节点`,
+        })),
+      );
+    });
+
+    // M5.11 safe-html 白名单净化演示
+    const dirtyHtml = '<b>加粗安全文本</b> · <code>inline_code()</code> · ' +
+      '<a href="https://example.com" target="_blank">外链自动补 rel</a> · ' +
+      '<a href="javascript:alert(1)">危险协议被剥离</a>' +
+      '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="1x1" onerror="alert(1)"><script>window.__xss=1</script>';
+    const safeBox = el('div', { className: 'gallery-output' });
+    setSafeHtml(safeBox, dirtyHtml);
+
+    // M5.12 & M5.13 JSON Schema 表单生成器（校验、默认值、脏数据提示）
+    const schemaFormOut = el('pre', { className: 'gallery-output', textContent: 'Schema 表单输出会显示在这里' });
+    const demoSchema = {
+      type: 'object',
+      required: ['botName', 'maxRecord', 'supplier'],
+      properties: {
+        botName: { type: 'string', title: '机器人名称', default: 'ATRI', minLength: 2, maxLength: 20, description: '2–20 个字符' },
+        supplier: {
+          type: 'string',
+          title: '模型供应商',
+          enum: ['openai', 'anthropic', 'deepseek'],
+          enumNames: ['OpenAI', 'Anthropic Claude', 'DeepSeek'],
+          default: 'deepseek',
+        },
+        maxRecord: { type: 'integer', title: '上下文条数', default: 20, minimum: 1, maximum: 100 },
+        temperature: { type: 'number', title: '采样温度', default: 0.6, minimum: 0, maximum: 2, multipleOf: 0.1, 'x-widget': 'slider' },
+        enableRag: { type: 'boolean', title: '启用记忆检索 (RAG)', default: true },
+        keywords: { type: 'array', title: '触发关键词', items: { type: 'string' }, default: ['哈基莉', 'ATRI'], maxItems: 5 },
+        network: {
+          type: 'object',
+          title: '网络与代理设置',
+          description: '嵌套 object 自动渲染为分组',
+          properties: {
+            dnsMode: { type: 'string', title: 'DNS 模式', enum: ['system', 'custom'], default: 'system', 'x-widget': 'radio' },
+            proxy: { type: 'string', title: 'HTTP 代理', default: '', 'x-placeholder': '例如 http://127.0.0.1:7890' },
+          },
+        },
+      },
+    };
+    const schemaForm = el('atri-form', {
+      schema: demoSchema,
+      attrs: { 'show-dirty-banner': true, 'submit-text': '校验并保存', 'reset-text': '重置' },
+    });
+    schemaForm.addEventListener('change', (ev) => {
+      schemaFormOut.textContent = `dirty=${ev.detail.dirty} (${ev.detail.diffs.length} 处更改)`;
+    });
+    schemaForm.addEventListener('submit', (ev) => {
+      schemaForm.markSaved();
+      schemaFormOut.textContent = `已保存:\n${JSON.stringify(ev.detail.value, null, 2)}`;
+      toast('Schema 表单校验通过并已重置脏标记', 'success');
+    });
+    schemaForm.addEventListener('invalid', (ev) => {
+      schemaFormOut.textContent = `校验失败:\n${JSON.stringify(ev.detail.errors, null, 2)}`;
+    });
+
     container.append(
       section('atri-button', buttons),
       section('表单组件', form, output),
       section('反馈与浮层（toast / confirm / prompt / dialog / drawer）', feedbackRow, fbOutput, demoDialog, demoDrawer),
       section('布局与状态（toolbar / card / tabs / empty / spinner）', layoutDemo),
+      section('数据表格 atri-table（排序 / 多选 / 游标分页）', el('div', { style: 'max-width:760px;display:grid;gap:8px' }, demoTable, tableOut)),
+      section('代码与 JSON 编辑器（atri-json-editor / atri-code-editor）', editorBlock),
+      section('虚拟滚动日志（atri-log-view · 1000 行）', el('div', { style: 'max-width:760px' }, demoLog)),
+      section('HTML 白名单净化（safe-html.js）', el('div', { style: 'max-width:760px' }, safeBox)),
+      section('JSON Schema 表单生成器（atri-form · 默认值 / 校验 / 脏数据提示）', el('div', { className: 'gallery-form' }, schemaForm, schemaFormOut)),
       section('状态展示', states),
     );
   },

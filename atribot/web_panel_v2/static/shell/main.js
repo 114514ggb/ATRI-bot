@@ -68,35 +68,14 @@ const homeView = {
   },
 };
 
-// 实时日志：验证 stream 订阅与断线续订
-const MAX_LOG_LINES = 1000;
+// 实时日志：使用虚拟滚动组件 atri-log-view 订阅 stream 的 logs 主题
 const logsView = {
   title: '日志',
   mount(container) {
-    const box = document.createElement('pre');
-    box.className = 'log-view';
-    container.append(box);
-    const append = (entries) => {
-      const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
-      for (const item of entries) {
-        const line = document.createElement('div');
-        line.className = 'log-line';
-        line.dataset.level = item.level;
-        line.textContent = `${item.time} [${item.level}] ${item.name} | ${item.message}`;
-        box.append(line);
-      }
-      while (box.childElementCount > MAX_LOG_LINES) box.firstElementChild.remove();
-      if (stick) box.scrollTop = box.scrollHeight;
-    };
-    this.off = stream.subscribe(
-      'logs',
-      (item) => append([item]),
-      (items) => { box.replaceChildren(); append(items); },
-    );
-  },
-  unmount() {
-    this.off?.();
-    this.off = null;
+    const view = document.createElement('atri-log-view');
+    view.setAttribute('topic', 'logs');
+    view.setAttribute('max-lines', '3000');
+    container.append(view);
   },
 };
 
