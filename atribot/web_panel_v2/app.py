@@ -80,4 +80,12 @@ def create_app(state: Optional[PanelState] = None) -> FastAPI:
     async def index() -> FileResponse:
         return FileResponse(INDEX_HTML, headers={"Cache-Control": "no-store"})
 
+    @app.get("/admin", include_in_schema=False)
+    @app.get("/admin/", include_in_schema=False)
+    @public
+    async def legacy_admin_redirect():
+        from fastapi.responses import RedirectResponse
+
+        return RedirectResponse(url="/", status_code=302)
+
     return app

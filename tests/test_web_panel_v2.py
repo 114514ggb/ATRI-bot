@@ -1704,3 +1704,305 @@ def test_m7_5_logs_files_history_and_redaction(tmp_path) -> None:
         assert bad.status_code == 400
 
 
+# --- M7.6–M7.14（除 chat）新增内置扩展测试 & v2 默认开启校验 ---------------
+
+
+def test_v2_enabled_by_default_and_admin_redirect() -> None:
+    from atribot.core.atri_config import CONFIG_DEFAULTS
+
+    assert CONFIG_DEFAULTS["web_panel"]["v2"] is True
+
+    _, cli, headers = _make_builtin_panel()
+    with cli:
+        manifest = cli.get("/api/v1/extensions", headers=headers).json()["data"]
+        loaded_ids = {e["id"] for e in manifest["extensions"] if e["status"] == "loaded"}
+        expected = {
+            "dashboard",
+            "personas",
+            "memory",
+            "data",
+            "logs",
+            "extensions",
+            "config",
+            "supplier",
+            "mcp",
+            "tools",
+            "sandbox",
+            "terminal",
+            "database",
+            "system",
+        }
+        assert expected.issubset(loaded_ids)
+
+        # 旧版 /admin/ 兼容跳转根路径
+        redir = cli.get("/admin/", follow_redirects=False)
+        assert redir.status_code == 302
+        assert redir.headers["location"] == "/"
+
+
+def test_m7_6_7_8_config_supplier_mcp_crud_mask_and_rollback(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from types import SimpleNamespace
+    from atribot.web_panel_v2.core import config_io
+
+    cfg_path = tmp_path / "config.json"
+    supplier_path = tmp_path / "supplier_config.json"
+    mcp_path = tmp_path / "mcp_server.json"
+
+    initial_main = {
+        "platforms": {
+            "napcat": {
+                "adapter": "onebot",
+                "connection_type": "WebSocket_client",
+                "access_token": "secret-napcat-token",
+                "url": "127.0.0.1:8888",
+                "enabled": True,
+            }
+        },
+        "root_user_id": 10001,
+        "database": {
+            "host": "127.0.0.1",
+            "port": 5432,
+            "user": "postgres",
+            "password": "db-real-password",
+            "database": "atri",
+        },
+        "web_panel": {
+            "enable": True,
+            "host": "127.0.0.1",
+            "port": 5308,
+            "access_token": "panel-real-secret",
+            "mask_secrets": True,
+        },
+        "tool_presets": {
+            "group_chat": {"default": ["web_search", "tool_search"], "deferred": ["web_extract"]}
+        },
+    }
+    cfg_path.write_text(json.dumps(initial_main), encoding="utf-8")
+
+    initial_supplier = {
+        "api": [
+            {
+                "name": "deepseek",
+                "base_url": "https://api.deepseek.com/v1",
+                "api_key": "sk-real-deepseek-key",
+                "models": {"deepseek-chat": {"visual_sense": False}},
+            }
+        ]
+    }
+    supplier_path.write_text(json.dumps(initial_supplier), encoding="utf-8")
+
+    initial_mcp = {
+        "mcpServers": {
+            "fetch-srv": {
+                "active": True,
+                "command": "uvx",
+                "args": ["mcp-server-fetch"],
+                "env": {"API_SECRET": "mcp-real-secret"},
+            }
+        }
+    }
+    mcp_path.write_text(json.dumps(initial_mcp), encoding="utf-8")
+
+    reloaded_sections: list[str] = []
+
+    class FakeAtriConfig:
+        config_file_path = cfg_path
+        file_path = SimpleNamespace(
+            supplier_config_path=supplier_path,
+            mcp_config=mcp_path,
+        )
+        _raw_config = dict(initial_main)
+
+        def reload_section(self, key: str) -> None:
+            disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self._raw_config[key] = disk.get(key)
+            reloaded_sections.append(key)
+
+    fake_cfg = FakeAtriConfig()
+    monkeypatch.setattr(config_io, "get_config", lambda: fake_cfg)
+
+    _, cli, headers = _make_builtin_panel()
+    with cli:
+        # 1) M7.6 ConfigSchema -> JSON Schema + 读取自动打码 + 保存还原密钥 + 热重载 + 回滚
+        schema_res = cli.get("/api/v1/ext/config/schema", headers=headers)
+        assert schema_res.status_code == 200
+        sec_ids = [s["id"] for s in schema_res.json()["data"]["sections"]]
+        assert {"basic", "platforms", "model", "ai_chat", "sand_box", "database", "web_panel"}.issubset(sec_ids)
+
+        c_get = cli.get("/api/v1/ext/config", headers=headers).json()["data"]
+        assert c_get["masked"] is True
+        assert c_get["data"]["database"]["password"] == "__KEEP__"
+        assert c_get["data"]["platforms"]["napcat"]["access_token"] == "__KEEP__"
+
+        edited = dict(c_get["data"])
+        edited["root_user_id"] = 20002
+        c_put = cli.put("/api/v1/ext/config", headers=headers, json={"data": edited})
+        assert c_put.status_code == 200
+        assert "root_user_id" in c_put.json()["data"]["hot_reloaded"]
+
+        on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert on_disk["root_user_id"] == 20002
+        assert on_disk["database"]["password"] == "db-real-password"
+        assert on_disk["platforms"]["napcat"]["access_token"] == "secret-napcat-token"
+
+        rb = cli.post("/api/v1/ext/config/rollback", headers=headers)
+        assert rb.status_code == 200
+        assert json.loads(cfg_path.read_text(encoding="utf-8"))["root_user_id"] == 10001
+
+        # 2) M7.7 Supplier 读取打码、修改保存还原密钥、校验拦截
+        s_get = cli.get("/api/v1/ext/supplier", headers=headers).json()["data"]
+        assert s_get["data"]["api"][0]["api_key"] == "__KEEP__"
+
+        s_data = s_get["data"]
+        s_data["api"][0]["models"]["deepseek-reasoner"] = {"visual_sense": False}
+        s_put = cli.put("/api/v1/ext/supplier", headers=headers, json={"data": s_data})
+        assert s_put.status_code == 200
+        s_disk = json.loads(supplier_path.read_text(encoding="utf-8"))
+        assert s_disk["api"][0]["api_key"] == "sk-real-deepseek-key"
+        assert "deepseek-reasoner" in s_disk["api"][0]["models"]
+
+        bad_sup = cli.put("/api/v1/ext/supplier", headers=headers, json={"data": {"api": []}})
+        assert bad_sup.status_code == 400
+
+        # 3) M7.8 MCP 读取打码、重命名保留 env 旧密钥、回滚
+        m_get = cli.get("/api/v1/ext/mcp", headers=headers).json()["data"]
+        assert m_get["data"]["mcpServers"]["fetch-srv"]["env"]["API_SECRET"] == "__KEEP__"
+
+        srv = dict(m_get["data"]["mcpServers"]["fetch-srv"])
+        srv["__prev_name__"] = "fetch-srv"
+        m_put = cli.put("/api/v1/ext/mcp", headers=headers, json={"data": {"mcpServers": {"fetch-v2": srv}}})
+        assert m_put.status_code == 200
+        m_disk = json.loads(mcp_path.read_text(encoding="utf-8"))
+        assert m_disk["mcpServers"]["fetch-v2"]["env"]["API_SECRET"] == "mcp-real-secret"
+
+
+def test_m7_9_10_11_12_14_tools_database_terminal_system(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from types import SimpleNamespace
+    from atribot.LLMchat.MCP.tool_model import LocalTool
+    from atribot.web_panel_v2.builtin.database import service as db_svc
+    from atribot.web_panel_v2.builtin.system import service as sys_svc
+    from atribot.web_panel_v2.builtin.tools import service as tools_svc
+    from atribot.web_panel_v2.core import config_io
+
+    cfg_path = tmp_path / "config.json"
+    raw_cfg = {
+        "tool_presets": {"webui": {"default": ["echo_tool"], "deferred": []}},
+        "web_panel": {"db_console_readonly": True},
+        "database": {"host": "127.0.0.1", "port": 5432, "user": "postgres", "database": "atri"},
+    }
+    cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+    fake_cfg = SimpleNamespace(
+        config_file_path=cfg_path,
+        file_path=SimpleNamespace(mcp_config=tmp_path / "mcp.json"),
+        _raw_config=raw_cfg,
+        account=SimpleNamespace(id=12345, name="ATRI"),
+        reload_section=lambda k: None,
+    )
+    monkeypatch.setattr(config_io, "get_config", lambda: fake_cfg)
+
+    # M7.9 Tools mock
+    async def _echo_handler(word: str = "hi") -> dict:
+        return {"echo": word}
+
+    echo_tool = LocalTool(
+        name="echo_tool",
+        description="回显测试工具",
+        parameters={"type": "object", "properties": {"word": {"type": "string"}}},
+        handler=_echo_handler,
+    )
+
+    class FakeToolCalls:
+        _registry = SimpleNamespace(
+            func_list=[echo_tool],
+            get_func=lambda n: echo_tool if n == "echo_tool" else None,
+        )
+        _preset_manager = SimpleNamespace(presets={}, deferred={})
+
+        def reload_local_tools(self):
+            return ["echo_tool"]
+
+        async def calls(self, name: str, args_json: str, msg_data=None):
+            return await _echo_handler(**json.loads(args_json))
+
+    monkeypatch.setattr(tools_svc, "_tool_calls_service", lambda: FakeToolCalls())
+
+    # M7.12 Database mock
+    class FakeDB:
+        async def execute_SQL(self, sql: str, args=()):
+            if "pg_database_size" in sql:
+                return [{"version": "PostgreSQL 16", "db_name": "atri", "db_size": "12 MB", "uptime": "1d", "connections": 3}]
+            if "FROM pg_class" in sql:
+                return [{"table_name": "users", "row_estimate": 10, "size_bytes": 8192, "size_pretty": "8192 bytes", "column_count": 2, "comment": None}]
+            return [{"id": 1, "name": "ATRI"}]
+
+    monkeypatch.setattr(db_svc, "_get_db", lambda: FakeDB())
+
+    # M7.14 System stop mock（拦截真实 SIGINT）
+    stopped_called: list[bool] = []
+    monkeypatch.setattr(sys_svc, "schedule_graceful_stop", lambda delay=0.3: (stopped_called.append(True) or {"status": "stopping"}))
+
+    _, cli, headers = _make_builtin_panel()
+    token = headers["Authorization"].split(" ", 1)[1]
+
+    with cli:
+        # 1) Tools 列表、测试调用、预设保存校验
+        t_list = cli.get("/api/v1/ext/tools", headers=headers).json()["data"]
+        assert t_list["available"] is True and t_list["tools"][0]["name"] == "echo_tool"
+
+        t_inv = cli.post("/api/v1/ext/tools/test", headers=headers, json={"name": "echo_tool", "arguments": {"word": "atri"}})
+        assert t_inv.status_code == 200 and t_inv.json()["data"]["result"] == {"echo": "atri"}
+
+        # deferred 非空但缺少 tool_search 时应被 400 拒绝
+        bad_preset = cli.put(
+            "/api/v1/ext/tools/presets",
+            headers=headers,
+            json={"presets": {"webui": {"default": ["echo_tool"], "deferred": ["web_extract"]}}},
+        )
+        assert bad_preset.status_code == 400
+
+        ok_preset = cli.put(
+            "/api/v1/ext/tools/presets",
+            headers=headers,
+            json={"presets": {"webui": {"default": ["echo_tool", "tool_search"], "deferred": ["web_extract"]}}},
+        )
+        assert ok_preset.status_code == 200
+
+        # 2) Database 状态、只读拦截写语句与允许 SELECT
+        db_st = cli.get("/api/v1/ext/database/status", headers=headers).json()["data"]
+        assert db_st["available"] is True and db_st["readonly"] is True
+
+        db_write = cli.post("/api/v1/ext/database/query", headers=headers, json={"sql": "DELETE FROM users"})
+        assert db_write.status_code == 403
+
+        db_sel = cli.post("/api/v1/ext/database/query", headers=headers, json={"sql": "SELECT id, name FROM users"})
+        assert db_sel.status_code == 200
+        assert db_sel.json()["data"]["ok"] is True and db_sel.json()["data"]["row_count"] == 1
+
+        # 3) Terminal 目标列表 + WebSocket 鉴权握手与命令执行
+        targets = cli.get("/api/v1/ext/terminal/targets", headers=headers).json()["data"]
+        assert targets["targets"][0]["id"] == "host"
+
+        with cli.websocket_connect(
+            "/api/v1/ext/terminal/ws",
+            subprotocols=["atri.v1", f"bearer.{token}"],
+        ) as ws:
+            hello = ws.receive_json()
+            assert hello["type"] == "hello" and hello["target"] == "host"
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json()["type"] == "pong"
+
+        # 4) System 信息与优雅关闭
+        sys_info = cli.get("/api/v1/ext/system/info", headers=headers).json()["data"]
+        assert sys_info["account"]["name"] == "ATRI"
+        sys_stop = cli.post("/api/v1/ext/system/stop", headers=headers)
+        assert sys_stop.status_code == 200 and stopped_called == [True]
+
+

@@ -283,8 +283,8 @@ class WebPanelConfig:
     """是否硬性拒绝弱主令牌登录"""
     db_console_readonly: bool = False
     """SQL 控制台是否只允许查询语句"""
-    v2: bool = False
-    """启用重写中的新面板（atribot/web_panel_v2，替换旧面板、同端口）"""
+    v2: bool = True
+    """默认启用新版管理面板（atribot/web_panel_v2，替换旧面板、同端口；设为 false 可临时切回旧面板）"""
     extensions: Dict[str, Dict[str, Any]] = field(default_factory=FreeForm)
     """面板扩展状态与设置：``{ext_id: {"enabled": bool, "settings": {...}}}``"""
 
