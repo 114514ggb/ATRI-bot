@@ -501,3 +501,360 @@ def test_dev_server_app_works_standalone() -> None:
         )
         assert me_res.status_code == 200
         assert me_res.json()["data"]["expires_in"] > 3600
+
+
+# --- M6.1–M6.8 扩展系统（Manifest、注册表、分发、静态资源、生命周期、热重载） ---
+
+
+def test_m6_1_manifest_spec_validation(tmp_path) -> None:
+    from atribot.web_panel_v2.extensions import ExtensionSpecError, NavItem, PanelExtension
+
+    with pytest.raises(ExtensionSpecError):
+        PanelExtension(id="Bad-Upper", version="1.0.0", title="坏ID")
+
+    with pytest.raises(ExtensionSpecError):
+        PanelExtension(id="good_id", version="", title="缺版本号")
+
+    with pytest.raises(ExtensionSpecError):
+        PanelExtension(id="good_id", version="1.0.0", title="   ")
+
+    with pytest.raises(ExtensionSpecError):
+        NavItem(view="../bad", title="越界视图")
+
+    with pytest.raises(ExtensionSpecError):
+        PanelExtension(id="good_id", version="1.0.0", title="有entry无目录", entry="index.js")
+
+    class DemoSettings(BaseModel):
+        limit: int = 20
+
+    ext = PanelExtension(
+        id="memory",
+        version="1.2.0",
+        title="记忆",
+        nav=[NavItem(view="memory", title="记忆管理", group="数据", order=40)],
+        static_dir=tmp_path,
+        entry="index.js",
+        settings_schema=DemoSettings,
+    )
+    ext.check_api_version()
+    schema = ext.settings_json_schema()
+    assert schema is not None and "limit" in schema["properties"]
+
+    bad_ver = PanelExtension(id="old_ext", version="1.0.0", api_version="99", title="旧协议")
+    with pytest.raises(ExtensionSpecError):
+        bad_ver.check_api_version()
+
+
+def test_m6_2_registry_crud_and_inflight_draining() -> None:
+    import asyncio
+    from atribot.web_panel_v2.extensions import (
+        ExtensionOrigin,
+        ExtensionRecord,
+        ExtensionRegistry,
+        ExtensionStatus,
+        NavItem,
+        PanelExtension,
+    )
+
+    reg = ExtensionRegistry()
+    spec_a = PanelExtension(
+        id="alpha",
+        version="1.0.0",
+        title="Alpha",
+        nav=[NavItem(view="alpha", title="Alpha页", order=20)],
+    )
+    spec_b = PanelExtension(
+        id="beta",
+        version="1.0.0",
+        title="Beta",
+        nav=[NavItem(view="beta", title="Beta页", order=10)],
+    )
+    rec_a = ExtensionRecord(ext_id="alpha", origin=ExtensionOrigin.BUILTIN, status=ExtensionStatus.LOADED, spec=spec_a)
+    rec_b = ExtensionRecord(ext_id="beta", origin=ExtensionOrigin.PLUGIN, status=ExtensionStatus.LOADED, spec=spec_b)
+    rec_err = ExtensionRecord(ext_id="gamma", status=ExtensionStatus.FAILED, error="boom")
+
+    reg.put(rec_a)
+    reg.put(rec_b)
+    reg.put(rec_err)
+
+    assert len(reg) == 3
+    assert "alpha" in reg
+    assert [r.ext_id for r in reg.list_by_status(ExtensionStatus.LOADED)] == ["alpha", "beta"]
+    assert [n["view"] for n in reg.collect_nav()] == ["beta", "alpha"]
+
+    assert rec_a.acquire_request() is True
+    assert rec_a.inflight == 1
+    reg.mark_draining("alpha")
+    assert rec_a.status == ExtensionStatus.DRAINING
+    assert rec_a.acquire_request() is False
+
+    async def drain_flow() -> bool:
+        async def release_soon() -> None:
+            await asyncio.sleep(0.02)
+            rec_a.release_request()
+
+        asyncio.create_task(release_soon())
+        return await rec_a.wait_drained(timeout=0.5)
+
+    assert asyncio.run(drain_flow()) is True
+    assert rec_a.inflight == 0
+    assert reg.remove("gamma") is rec_err
+    assert "gamma" not in reg
+
+
+def test_m6_3_dispatcher_routes_auth_swap_and_draining(state: PanelState) -> None:
+    from fastapi import Depends
+    from atribot.web_panel_v2.core.deps import public
+    from atribot.web_panel_v2.extensions import (
+        ExtensionContext,
+        PanelExtension,
+        get_ext_context,
+    )
+
+    state.auto_load_builtin = False
+    app = create_app(state)
+    client = TestClient(app, raise_server_exceptions=False)
+    headers = auth_header(client)
+
+    # 未加载时访问返回 404
+    missing = client.get("/api/v1/ext/demo/hello", headers=headers)
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "ext.not_found"
+
+    r1 = APIRouter()
+
+    @r1.get("/hello")
+    async def hello_v1(ctx: ExtensionContext = Depends(get_ext_context)) -> dict:
+        return ok({"ver": 1, "ext": ctx.ext_id})
+
+    @r1.get("/open")
+    @public
+    async def open_v1() -> dict:
+        return ok("public-ok")
+
+    with client:
+        client.portal.call(
+            state.loader.load_spec,
+            PanelExtension(id="demo", version="1.0.0", title="Demo", router=r1),
+        )
+
+        # 默认需鉴权，@public 免鉴权
+        assert client.get("/api/v1/ext/demo/hello").status_code == 401
+        assert client.get("/api/v1/ext/demo/open").json()["data"] == "public-ok"
+        res1 = client.get("/api/v1/ext/demo/hello", headers=headers)
+        assert res1.status_code == 200
+        assert res1.json()["data"] == {"ver": 1, "ext": "demo"}
+
+        # draining 状态拒绝新请求并返回 503
+        state.extensions.mark_draining("demo")
+        draining_res = client.get("/api/v1/ext/demo/hello", headers=headers)
+        assert draining_res.status_code == 503
+        assert draining_res.json()["error"]["code"] == "ext.draining"
+
+        # 替换注册表为 v2 路由后立即打到新版本
+        r2 = APIRouter()
+
+        @r2.get("/hello")
+        async def hello_v2() -> dict:
+            return ok({"ver": 2})
+
+        from functools import partial
+
+        client.portal.call(
+            partial(
+                state.loader.reload,
+                "demo",
+                new_spec=PanelExtension(id="demo", version="2.0.0", title="Demo2", router=r2),
+            )
+        )
+        res2 = client.get("/api/v1/ext/demo/hello", headers=headers)
+        assert res2.status_code == 200
+        assert res2.json()["data"] == {"ver": 2}
+
+
+def test_m6_4_extension_static_assets_and_traversal_guard(tmp_path, state: PanelState) -> None:
+    from atribot.web_panel_v2.extensions import PanelExtension
+
+    secret_outside = tmp_path / "outside.txt"
+    secret_outside.write_text("TOP_SECRET", encoding="utf-8")
+
+    static_dir = tmp_path / "ext_static"
+    (static_dir / "public").mkdir(parents=True)
+    (static_dir / "private").mkdir(parents=True)
+    (static_dir / "index.js").write_text("export default { v: 1 };", encoding="utf-8")
+    (static_dir / "public" / "logo.svg").write_text("<svg/>", encoding="utf-8")
+    (static_dir / "private" / "data.json").write_text('{"k":1}', encoding="utf-8")
+
+    state.auto_load_builtin = False
+    app = create_app(state)
+    client = TestClient(app, raise_server_exceptions=False)
+    headers = auth_header(client)
+
+    spec = PanelExtension(
+        id="media",
+        version="1.0.0",
+        title="Media",
+        static_dir=static_dir,
+        entry="index.js",
+        public_dirs=["public"],
+    )
+
+    with client:
+        rec = client.portal.call(state.loader.load_spec, spec)
+        tag = rec.asset_version
+        assert tag.startswith("1.0.0+")
+
+        # 入口 JS 与公开图片免登录可取，且匹配 asset_version 时带 immutable 缓存头
+        js_res = client.get(f"/static/ext/media/{tag}/index.js")
+        assert js_res.status_code == 200
+        assert "immutable" in js_res.headers["Cache-Control"]
+        assert "export default" in js_res.text
+
+        pub_res = client.get(f"/static/ext/media/{tag}/public/logo.svg")
+        assert pub_res.status_code == 200
+
+        # 非公开目录数据文件未登录 401，带 Bearer 200
+        assert client.get(f"/static/ext/media/{tag}/private/data.json").status_code == 401
+        assert client.get(f"/static/ext/media/{tag}/private/data.json", headers=headers).status_code == 200
+
+        # 各种路径穿越形式均被拒绝，不泄露外部文件
+        for attack in (
+            f"/static/ext/media/{tag}/../outside.txt",
+            f"/static/ext/media/{tag}/public/../../outside.txt",
+            f"/static/ext/media/{tag}/%2e%2e/outside.txt",
+            f"/static/ext/media/{tag}/..%5coutside.txt",
+        ):
+            bad_res = client.get(attack, headers=headers)
+            assert bad_res.status_code == 400
+            assert "TOP_SECRET" not in bad_res.text
+
+
+def test_m6_5_6_7_8_loader_isolation_ctx_tasks_and_hot_reload(tmp_path, state: PanelState) -> None:
+    import asyncio
+    import sys
+    from atribot.web_panel_v2.extensions import ExtensionLoader, ExtensionStatus
+
+    builtin_dir = tmp_path / "builtin"
+    plugin_dir = tmp_path / "plugins"
+    builtin_dir.mkdir()
+    plugin_dir.mkdir()
+
+    # 1. 坏扩展（语法/运行期异常）不应拖垮好扩展；_template 应被跳过
+    (builtin_dir / "_template").mkdir()
+    (builtin_dir / "_template" / "extension.py").write_text("raise RuntimeError('should skip')", encoding="utf-8")
+
+    broken_dir = builtin_dir / "broken_ext"
+    broken_dir.mkdir()
+    (broken_dir / "extension.py").write_text("raise RuntimeError('boom on import')\n", encoding="utf-8")
+
+    # 2. 缺少容器服务的扩展标记为 unavailable
+    need_svc_dir = builtin_dir / "need_db"
+    need_svc_dir.mkdir()
+    (need_svc_dir / "extension.py").write_text(
+        "from atribot.web_panel_v2.extensions import PanelExtension\n"
+        "extension = PanelExtension(id='need_db', version='1.0.0', title='NeedDB', requires_services=['MissingSvc'])\n",
+        encoding="utf-8",
+    )
+
+    # 3. 完整好扩展：多模块相对导入 + ctx.create_task + ctx.settings + ctx.publish + 静态文件
+    good_dir = plugin_dir / "counter"
+    (good_dir / "static").mkdir(parents=True)
+    (good_dir / "static" / "index.js").write_text("export const V = 1;\n", encoding="utf-8")
+    (good_dir / "helper.py").write_text("VALUE = 'v1'\n", encoding="utf-8")
+    (good_dir / "extension.py").write_text(
+        "import asyncio\n"
+        "from fastapi import APIRouter, Depends\n"
+        "from pydantic import BaseModel\n"
+        "from atribot.web_panel_v2.core.response import ok\n"
+        "from atribot.web_panel_v2.extensions import ExtensionContext, PanelExtension, get_ext_context\n"
+        "from .helper import VALUE\n"
+        "\n"
+        "class Settings(BaseModel):\n"
+        "    prefix: str = 'hi'\n"
+        "\n"
+        "router = APIRouter()\n"
+        "\n"
+        "@router.get('/val')\n"
+        "async def get_val(ctx: ExtensionContext = Depends(get_ext_context)):\n"
+        "    return ok({'value': VALUE, 'prefix': ctx.settings.get('prefix'), 'unloaded': ctx.data.get('unloaded', False)})\n"
+        "\n"
+        "async def _bg_worker(ctx: ExtensionContext):\n"
+        "    while True:\n"
+        "        ctx.publish('beat', {'v': VALUE})\n"
+        "        await asyncio.sleep(0.02)\n"
+        "\n"
+        "async def on_load(ctx: ExtensionContext):\n"
+        "    ctx.create_task(_bg_worker(ctx), name='counter_beat')\n"
+        "\n"
+        "async def on_unload(ctx: ExtensionContext):\n"
+        "    ctx.data['unloaded'] = True\n"
+        "\n"
+        "extension = PanelExtension(\n"
+        "    id='counter',\n"
+        "    version='1.0.0',\n"
+        "    title='Counter',\n"
+        "    router=router,\n"
+        "    static_dir=__import__('pathlib').Path(__file__).parent / 'static',\n"
+        "    entry='index.js',\n"
+        "    settings_schema=Settings,\n"
+        "    on_load=on_load,\n"
+        "    on_unload=on_unload,\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    state.auto_load_builtin = False
+    state.loader = ExtensionLoader(
+        state,
+        builtin_dir=builtin_dir,
+        plugin_dirs=[plugin_dir],
+        service_checker=lambda s: s != "MissingSvc",
+    )
+    app = create_app(state)
+    client = TestClient(app, raise_server_exceptions=False)
+    headers = auth_header(client)
+
+    with client:
+        records = client.portal.call(state.loader.load_all)
+        by_id = {r.ext_id: r for r in records}
+        assert "_template" not in by_id
+        assert by_id["broken_ext"].status == ExtensionStatus.FAILED
+        assert by_id["need_db"].status == ExtensionStatus.UNAVAILABLE
+        assert by_id["need_db"].missing_services == ["MissingSvc"]
+        assert by_id["counter"].status == ExtensionStatus.LOADED
+
+        old_ctx = by_id["counter"].context
+        old_tag = by_id["counter"].asset_version
+        assert old_ctx is not None and old_ctx.active_task_count == 1
+
+        # 接口返回 v1
+        r_v1 = client.get("/api/v1/ext/counter/val", headers=headers)
+        assert r_v1.status_code == 200
+        assert r_v1.json()["data"]["value"] == "v1"
+        assert r_v1.json()["data"]["prefix"] == "hi"
+
+        # 修改设置后在热重载中保留，同时改磁盘代码与静态资源验证热重载生效与指纹更新
+        old_ctx.settings.update({"prefix": "custom"})
+        (good_dir / "helper.py").write_text("VALUE = 'v2-reloaded'\n", encoding="utf-8")
+        (good_dir / "static" / "index.js").write_text("export const V = 2;\n", encoding="utf-8")
+
+        reloaded = client.portal.call(state.loader.reload, "counter")
+        assert reloaded.status == ExtensionStatus.LOADED
+        assert old_ctx.active_task_count == 0
+        assert old_ctx.data.get("unloaded") is True
+        assert reloaded.asset_version != old_tag
+
+        r_v2 = client.get("/api/v1/ext/counter/val", headers=headers)
+        assert r_v2.status_code == 200
+        assert r_v2.json()["data"]["value"] == "v2-reloaded"
+        assert r_v2.json()["data"]["prefix"] == "custom"
+
+        # 卸载后接口返回 404，后台任务归零，动态子模块已从 sys.modules 清除
+        new_ctx = reloaded.context
+        mod_prefix = "_atri_panel_ext.plugin_counter"
+        assert any(k.startswith(mod_prefix) for k in sys.modules)
+        assert client.portal.call(state.loader.unload, "counter") is True
+        assert new_ctx is not None and new_ctx.active_task_count == 0
+        assert not any(k.startswith(mod_prefix) for k in sys.modules)
+        assert client.get("/api/v1/ext/counter/val", headers=headers).status_code == 404
+

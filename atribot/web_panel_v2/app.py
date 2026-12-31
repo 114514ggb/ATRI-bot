@@ -16,6 +16,8 @@ from .core.errors import install_error_handlers
 from .core.logs import install_log_stream, uninstall_log_stream
 from .core.middleware import PanelHttpMiddleware
 from .core.response import ok
+from .extensions import assets as ext_assets
+from .extensions.dispatcher import ExtensionDispatcherApp
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = PACKAGE_DIR / "static"
@@ -28,9 +30,12 @@ API_PREFIX = "/api/v1"
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     state: PanelState = app.state.panel
     handler = install_log_stream(state.hub)
+    if state.auto_load_builtin:
+        await state.loader.load_all()
     try:
         yield
     finally:
+        await state.loader.unload_all()
         uninstall_log_stream(handler)
         await state.jobs.shutdown()
 
@@ -47,11 +52,14 @@ def create_app(state: Optional[PanelState] = None) -> FastAPI:
     app.state.panel = state or PanelState()
 
     install_error_handlers(app)
+    app.add_middleware(ext_assets.ExtensionAssetsMiddleware)
     app.add_middleware(PanelHttpMiddleware)
 
     app.include_router(auth_routes.router, prefix=API_PREFIX)
     app.include_router(jobs.router, prefix=API_PREFIX)
     app.include_router(ws.router, prefix=API_PREFIX)
+    app.include_router(ext_assets.router)
+    app.mount(f"{API_PREFIX}/ext", ExtensionDispatcherApp(app.state.panel, f"{API_PREFIX}/ext"), name="ext_dispatcher")
 
     @app.get(f"{API_PREFIX}/ping")
     @public

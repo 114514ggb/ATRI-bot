@@ -21,6 +21,8 @@ from .security.sessions import SessionStore
 from .stream import StreamHub
 
 if TYPE_CHECKING:
+    from ..extensions.loader import ExtensionLoader
+    from ..extensions.registry import ExtensionRegistry
     from .jobs import JobManager
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -65,12 +67,20 @@ class PanelState:
     ws_revalidate_interval: float = 30.0
     """WS 会话复验与心跳间隔（秒）"""
     jobs: "JobManager" = field(init=False)
+    extensions: "ExtensionRegistry" = field(init=False)
+    loader: "ExtensionLoader" = field(init=False)
+    auto_load_builtin: bool = True
+    """应用启动时是否自动扫描并加载 builtin/ 下的扩展"""
     _master_digest: Optional[str] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        from ..extensions.loader import ExtensionLoader
+        from ..extensions.registry import ExtensionRegistry
         from .jobs import JobManager
 
         self.jobs = JobManager(self.hub)
+        self.extensions = ExtensionRegistry()
+        self.loader = ExtensionLoader(self)
 
     def master_token(self) -> Optional[str]:
         token = self.token_provider() or None
