@@ -57,13 +57,13 @@ courlan==1.5.0
     # via trafilatura
 croniter==7.0.0
     # via atri-bot (pyproject.toml)
-cryptography==51.0.0
+cryptography==51.0.1
     # via pyjwt
 dateparser==1.5.1
     # via htmldate
 docker==7.2.0
     # via atri-bot (pyproject.toml)
-fastapi==0.168.3
+fastapi==0.168.4
     # via atri-bot (pyproject.toml)
 frozenlist==1.8.0
     # via
@@ -75,11 +75,11 @@ h11==0.16.0
     #   uvicorn
 htmldate==1.11.0
     # via trafilatura
-httpcore2==2.18.1
+httpcore2==2.18.2
     # via
     #   -c (workspace)
     #   httpx2
-httpx2==2.18.1
+httpx2==2.18.2
     # via
     #   -c (workspace)
     #   mcp
@@ -102,9 +102,9 @@ lxml==6.2.1
     # via
     #   htmldate
     #   trafilatura
-mcp==2.3.0
+mcp==2.4.1
     # via atri-bot (pyproject.toml)
-mcp-types==2.3.0
+mcp-types==2.4.1
     # via mcp
 multidict==7.3.0
     # via
@@ -113,7 +113,7 @@ multidict==7.3.0
     #   yarl
 numpy==2.5.5
     # via atri-bot (pyproject.toml)
-openai==3.72.0
+openai==3.76.1
     # via atri-bot (pyproject.toml)
 opentelemetry-api==1.46.2
     # via
@@ -154,7 +154,7 @@ python-dateutil==4.0.0
     #   dateparser
     #   htmldate
     #   strictyaml
-python-multipart==0.0.36
+python-multipart==0.0.37
     # via mcp
 pytz==2026.6
     # via dateparser
@@ -168,23 +168,23 @@ referencing==0.37.0
     # via
     #   jsonschema
     #   jsonschema-specifications
-regex==2026.12.10
+regex==2026.12.23
     # via dateparser
 requests==2.34.2
     # via docker
-rpds-py==2026.9.1
+rpds-py==2026.12.2
     # via
     #   jsonschema
     #   referencing
 sniffio==1.3.1
     # via openai
-soupsieve==4.1.5
+soupsieve==4.1.6
     # via
     #   -c (workspace)
     #   beautifulsoup4
 sse-starlette==3.7.1
     # via mcp
-starlette==1.10.0
+starlette==1.11.2
     # via
     #   fastapi
     #   mcp
