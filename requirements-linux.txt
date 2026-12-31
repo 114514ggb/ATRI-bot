@@ -178,7 +178,7 @@ soupsieve==4.1.5
     # via
     #   -c (workspace)
     #   beautifulsoup4
-sse-starlette==3.7.1
+sse-starlette==4.0.1
     # via mcp
 starlette==1.10.0
     # via
