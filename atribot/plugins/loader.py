@@ -249,7 +249,7 @@ class PluginLoader:
         if getattr(instance, "panel", None) is None:
             return
         try:
-            from atribot.web_panel_v2.extensions.plugin_bridge import notify_plugin_loaded
+            from atribot.web_panel.extensions.plugin_bridge import notify_plugin_loaded
 
             await notify_plugin_loaded(instance)
         except Exception:
@@ -259,7 +259,7 @@ class PluginLoader:
         if getattr(instance, "panel", None) is None:
             return
         try:
-            from atribot.web_panel_v2.extensions.plugin_bridge import notify_plugin_unloaded
+            from atribot.web_panel.extensions.plugin_bridge import notify_plugin_unloaded
 
             await notify_plugin_unloaded(instance)
         except Exception:

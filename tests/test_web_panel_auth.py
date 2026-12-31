@@ -10,8 +10,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from atribot.web_panel import deps, session_store
-from atribot.web_panel.routes import auth as auth_routes
+from atribot.web_panel_legacy import deps, session_store
+from atribot.web_panel_legacy.routes import auth as auth_routes
 
 MASTER = "correct-horse-battery-staple-0123456789"
 
@@ -356,7 +356,7 @@ def test_all_api_routes_require_session_auth():
     """除登录 + 免鉴权品牌图（panel/logo）白名单外，所有 HTTP API 路由必须挂 _auth 依赖"""
     from fastapi.routing import APIRoute
 
-    from atribot.web_panel.routes import all_routers
+    from atribot.web_panel_legacy.routes import all_routers
 
     # 该 FastAPI 版本 include_router 为惰性（_IncludedRouter 占位），故直接遍历各子路由
     # 媒体端点（img/audio 标签无法带 Header）在函数体内调用 _require_session 校验会话，

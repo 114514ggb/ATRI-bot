@@ -49,7 +49,7 @@ Copy-Item .env.docker.example .env
 docker compose up -d --build
 ```
 
-面板地址 `http://localhost:5308/admin/`。
+面板地址 `http://localhost:5308/`。
 
 ### docker.sock 说明
 

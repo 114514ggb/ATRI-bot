@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from atribot.core.event_bus.bus import EventBus
     from atribot.core.event_bus.rule import Rule
     from atribot.plugins.runtime import PluginRuntime
-    from atribot.web_panel_v2.extensions.spec import PanelExtension
+    from atribot.web_panel.extensions.spec import PanelExtension
 
 
 class Plugin:

@@ -531,7 +531,7 @@ async def test_webui_pump_retries_on_busy_and_drops_stale_generation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """WebUI 回流：busy 竞态不丢通知且重试成功；旧代际（已删会话）通知被丢弃。"""
-    from atribot.web_panel.routes import chat_engine
+    from atribot.web_panel.services import chat_service as chat_engine
 
     session = chat_engine.ChatSession(999001)
     chat_engine.registry.sessions[999001] = session
@@ -564,7 +564,7 @@ async def test_webui_pump_retries_on_busy_and_drops_stale_generation(
 async def test_webui_session_delete_cancels_background_jobs() -> None:
     """删除 WebUI 会话应联动取消该会话在途后台任务，防止僵尸任务占用配额与串台。"""
     from atribot.core.service_container import container as global_container
-    from atribot.web_panel.routes import chat_engine
+    from atribot.web_panel.services import chat_service as chat_engine
 
     coord = BackgroundTaskCoordinator(default_debounce_seconds=0.01, chat_resolver=lambda _: None)
     global_container.register("BackgroundTaskCoordinator", coord)

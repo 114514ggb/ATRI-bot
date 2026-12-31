@@ -239,10 +239,11 @@ uv run python -m pytest tests/ -q
 
 启动后在本机浏览器访问：
 ```text
-http://localhost:5308/admin/
+http://localhost:5308/
 ```
 - **主令牌优先级**：`assets/config.json` 的 `web_panel.access_token` > `.env` 的 `ATRI_PANEL_TOKEN`（**不会**回退平台 Token，两者皆空时面板接口一律返回 `503`）。若希望仅通过 `.env` 管理口令，请将 `config.json` 中的 `web_panel.access_token` 置空。
 - **会话令牌与防爆破**：登录接口用主令牌换取内存态会话令牌（默认有效期 4 小时，可通过 `web_panel.session_ttl_hours` 在 1~24 小时内调整；登出或轮换主令牌立即吊销全部会话）。连续输错 3 次触发**全局指数锁定**（10 分钟起翻倍，封顶 24 小时，锁定期间即使口令正确也返回 `429`）。
+- **开放接口与文档**：`http://localhost:5308/api/v1/docs`（需登录，OpenAPI 实时汇总主应用与全部已加载扩展路由）；详细调用说明与 curl 示例见 [api.md](../../atribot/web_panel/docs/api.md)，扩展开发见 [extension_guide.md](../../atribot/web_panel/docs/extension_guide.md)，安全加固与部署建议见 [SECURITY.md](../../atribot/web_panel/SECURITY.md)。
 
 ### 5.4 协议端对接与路径映射
 

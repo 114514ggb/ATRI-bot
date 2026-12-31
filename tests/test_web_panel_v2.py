@@ -1,4 +1,4 @@
-"""web_panel_v2 第一批：响应格式、错误体系、会话、登录锁定、默认鉴权"""
+"""ATRI Web 管理面板端到端测试（核心协议、鉴权、WS 流、热插拔扩展、内置扩展与 OpenAPI）"""
 
 from __future__ import annotations
 
@@ -9,11 +9,11 @@ from fastapi import APIRouter
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from atribot.web_panel_v2.app import create_app
-from atribot.web_panel_v2.core.deps import PanelState
-from atribot.web_panel_v2.core.response import Page, ok
-from atribot.web_panel_v2.core.security.login_guard import LoginGuard
-from atribot.web_panel_v2.core.security.sessions import SessionStore
+from atribot.web_panel.app import create_app
+from atribot.web_panel.core.deps import PanelState
+from atribot.web_panel.core.response import Page, ok
+from atribot.web_panel.core.security.login_guard import LoginGuard
+from atribot.web_panel.core.security.sessions import SessionStore
 
 TOKEN = "correct-horse-battery-staple"
 
@@ -258,8 +258,8 @@ def test_public_shell_assets(client: TestClient) -> None:
 
 # --- M2.6 日志脱敏 / M2.7 外网告警 ---
 
-from atribot.web_panel_v2.core.security.redact import RedactFilter, redact  # noqa: E402
-from atribot.web_panel_v2.server import warn_if_exposed  # noqa: E402
+from atribot.web_panel.core.security.redact import RedactFilter, redact  # noqa: E402
+from atribot.web_panel.server import warn_if_exposed  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -309,9 +309,9 @@ import asyncio  # noqa: E402
 
 from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
-from atribot.web_panel_v2.core.jobs import JobManager  # noqa: E402
-from atribot.web_panel_v2.core.logs import StreamLogHandler  # noqa: E402
-from atribot.web_panel_v2.core.stream import StreamHub  # noqa: E402
+from atribot.web_panel.core.jobs import JobManager  # noqa: E402
+from atribot.web_panel.core.logs import StreamLogHandler  # noqa: E402
+from atribot.web_panel.core.stream import StreamHub  # noqa: E402
 
 
 def ws_protocols(client: TestClient) -> list:
@@ -487,7 +487,7 @@ def test_shell_assets_public(client: TestClient) -> None:
 
 
 def test_dev_server_app_works_standalone() -> None:
-    from atribot.web_panel_v2.dev import DEV_TOKEN, create_dev_app
+    from atribot.web_panel.dev import DEV_TOKEN, create_dev_app
 
     app = create_dev_app(fake_logs=False)
     with TestClient(app) as dev_client:
@@ -507,7 +507,7 @@ def test_dev_server_app_works_standalone() -> None:
 
 
 def test_m6_1_manifest_spec_validation(tmp_path) -> None:
-    from atribot.web_panel_v2.extensions import ExtensionSpecError, NavItem, PanelExtension
+    from atribot.web_panel.extensions import ExtensionSpecError, NavItem, PanelExtension
 
     with pytest.raises(ExtensionSpecError):
         PanelExtension(id="Bad-Upper", version="1.0.0", title="坏ID")
@@ -547,7 +547,7 @@ def test_m6_1_manifest_spec_validation(tmp_path) -> None:
 
 def test_m6_2_registry_crud_and_inflight_draining() -> None:
     import asyncio
-    from atribot.web_panel_v2.extensions import (
+    from atribot.web_panel.extensions import (
         ExtensionOrigin,
         ExtensionRecord,
         ExtensionRegistry,
@@ -604,8 +604,8 @@ def test_m6_2_registry_crud_and_inflight_draining() -> None:
 
 def test_m6_3_dispatcher_routes_auth_swap_and_draining(state: PanelState) -> None:
     from fastapi import Depends
-    from atribot.web_panel_v2.core.deps import public
-    from atribot.web_panel_v2.extensions import (
+    from atribot.web_panel.core.deps import public
+    from atribot.web_panel.extensions import (
         ExtensionContext,
         PanelExtension,
         get_ext_context,
@@ -673,7 +673,7 @@ def test_m6_3_dispatcher_routes_auth_swap_and_draining(state: PanelState) -> Non
 
 
 def test_m6_4_extension_static_assets_and_traversal_guard(tmp_path, state: PanelState) -> None:
-    from atribot.web_panel_v2.extensions import PanelExtension
+    from atribot.web_panel.extensions import PanelExtension
 
     secret_outside = tmp_path / "outside.txt"
     secret_outside.write_text("TOP_SECRET", encoding="utf-8")
@@ -732,7 +732,7 @@ def test_m6_4_extension_static_assets_and_traversal_guard(tmp_path, state: Panel
 def test_m6_5_6_7_8_loader_isolation_ctx_tasks_and_hot_reload(tmp_path, state: PanelState) -> None:
     import asyncio
     import sys
-    from atribot.web_panel_v2.extensions import ExtensionLoader, ExtensionStatus
+    from atribot.web_panel.extensions import ExtensionLoader, ExtensionStatus
 
     builtin_dir = tmp_path / "builtin"
     plugin_dir = tmp_path / "plugins"
@@ -751,7 +751,7 @@ def test_m6_5_6_7_8_loader_isolation_ctx_tasks_and_hot_reload(tmp_path, state: P
     need_svc_dir = builtin_dir / "need_db"
     need_svc_dir.mkdir()
     (need_svc_dir / "extension.py").write_text(
-        "from atribot.web_panel_v2.extensions import PanelExtension\n"
+        "from atribot.web_panel.extensions import PanelExtension\n"
         "extension = PanelExtension(id='need_db', version='1.0.0', title='NeedDB', requires_services=['MissingSvc'])\n",
         encoding="utf-8",
     )
@@ -765,8 +765,8 @@ def test_m6_5_6_7_8_loader_isolation_ctx_tasks_and_hot_reload(tmp_path, state: P
         "import asyncio\n"
         "from fastapi import APIRouter, Depends\n"
         "from pydantic import BaseModel\n"
-        "from atribot.web_panel_v2.core.response import ok\n"
-        "from atribot.web_panel_v2.extensions import ExtensionContext, PanelExtension, get_ext_context\n"
+        "from atribot.web_panel.core.response import ok\n"
+        "from atribot.web_panel.extensions import ExtensionContext, PanelExtension, get_ext_context\n"
         "from .helper import VALUE\n"
         "\n"
         "class Settings(BaseModel):\n"
@@ -863,7 +863,7 @@ def test_m6_5_6_7_8_loader_isolation_ctx_tasks_and_hot_reload(tmp_path, state: P
 
 def test_m6_9_enabled_persistence_and_third_party_default_disabled(tmp_path) -> None:
     import json
-    from atribot.web_panel_v2.extensions import (
+    from atribot.web_panel.extensions import (
         ConfigExtensionStateBackend,
         ExtensionLoader,
         ExtensionStatus,
@@ -878,7 +878,7 @@ def test_m6_9_enabled_persistence_and_third_party_default_disabled(tmp_path) -> 
 
     (builtin_dir / "core_ext").mkdir()
     (builtin_dir / "core_ext" / "extension.py").write_text(
-        "from atribot.web_panel_v2.extensions import PanelExtension\n"
+        "from atribot.web_panel.extensions import PanelExtension\n"
         "extension = PanelExtension(id='core_ext', version='1.0.0', title='CoreExt')\n",
         encoding="utf-8",
     )
@@ -886,7 +886,7 @@ def test_m6_9_enabled_persistence_and_third_party_default_disabled(tmp_path) -> 
     (plugin_dir / "third_ext").mkdir()
     (plugin_dir / "third_ext" / "extension.py").write_text(
         "from pydantic import BaseModel\n"
-        "from atribot.web_panel_v2.extensions import PanelExtension\n"
+        "from atribot.web_panel.extensions import PanelExtension\n"
         "class Cfg(BaseModel):\n"
         "    limit: int = 10\n"
         "extension = PanelExtension(id='third_ext', version='1.0.0', title='ThirdExt', settings_schema=Cfg)\n",
@@ -954,7 +954,7 @@ def test_m6_9_enabled_persistence_and_third_party_default_disabled(tmp_path) -> 
 
 
 def test_m6_10_11_extensions_manifest_and_admin_endpoints_and_ws_events(tmp_path) -> None:
-    from atribot.web_panel_v2.extensions import (
+    from atribot.web_panel.extensions import (
         ExtensionLoader,
         MemoryExtensionStateBackend,
     )
@@ -967,7 +967,7 @@ def test_m6_10_11_extensions_manifest_and_admin_endpoints_and_ws_events(tmp_path
     # 核心 extensions 自身保护不可禁用
     (builtin_dir / "extensions").mkdir()
     (builtin_dir / "extensions" / "extension.py").write_text(
-        "from atribot.web_panel_v2.extensions import NavItem, PanelExtension\n"
+        "from atribot.web_panel.extensions import NavItem, PanelExtension\n"
         "extension = PanelExtension(id='extensions', version='1.0.0', title='扩展管理', nav=[NavItem(view='extensions', title='扩展管理', group='系统', order=850)])\n",
         encoding="utf-8",
     )
@@ -979,8 +979,8 @@ def test_m6_10_11_extensions_manifest_and_admin_endpoints_and_ws_events(tmp_path
         "from pathlib import Path\n"
         "from fastapi import APIRouter, Depends\n"
         "from pydantic import BaseModel, Field\n"
-        "from atribot.web_panel_v2.core.response import ok\n"
-        "from atribot.web_panel_v2.extensions import ExtensionContext, NavItem, PanelExtension, get_ext_context\n"
+        "from atribot.web_panel.core.response import ok\n"
+        "from atribot.web_panel.extensions import ExtensionContext, NavItem, PanelExtension, get_ext_context\n"
         "MSG = 'hello-v1'\n"
         "class Settings(BaseModel):\n"
         "    count: int = Field(default=3, ge=1, le=20)\n"
@@ -1105,7 +1105,7 @@ def test_m6_14_plugin_manager_panel_bridge(tmp_path) -> None:
     from atribot.core.service_container import container
     from atribot.plugins.loader import PluginLoader
     from atribot.plugins.registry import unregister
-    from atribot.web_panel_v2.extensions import (
+    from atribot.web_panel.extensions import (
         ExtensionLoader,
         MemoryExtensionStateBackend,
     )
@@ -1120,8 +1120,8 @@ def test_m6_14_plugin_manager_panel_bridge(tmp_path) -> None:
     (pkg_dir / "__init__.py").write_text(
         "from fastapi import APIRouter\n"
         "from atribot.plugins.plugin import Plugin\n"
-        "from atribot.web_panel_v2.core.response import ok\n"
-        "from atribot.web_panel_v2.extensions import PanelExtension\n"
+        "from atribot.web_panel.core.response import ok\n"
+        "from atribot.web_panel.extensions import PanelExtension\n"
         "\n"
         "VAL = 'p-v1'\n"
         "router = APIRouter()\n"
@@ -1199,8 +1199,8 @@ def test_m6_14_plugin_manager_panel_bridge(tmp_path) -> None:
 def test_m6_15_16_template_copy_and_builtin_extensions_page(tmp_path) -> None:
     import shutil
     from pathlib import Path
-    from atribot.web_panel_v2.app import PACKAGE_DIR
-    from atribot.web_panel_v2.extensions import (
+    from atribot.web_panel.app import PACKAGE_DIR
+    from atribot.web_panel.extensions import (
         ExtensionLoader,
         MemoryExtensionStateBackend,
     )
@@ -1266,7 +1266,7 @@ def test_m6_15_16_template_copy_and_builtin_extensions_page(tmp_path) -> None:
 
 
 def _make_builtin_panel() -> tuple[PanelState, TestClient, dict]:
-    from atribot.web_panel_v2.extensions import MemoryExtensionStateBackend
+    from atribot.web_panel.extensions import MemoryExtensionStateBackend
 
     st = PanelState(
         token_provider=lambda: TOKEN,
@@ -1280,7 +1280,7 @@ def _make_builtin_panel() -> tuple[PanelState, TestClient, dict]:
 
 def test_m7_builtin_manifest_and_dashboard(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
-    from atribot.web_panel_v2.builtin.dashboard import service as dash_svc
+    from atribot.web_panel.builtin.dashboard import service as dash_svc
 
     class FakeDB:
         async def execute_SQL(self, sql: str, args=None):
@@ -1362,7 +1362,7 @@ def test_m7_builtin_manifest_and_dashboard(monkeypatch: pytest.MonkeyPatch) -> N
 def test_m7_2_personas_crud_and_path_safety(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     import json
     from types import SimpleNamespace
-    from atribot.web_panel_v2.builtin.personas import service as persona_svc
+    from atribot.web_panel.builtin.personas import service as persona_svc
 
     persona_dir = tmp_path / "personas"
     persona_dir.mkdir()
@@ -1432,7 +1432,7 @@ def test_m7_2_personas_crud_and_path_safety(tmp_path, monkeypatch: pytest.Monkey
 
 def test_m7_3_memory_cursor_crud_and_consolidate_job(monkeypatch: pytest.MonkeyPatch) -> None:
     import time
-    from atribot.web_panel_v2.builtin.memory import service as mem_svc
+    from atribot.web_panel.builtin.memory import service as mem_svc
 
     rows_store = [
         {
@@ -1562,7 +1562,7 @@ def test_m7_3_memory_cursor_crud_and_consolidate_job(monkeypatch: pytest.MonkeyP
 def test_m7_4_data_cursor_pages_and_commands(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
     from atribot.core.command.command_parsing import Command
-    from atribot.web_panel_v2.builtin.data import service as data_svc
+    from atribot.web_panel.builtin.data import service as data_svc
 
     groups = [{"group_id": 100 + i, "group_name": f"测试群{i}"} for i in range(1, 5)]
     users = [
@@ -1707,10 +1707,10 @@ def test_m7_5_logs_files_history_and_redaction(tmp_path) -> None:
 # --- M7.6–M7.14（除 chat）新增内置扩展测试 & v2 默认开启校验 ---------------
 
 
-def test_v2_enabled_by_default_and_admin_redirect() -> None:
+def test_all_builtin_extensions_loaded_and_admin_redirect() -> None:
     from atribot.core.atri_config import CONFIG_DEFAULTS
 
-    assert CONFIG_DEFAULTS["web_panel"]["v2"] is True
+    assert "v2" not in CONFIG_DEFAULTS["web_panel"]
 
     _, cli, headers = _make_builtin_panel()
     with cli:
@@ -1747,7 +1747,7 @@ def test_m7_6_7_8_config_supplier_mcp_crud_mask_and_rollback(
 ) -> None:
     import json
     from types import SimpleNamespace
-    from atribot.web_panel_v2.core import config_io
+    from atribot.web_panel.core import config_io
 
     cfg_path = tmp_path / "config.json"
     supplier_path = tmp_path / "supplier_config.json"
@@ -1888,10 +1888,10 @@ def test_m7_9_10_11_12_14_tools_database_terminal_system(
     import json
     from types import SimpleNamespace
     from atribot.LLMchat.MCP.tool_model import LocalTool
-    from atribot.web_panel_v2.builtin.database import service as db_svc
-    from atribot.web_panel_v2.builtin.system import service as sys_svc
-    from atribot.web_panel_v2.builtin.tools import service as tools_svc
-    from atribot.web_panel_v2.core import config_io
+    from atribot.web_panel.builtin.database import service as db_svc
+    from atribot.web_panel.builtin.system import service as sys_svc
+    from atribot.web_panel.builtin.tools import service as tools_svc
+    from atribot.web_panel.core import config_io
 
     cfg_path = tmp_path / "config.json"
     raw_cfg = {
@@ -2016,8 +2016,8 @@ def test_m7_13a_chat_sessions_crud_and_static_entry(
 ) -> None:
     import json
     from types import SimpleNamespace
-    from atribot.web_panel_v2.core import config_io
-    from atribot.web_panel_v2.services import chat_service
+    from atribot.web_panel.core import config_io
+    from atribot.web_panel.services import chat_service
 
     # 隔离会话表与配置
     monkeypatch.setattr(chat_service.registry, "sessions", {})
@@ -2150,7 +2150,7 @@ def test_m7_13b_chat_stream_topic_edit_and_stop(
 ) -> None:
     import asyncio
     from types import SimpleNamespace
-    from atribot.web_panel_v2.services import chat_service
+    from atribot.web_panel.services import chat_service
 
     monkeypatch.setattr(chat_service.registry, "sessions", {})
     monkeypatch.setattr(
@@ -2328,7 +2328,7 @@ def test_m7_13c_chat_attachments_upload_limits_and_sanitization(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from atribot.web_panel_v2.services import chat_service
+    from atribot.web_panel.services import chat_service
 
     upload_folder = tmp_path / "uploads"
     chat_service.set_upload_dir_override(upload_folder)
@@ -2391,7 +2391,7 @@ async def test_m7_13_background_tool_routes_to_v2_chat_service(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from atribot.LLMchat.MCP.background_tool import BackgroundOrigin, BackgroundTaskCoordinator
-    from atribot.web_panel_v2.services import chat_service
+    from atribot.web_panel.services import chat_service
 
     monkeypatch.setattr(chat_service.registry, "sessions", {})
     session = chat_service.ChatSession(777)
@@ -2421,5 +2421,55 @@ async def test_m7_13_background_tool_routes_to_v2_chat_service(
     finally:
         await coord.cleanup()
         chat_service.registry.sessions.pop(777, None)
+
+
+# --- M8.2 受鉴权动态 OpenAPI 与同源文档页 ---
+
+
+def test_m8_2_openapi_json_requires_auth_and_aggregates_extensions() -> None:
+    _, cli, headers = _make_builtin_panel()
+    with cli:
+        # 1) 未鉴权访问 openapi.json 一律 401
+        unauth = cli.get("/api/v1/openapi.json")
+        assert unauth.status_code == 401
+
+        # 2) 登录后返回完整规范：包含主应用路径、安全方案与已加载扩展路由
+        resp = cli.get("/api/v1/openapi.json", headers=headers)
+        assert resp.status_code == 200
+        spec = resp.json()
+        assert spec["openapi"].startswith("3.")
+        assert "BearerAuth" in spec["components"]["securitySchemes"]
+        paths = spec["paths"]
+
+        # 核心路径
+        assert "/api/v1/auth/login" in paths
+        assert "/api/v1/extensions" in paths
+
+        # 内置扩展子应用路由被合并并带上 /api/v1/ext/<id> 前缀
+        assert "/api/v1/ext/chat/info" in paths
+        assert "/api/v1/ext/chat/sessions" in paths
+        assert "/api/v1/ext/dashboard/status" in paths
+
+        # 带 schema 引用的扩展模型被重写为唯一前缀名，避免跨扩展重名冲突
+        schemas = spec["components"]["schemas"]
+        assert any(k.startswith("chat__") for k in schemas)
+        assert any(k.startswith("dashboard__") for k in schemas)
+        for path_item in paths.values():
+            for op in path_item.values():
+                if isinstance(op, dict):
+                    assert "operationId" in op or "summary" in op or "responses" in op
+
+        # 3) 同源文档页外壳可访问（公开端点），内嵌脚本无内联代码
+        docs = cli.get("/api/v1/docs")
+        assert docs.status_code == 200
+        assert "/static/shell/docs.js" in docs.text
+        assert "/static/shell/docs.css" in docs.text
+
+        # 4) docs.js / docs.css 静态资源可正常获取
+        js = cli.get("/static/shell/docs.js")
+        css = cli.get("/static/shell/docs.css")
+        assert js.status_code == 200 and "openapi.json" in js.text
+        assert css.status_code == 200 and ".docs-op" in css.text
+
 
 

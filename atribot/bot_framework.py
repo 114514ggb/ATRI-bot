@@ -1,12 +1,7 @@
 import asyncio
-import contextlib
 import os
 from logging import Logger
 from typing import Any, Awaitable
-
-import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import RedirectResponse
 
 from atribot.common_utils.http_client import HTTPClient
 from atribot.common_utils.net_utils import try_bind_port
@@ -104,10 +99,8 @@ class BotFramework:
         """标记是否已经完成关闭"""
         self._platform_manager: PlatformManager | None = None
         """平台管理器实例"""
-        self._admin_server: uvicorn.Server | None = None
-        """管理面板的 uvicorn 服务器，关闭时用于通知其平滑退出"""
-        self._admin_v2: Any = None
-        """web_panel.v2 开启时的新面板（PanelServer）"""
+        self._admin_panel: Any = None
+        """Web 管理面板服务器实例（PanelServer）"""
 
     @classmethod
     async def create(cls):
@@ -248,46 +241,10 @@ class BotFramework:
             )
             return
 
-        if self.config.web_panel.v2:
-            from atribot.web_panel_v2.server import PanelServer
+        from atribot.web_panel.server import PanelServer
 
-            self._admin_v2 = PanelServer(admin_host, admin_port)
-            await self._admin_v2.start(sock)
-            return
-
-        from atribot.web_panel.panel_router import (
-            _ensure_log_handler,
-            install_security_headers,
-            mount_static,
-        )
-        from atribot.web_panel.panel_router import router as admin_router
-
-        _ensure_log_handler()
-
-        admin_app = FastAPI(title="ATRI Admin Panel", docs_url=None, redoc_url=None, openapi_url=None)
-        admin_app.include_router(admin_router)
-        mount_static(admin_app)
-        install_security_headers(admin_app)
-
-        @admin_app.get("/", include_in_schema=False)
-        async def _redirect_to_admin():
-            """访问根路径时重定向到管理面板"""
-            return RedirectResponse(url="/admin/")
-
-        cfg = uvicorn.Config(
-            admin_app,
-            host=admin_host,
-            port=admin_port,
-            log_level="warning",
-            timeout_graceful_shutdown=3,
-        )
-        server = uvicorn.Server(cfg)
-
-        server.capture_signals = lambda: contextlib.nullcontext()
-        self._admin_server = server
-        self.log.info(f"管理面板已就绪: http://{admin_host}:{admin_port}/admin/")
-        # 传入预绑定的 socket：绕开 uvicorn 绑定失败时内部 sys.exit 拖垮整个进程的分支
-        await server.serve(sockets=[sock])
+        self._admin_panel = PanelServer(admin_host, admin_port)
+        await self._admin_panel.start(sock)
 
     def _admin_panel_address(self) -> tuple[str, int]:
         """面板监听地址：环境变量 > config.web_panel > 默认 5125"""
@@ -369,16 +326,10 @@ class BotFramework:
 
     async def _stop_admin_panel(self) -> None:
         """通知管理面板平滑退出"""
-        v2 = self._admin_v2
-        if v2 is not None:
-            if not v2.running:
-                return
-            v2.stop()
-        else:
-            server = self._admin_server
-            if server is None or server.should_exit:
-                return
-            server.should_exit = True
+        panel = self._admin_panel
+        if panel is None or not panel.running:
+            return
+        panel.stop()
 
         panel_task = next(
             (t for t in self._background_tasks if t.get_name() == "BotFramework.admin_panel"),
@@ -391,10 +342,8 @@ class BotFramework:
             await asyncio.wait_for(asyncio.shield(panel_task), timeout=8.0)
         except (TimeoutError, asyncio.CancelledError):
             # 强制退出标记：确保 panel_task 随后被取消时 uvicorn 能立即停下
-            if self._admin_server is not None:
-                self._admin_server.force_exit = True
-            if self._admin_v2 is not None:
-                self._admin_v2.stop(force=True)
+            if self._admin_panel is not None:
+                self._admin_panel.stop(force=True)
 
     async def _cancel_background_tasks(self) -> None:
         """取消并等待所有受控后台任务"""

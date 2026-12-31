@@ -127,37 +127,31 @@ class ConcurrencyLimitExceeded(RuntimeError):
 
 
 def _resolve_webui_chat_engine(session_id: int | None = None) -> Any | None:
-    """解析当前活跃的 WebUI 聊天引擎模块（优先匹配持有该活动会话或已启用 v2 面板的引擎，兼容旧 web_panel）"""
-    v2_engine: Any | None = None
-    v1_engine: Any | None = None
+    """解析当前活跃的 WebUI 聊天引擎模块（优先新版 atribot.web_panel.services.chat_service，回退兼容 web_panel_legacy）"""
+    cur_engine: Any | None = None
+    legacy_engine: Any | None = None
     try:
-        from atribot.web_panel_v2.services import chat_service as _v2
+        from atribot.web_panel.services import chat_service as _cur
 
-        v2_engine = _v2
+        cur_engine = _cur
     except Exception:
         pass
     try:
-        from atribot.web_panel.routes import chat_engine as _v1
+        from atribot.web_panel_legacy.routes import chat_engine as _leg
 
-        v1_engine = _v1
+        legacy_engine = _leg
     except Exception:
         pass
 
     if session_id is not None:
-        if v2_engine is not None and v2_engine.registry.get(session_id) is not None:
-            return v2_engine
-        if v1_engine is not None and v1_engine.registry.get(session_id) is not None:
-            return v1_engine
+        if cur_engine is not None and cur_engine.registry.get(session_id) is not None:
+            return cur_engine
+        if legacy_engine is not None and legacy_engine.registry.get(session_id) is not None:
+            return legacy_engine
 
-    if v2_engine is not None and getattr(v2_engine, "has_active_hub", lambda: False)():
-        return v2_engine
-    try:
-        cfg = container.get("config")
-        if bool(getattr(getattr(cfg, "web_panel", None), "v2", True)) and v2_engine is not None:
-            return v2_engine
-    except Exception:
-        pass
-    return v2_engine or v1_engine
+    if cur_engine is not None and getattr(cur_engine, "has_active_hub", lambda: False)():
+        return cur_engine
+    return cur_engine or legacy_engine
 
 
 @dataclass(slots=True)

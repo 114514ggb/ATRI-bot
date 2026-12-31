@@ -113,10 +113,11 @@
 
 ### 🖥️ Web 管理面板
 
-Bot 启动时以同进程受控后台任务拉起 FastAPI Web 管理面板（路由前缀 `/admin/`，异常不波及主服务）：
+Bot 启动时以同进程受控后台任务拉起 FastAPI Web 管理面板（根路径 `/`，兼容 `/admin/` 自动跳转，异常不波及主服务）：
 
 - **可视化运维与热更新**：在线编辑 `config.json` / 供应商 / MCP 配置（保存自动 `.bak` 备份与一键回滚，修改模型、白名单、工具预设、关键词、Token 预算等**保存即热生效**）、数据库浏览与 SQL 控制台、记忆检索管理、人设切换、实时日志流，以及**浏览器内直连沙盒的 WebSocket 交互终端**，完整适配移动端。
 - **Web 多会话在线聊天**：在浏览器内直接与 Bot 对话，支持多会话管理、推理与工具调用流式展示、附件上传及专属 `webui` 工具预设。
+- **可热插拔扩展架构 + OpenAPI**：所有内置功能（`dashboard` / `chat` / `config` / `memory` 等）以与第三方扩展完全一致的结构热加载，单个扩展失败不影响外壳；单条 WebSocket `/api/v1/stream` 统一订阅实时主题；内置受鉴权的 OpenAPI 文档页（`/api/v1/docs`）与同源组件库（`#/ui-gallery`）。
 - **会话令牌与防爆破**：主令牌仅在登录时换取固定有效期的内存会话令牌（默认 4h，到期自动登出，改密即刻吊销全量会话）；连续 3 次登录失败触发全局指数退避锁定（10 分钟起翻倍至 24 小时）。
 
 ### 🛠️ 其他实用功能
@@ -148,7 +149,7 @@ docker build -t atri-sandbox:latest -f atribot/LLMchat/sandbox/Dockerfile .
 
 # 3. 启动 PostgreSQL(含 pgvector + pgroonga) 与 ATRI-bot
 docker compose up -d --build
-# 管理面板默认地址（仅绑定本机）：http://localhost:5308/admin/
+# 管理面板默认地址（仅绑定本机）：http://localhost:5308/
 ```
 
 **方式 B：本地 `uv` 运行（推荐开发调试，数据库可复用 `docker compose up -d db`）**
@@ -174,7 +175,7 @@ uv run python -m pytest tests/ -q
 | 🤖 **[QQ 官方机器人适配器（qqbot）](./atribot/docs/qqbot-adapter.md)** | 免第三方协议端直连 QQ 开放平台 API v2 的申请、配置、OpenID 映射与平台能力差异说明 |
 | 🐳 **[代码沙盒 Dockerfile 教程](./atribot/docs/沙盒Dockerfile教程.md)** | `atri-sandbox` 镜像构建、预装科学计算库说明、自定义软件包扩展与常见问题 |
 | 🔧 **[LLM 工具编写指南](./atribot/LLMchat/tools/README.md)** | 本地 Function Calling 工具目录约定、`message_data` 上下文注入、沙盒工具规范与热重载 |
-| 🌐 **[Web 管理面板 API 文档](./atribot/web_panel/API.md)** | 管理面板 HTTP / WebSocket 接口定义、鉴权会话机制与 `dev_server` 前端独立调试 |
+| 🌐 **[Web 管理面板 API 与扩展指南](./atribot/web_panel/docs/api.md)** | 开放 HTTP / WebSocket 协议、登录与会话机制、curl 调用示例与扩展开发指南（[extension_guide.md](./atribot/web_panel/docs/extension_guide.md)） |
 
 ---
 ## 📂 项目结构
@@ -274,13 +275,15 @@ ATRI-main/
 │  │  ├─group_manager/          # 群管理 + AC 自动机关键词回复 + 加群审批
 │  │  └─poke_reaction/          # 戳一戳反馈
 │  ├─log/                       # 运行时日志（每日轮转，保留 7 天）
-│  └─web_panel/                 # 🖥️ Web 管理面板
-│     ├─panel_router.py         # 面板路由挂载与静态资源
-│     ├─deps.py / session_store.py # 会话令牌鉴权、失败锁定与共享依赖
-│     ├─dev_server.py / API.md  # 开发服务器（mock 环境）与接口文档
-│     ├─routes/                 # 12+ 组后端路由（chat / config / sandbox / terminal / memory / ...）
-│     ├─templates/              # 页面模板
-│     └─static/                 # 前端资源（JS / CSS）
+│  └─web_panel/                 # 🖥️ Web 管理面板（热插拔扩展架构）
+│     ├─app.py / server.py      # FastAPI 应用工厂与 uvicorn 启停
+│     ├─core/                   # 统一响应/错误、会话鉴权、锁定、单一 WS 流、日志脱敏、OpenAPI
+│     ├─extensions/             # PanelExtension 加载器/注册表/分发器/静态资源/插件桥接
+│     ├─builtin/                # 内置扩展（dashboard / chat / config / memory / tools / ...）
+│     ├─services/               # 无 FastAPI 依赖的共享业务层（如 chat_service）
+│     ├─docs/                   # api.md（调用说明）与 extension_guide.md（扩展开发指南）
+│     ├─templates/              # 外壳与 API 文档页面
+│     └─static/{shell,sdk}/     # 前端外壳、SDK（api/router/stream）与 <atri-*> 组件库
 ├─docker/                       # 🐳 Docker 相关资源
 │  ├─db/                        # 数据库初始化脚本 (info.sql) 与扩展镜像
 │  └─python/                    # 应用容器构建与运行时配置生成脚本
@@ -335,7 +338,7 @@ EventBus (按 PostType + Rule.order / priority 并发分发)
 | `TimeTriggerSupervisor` | 定时任务调度器，支持一次性延迟任务、固定间隔循环和 Cron 表达式 |
 | `MediaProcessor` & `MessageSender` | 多模态输入转文本缓存，以及 AI 输出专用格式化（LaTeX 公式/表情标签→图片 CQ、失败自动降级纯文本） |
 | `PermissionsManagement` | 四级权限校验（0 黑名单 → 1 普通用户 → 2 管理员 → 3 Root） |
-| `web_panel/` Web 管理面板 | 同进程受控后台任务（默认绑定 `127.0.0.1`，路由前缀 `/admin/`），提供配置热编辑、在线流式聊天、沙盒终端等能力 |
+| `web_panel/` Web 管理面板 | 同进程受控后台任务（默认绑定 `127.0.0.1`，根路径 `/`），热插拔扩展架构，提供配置热编辑、在线流式聊天、沙盒终端与受鉴权 OpenAPI 文档等能力 |
 
 ---
 

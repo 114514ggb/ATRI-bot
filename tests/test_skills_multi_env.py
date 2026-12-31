@@ -332,7 +332,7 @@ async def test_webui_and_subagent_inject_available_skills_prompt(
 
     from atribot.LLMchat.MCP.tool_calls import ToolCalls
     from atribot.LLMchat.tools import sub_agent as sub_agent_mod
-    from atribot.web_panel.routes import chat_engine
+    from atribot.web_panel.services import chat_service as chat_engine
     from tests.support.fakes import FakeToolCalls
 
     skills_dir = _make_sample_skills_dir(tmp_path)
