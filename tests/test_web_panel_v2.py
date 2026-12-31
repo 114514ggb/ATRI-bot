@@ -254,3 +254,50 @@ def test_public_shell_assets(client: TestClient) -> None:
     assert client.get("/").status_code == 200
     assert client.get("/static/shell/main.js").status_code == 200
     assert client.get("/static/sdk/api.js").status_code == 200
+
+
+# --- M2.6 日志脱敏 / M2.7 外网告警 ---
+
+from atribot.web_panel_v2.core.security.redact import RedactFilter, redact  # noqa: E402
+from atribot.web_panel_v2.server import warn_if_exposed  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "raw, secret",
+    [
+        ("Authorization: Bearer abcDEF123.xyz", "abcDEF123.xyz"),
+        ("GET /api/v1/stream?token=s3cr3t&x=1", "s3cr3t"),
+        ('{"token": "tok-value", "a": 1}', "tok-value"),
+        ("{'password': 'p@ss word'}", "p@ss word"),
+        ("access_token=zzz", "zzz"),
+    ],
+)
+def test_redact_masks_secrets(raw: str, secret: str) -> None:
+    assert secret not in redact(raw)
+
+
+def test_redact_filter_on_logger(caplog: pytest.LogCaptureFixture) -> None:
+    logger = logging.getLogger("atri-bot.WebPanel.redact-test")
+    logger.addFilter(RedactFilter())
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        logger.info("login body %s", {"token": "very-secret"})
+        try:
+            raise ValueError("password=hunter2")
+        except ValueError:
+            logger.exception("boom")
+    text = caplog.text
+    assert "very-secret" not in text and "hunter2" not in text
+
+
+def test_login_logs_have_no_token(client: TestClient, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.DEBUG):
+        key = login(client).json()["data"]["token"]
+        client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {key}"})
+    assert TOKEN not in caplog.text and key not in caplog.text
+
+
+@pytest.mark.parametrize("host, warned", [("127.0.0.1", False), ("localhost", False), ("::1", False), ("0.0.0.0", True), ("192.168.1.2", True)])
+def test_warn_if_exposed(host: str, warned: bool, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="atri-bot.WebPanel"):
+        assert warn_if_exposed(host) is warned
+    assert ("HTTPS" in caplog.text) is warned
