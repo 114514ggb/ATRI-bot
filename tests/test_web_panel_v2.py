@@ -467,3 +467,7 @@ def test_shell_assets_public(client: TestClient) -> None:
         assert client.get(path).status_code == 200
     for path in ("/static/sdk/router.js", "/static/sdk/stream.js", "/static/sdk/theme.js"):
         assert client.get(path).status_code == 200
+    assert "/static/sdk/styles/components.css" in html
+    for path in ("/static/sdk/ui/index.js", "/static/sdk/ui/base.js", "/static/sdk/ui/inputs.js",
+                 "/static/sdk/styles/components.css", "/static/shell/gallery.js"):
+        assert client.get(path).status_code == 200

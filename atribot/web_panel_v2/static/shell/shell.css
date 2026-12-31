@@ -47,4 +47,7 @@ input { background: var(--surface); color: var(--text); }
   font: var(--font-mono); white-space: pre-wrap;
 }
 .log-line[data-level="WARNING"] { color: var(--warning); }
-.log-line[data-level="ERROR"], .log-line[data-level="CRITICAL"] { color: var(--danger); }
+.log-line[data-level="ERROR"], .log-line[data-level="CRITICAL"] { color: var(--danger); }.gallery-section { margin-bottom: 24px; }
+.gallery-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.gallery-form { display: grid; gap: var(--space); max-width: 420px; }
+.gallery-output { padding: var(--space); background: var(--surface-2); border-radius: var(--radius); font: var(--font-mono); }

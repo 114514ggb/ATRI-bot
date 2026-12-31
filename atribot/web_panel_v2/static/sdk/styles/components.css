@@ -1,0 +1,34 @@
+/* 组件样式：只引用 tokens.css 里的变量 */
+atri-button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 6px 14px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); color: var(--text); cursor: pointer; user-select: none;
+  font: var(--font); line-height: 1.4;
+}
+atri-button:hover { border-color: var(--primary); }
+atri-button:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+atri-button[variant="primary"] { background: var(--primary); border-color: var(--primary); color: var(--primary-text); }
+atri-button[variant="danger"] { background: var(--danger); border-color: var(--danger); color: #fff; }
+atri-button[variant="ghost"] { background: transparent; border-color: transparent; }
+atri-button[variant="ghost"]:hover { background: var(--surface-2); }
+atri-button[size="sm"] { padding: 2px 8px; font-size: 12px; }
+atri-button[disabled], atri-button[loading], atri-button[aria-disabled] { opacity: .6; cursor: not-allowed; }
+atri-button[loading]::before {
+  content: ""; width: 1em; height: 1em; border: 2px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: atri-spin .8s linear infinite;
+}
+@keyframes atri-spin { to { transform: rotate(360deg); } }
+
+.atri-field { display: flex; flex-direction: column; gap: 4px; }
+.atri-field-label { font-weight: 500; }
+.atri-field[required] .atri-field-label::after { content: " *"; color: var(--danger); }
+.atri-field-control {
+  width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); color: var(--text); font: inherit;
+}
+textarea.atri-field-control { resize: vertical; min-height: 2.5em; }
+.atri-field-control:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 25%, transparent); }
+.atri-field-control:disabled { background: var(--surface-2); color: var(--muted); cursor: not-allowed; }
+.atri-field[invalid] .atri-field-control { border-color: var(--danger); }
+.atri-field-hint { font-size: 12px; color: var(--muted); }
+.atri-field-hint.is-error { color: var(--danger); }

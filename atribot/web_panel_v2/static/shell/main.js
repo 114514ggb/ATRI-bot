@@ -3,6 +3,7 @@ import { api, auth, events } from '/static/sdk/api.js';
 import { Router } from '/static/sdk/router.js';
 import { stream } from '/static/sdk/stream.js';
 import { toggleTheme } from '/static/sdk/theme.js';
+import { galleryView } from '/static/shell/gallery.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -108,7 +109,7 @@ const STREAM_LABELS = {
 };
 
 const router = new Router($('content'));
-router.register('/', homeView).register('/logs', logsView);
+router.register('/', homeView).register('/logs', logsView).register('/ui-gallery', galleryView);
 
 function renderNav() {
   const nav = $('nav');
