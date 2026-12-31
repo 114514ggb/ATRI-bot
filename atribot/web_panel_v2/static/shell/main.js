@@ -1,14 +1,21 @@
-// 外壳：登录页（锁定倒计时）、布局、会话到期自动退出
-import { api, auth, events } from '/static/sdk/api.js';
-import { Router } from '/static/sdk/router.js';
-import { stream } from '/static/sdk/stream.js';
-import { toggleTheme } from '/static/sdk/theme.js';
+// 外壳：登录页（锁定倒计时）、布局、动态扩展加载与热刷新（M6.12–M6.13）、会话到期自动退出
+import {
+  Router,
+  api,
+  auth,
+  createExtApi,
+  createExtStream,
+  events,
+  stream,
+  toggleTheme,
+} from '/static/sdk/index.js';
 import { galleryView } from '/static/shell/gallery.js';
 
 const $ = (id) => document.getElementById(id);
 
 let lockTimer = null;
 let sessionTimer = null;
+let unsubExtChanged = null;
 
 function showLogin(message = '') {
   clearInterval(sessionTimer);
@@ -79,6 +86,12 @@ const logsView = {
   },
 };
 
+const CORE_ROUTES = [
+  { path: '/', title: '概览', group: '', order: 0, view: homeView },
+  { path: '/logs', title: '日志', group: '', order: 50, view: logsView },
+  { path: '/ui-gallery', title: '组件', group: '开发', order: 900, view: galleryView },
+];
+
 const STREAM_LABELS = {
   connecting: '连接中…',
   open: '已连接',
@@ -88,23 +101,186 @@ const STREAM_LABELS = {
 };
 
 const router = new Router($('content'));
-router.register('/', homeView).register('/logs', logsView).register('/ui-gallery', galleryView);
+
+/** 当前已注册的扩展路由路径集合，以及所有导航项展示列表 */
+const extRoutePaths = new Set();
+let navEntries = [];
+
+function registerCoreRoutes() {
+  for (const item of CORE_ROUTES) router.register(item.path, item.view);
+}
+registerCoreRoutes();
+
+function resolveViewDefinition(mod, viewName) {
+  const exported = mod?.views && typeof mod.views === 'object' ? mod.views[viewName] : null;
+  const candidate = exported || mod?.default || mod;
+  if (typeof candidate === 'function') return { mount: candidate };
+  if (candidate && typeof candidate.mount === 'function') return candidate;
+  throw new Error(`扩展入口未导出有效的视图对象（缺少 mount(container, ctx)）`);
+}
+
+function createExtensionView(ext, navItem) {
+  let activeCleanup = null;
+  let activeDef = null;
+
+  return {
+    title: navItem.title,
+    extId: ext.id,
+    assetVersion: ext.asset_version,
+    async mount(container, routeCtx) {
+      if (!ext.entry) {
+        throw new Error(`扩展 '${ext.id}' 未提供前端入口模块`);
+      }
+      const mod = await import(ext.entry);
+      const def = resolveViewDefinition(mod, navItem.view);
+      activeDef = def;
+      const extCtx = {
+        ...routeCtx,
+        extId: ext.id,
+        view: navItem.view,
+        version: ext.version,
+        assetVersion: ext.asset_version,
+        api: createExtApi(ext.id),
+        panelApi: api,
+        stream: createExtStream(ext.id),
+        panelStream: stream,
+        getSettings: () => api.get(`/extensions/${encodeURIComponent(ext.id)}/settings`),
+        saveSettings: (values) => api.put(`/extensions/${encodeURIComponent(ext.id)}/settings`, { values }),
+      };
+      const ret = await def.mount(container, extCtx);
+      activeCleanup = typeof ret === 'function' ? ret : null;
+    },
+    async unmount() {
+      try {
+        if (activeCleanup) await activeCleanup();
+        else if (activeDef?.unmount) await activeDef.unmount();
+      } finally {
+        activeCleanup = null;
+        activeDef = null;
+      }
+    },
+  };
+}
+
+function applyExtensionsManifest(manifest) {
+  const prevExtPaths = new Set(extRoutePaths);
+  for (const p of prevExtPaths) router.unregister(p);
+  extRoutePaths.clear();
+
+  // 先恢复核心路由（允许后续同路径 builtin 扩展覆盖）
+  registerCoreRoutes();
+
+  const extById = new Map();
+  for (const ext of manifest?.extensions || []) {
+    extById.set(ext.id, ext);
+  }
+
+  const nextNav = [];
+  const overriddenCore = new Set();
+
+  for (const navItem of manifest?.nav || []) {
+    const ext = extById.get(navItem.ext_id);
+    if (!ext || ext.status !== 'loaded' || !ext.entry) continue;
+    const path = navItem.view === '/' || navItem.view === 'home' ? '/' : `/${navItem.view.replace(/^\/+/, '')}`;
+    const viewObj = createExtensionView(ext, navItem);
+    router.register(path, viewObj);
+    extRoutePaths.add(path);
+    overriddenCore.add(path);
+    nextNav.push({
+      path,
+      title: navItem.title,
+      group: navItem.group || '',
+      order: typeof navItem.order === 'number' ? navItem.order : 100,
+      extId: ext.id,
+    });
+  }
+
+  for (const core of CORE_ROUTES) {
+    if (overriddenCore.has(core.path)) continue;
+    nextNav.push({
+      path: core.path,
+      title: core.title,
+      group: core.group,
+      order: core.order,
+      extId: null,
+    });
+  }
+
+  nextNav.sort((a, b) => a.order - b.order || a.title.localeCompare(b.title, 'zh-CN'));
+  navEntries = nextNav;
+  renderNav();
+}
+
+let refreshSeq = 0;
+async function refreshExtensions({ affectedExtId = null } = {}) {
+  const seq = ++refreshSeq;
+  let manifest;
+  try {
+    manifest = await api.get('/extensions');
+  } catch (err) {
+    console.warn('拉取扩展清单失败', err);
+    return;
+  }
+  if (seq !== refreshSeq) return;
+
+  const currentPath = router.current?.path ?? router.path;
+  const currentExtId = router.current?.view?.extId ?? null;
+  applyExtensionsManifest(manifest);
+
+  // 若当前打开的正是发生变更/重载/卸载的扩展，或当前路径在最新路由表里指向了新的视图实例，
+  // 则先 unmount 旧视图再重新挂载（若已被卸载则自动回退首页）
+  const mappedView = router.routes.get(currentPath);
+  const shouldRemount =
+    (affectedExtId && currentExtId === affectedExtId) ||
+    (router.current && mappedView !== router.current.view);
+  if (shouldRemount) {
+    await router.resolve({ force: true });
+  }
+}
 
 function renderNav() {
   const nav = $('nav');
   nav.replaceChildren();
-  for (const [path, view] of router.routes) {
-    const link = document.createElement('a');
-    link.href = `#${path}`;
-    link.textContent = view.title;
-    link.dataset.path = path;
-    nav.append(link);
+  const activePath = router.current?.path ?? router.path;
+
+  const groups = new Map();
+  for (const item of navEntries) {
+    const key = item.group || '';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+
+  // 默认组（无标题）排最前，其余按组内最小 order 排序
+  const orderedGroups = [...groups.entries()].sort((a, b) => {
+    if (a[0] === '') return -1;
+    if (b[0] === '') return 1;
+    return (a[1][0]?.order ?? 100) - (b[1][0]?.order ?? 100);
+  });
+
+  for (const [groupTitle, items] of orderedGroups) {
+    if (groupTitle) {
+      const heading = document.createElement('div');
+      heading.className = 'nav-group-title';
+      heading.textContent = groupTitle;
+      nav.append(heading);
+    }
+    for (const item of items) {
+      const link = document.createElement('a');
+      link.href = `#${item.path}`;
+      link.textContent = item.title;
+      link.dataset.path = item.path;
+      if (item.extId) link.dataset.extId = item.extId;
+      link.classList.toggle('active', item.path === activePath);
+      nav.append(link);
+    }
   }
 }
 
 router.addEventListener('change', (ev) => {
   const { path, view } = ev.detail;
-  for (const link of $('nav').children) link.classList.toggle('active', link.dataset.path === path);
+  for (const node of $('nav').querySelectorAll('a[data-path]')) {
+    node.classList.toggle('active', node.dataset.path === path);
+  }
   $('page-title').textContent = view.title;
   document.title = `${view.title} · ATRI 管理面板`;
 });
@@ -116,16 +292,23 @@ stream.addEventListener('status', (ev) => {
 });
 
 async function hideApp() {
+  unsubExtChanged?.();
+  unsubExtChanged = null;
   stream.stop();
   await router.stop();
 }
 
-function showApp() {
+async function showApp() {
   $('login').hidden = true;
   $('app').hidden = false;
-  renderNav();
+  applyExtensionsManifest({ extensions: [], nav: [] });
   stream.start();
-  router.start();
+  unsubExtChanged?.();
+  unsubExtChanged = stream.subscribe('ext.changed', (evt) => {
+    refreshExtensions({ affectedExtId: evt?.ext_id ?? null });
+  });
+  await refreshExtensions();
+  await router.start();
   startSessionTimer();
 }
 async function onLogin(ev) {
@@ -138,7 +321,7 @@ async function onLogin(ev) {
     auth.save(data.token, data.expires_in);
     $('login-token').value = '';
     submit.disabled = false;
-    showApp();
+    await showApp();
   } catch (err) {
     if (err.status === 429 && err.retryAfter) {
       startLockCountdown(err.retryAfter);
@@ -172,7 +355,7 @@ async function boot() {
   try {
     const me = await api.get('/auth/me');
     auth.save(auth.token, me.expires_in);
-    showApp();
+    await showApp();
   } catch {
     showLogin();
   }

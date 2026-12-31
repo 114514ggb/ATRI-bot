@@ -12,9 +12,17 @@ from .registry import (
     compute_asset_tag,
 )
 from .spec import PANEL_API_VERSION, ExtensionSpecError, NavItem, PanelExtension
+from .state_store import (
+    ConfigExtensionStateBackend,
+    ExtensionStateBackend,
+    MemoryExtensionStateBackend,
+    default_enabled_for_origin,
+    resolve_extension_enabled,
+)
 
 __all__ = [
     "PANEL_API_VERSION",
+    "ConfigExtensionStateBackend",
     "DiscoveredExtension",
     "ExtensionAssetsMiddleware",
     "ExtensionContext",
@@ -25,11 +33,15 @@ __all__ = [
     "ExtensionRegistry",
     "ExtensionSettings",
     "ExtensionSpecError",
+    "ExtensionStateBackend",
     "ExtensionStatus",
+    "MemoryExtensionStateBackend",
     "NavItem",
     "PanelExtension",
     "build_extension_sub_app",
     "compute_asset_tag",
+    "default_enabled_for_origin",
     "get_ext_context",
+    "resolve_extension_enabled",
     "resolve_safe_asset",
 ]

@@ -122,7 +122,7 @@ class ExtensionRecord:
         tag = self.asset_version or self.spec.version
         return f"/static/ext/{self.ext_id}/{tag}/{self.spec.entry}"
 
-    def to_summary(self) -> Dict[str, Any]:
+    def to_summary(self, *, enabled: Optional[bool] = None) -> Dict[str, Any]:
         """序列化为前端清单或管理页展示结构"""
         spec = self.spec
         nav_items: List[Dict[str, Any]] = []
@@ -137,6 +137,9 @@ class ExtensionRecord:
                 }
                 for n in spec.nav
             ]
+        effective_enabled = (
+            self.status != ExtensionStatus.DISABLED if enabled is None else bool(enabled)
+        )
         return {
             "id": self.ext_id,
             "title": spec.title if spec else self.ext_id,
@@ -144,6 +147,7 @@ class ExtensionRecord:
             "asset_version": self.asset_version,
             "origin": self.origin.value,
             "status": self.status.value,
+            "enabled": effective_enabled,
             "description": spec.description if spec else "",
             "author": spec.author if spec else "",
             "icon": spec.icon if spec else "",

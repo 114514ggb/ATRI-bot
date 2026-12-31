@@ -59,7 +59,7 @@ export class Router extends EventTarget {
     this.container.replaceChildren();
   }
 
-  async resolve() {
+  async resolve({ force = false } = {}) {
     const token = ++this._token;
     let path = this.path;
     let view = this.routes.get(path);
@@ -68,7 +68,7 @@ export class Router extends EventTarget {
       view = this.routes.get(path);
       if (location.hash !== `#${path}`) history.replaceState(null, '', `#${path}`);
     }
-    if (this.current?.path === path && this.current.view === view) return;
+    if (!force && this.current?.path === path && this.current.view === view) return;
 
     await this._unmountCurrent();
     if (token !== this._token) return; // 期间又发生了跳转

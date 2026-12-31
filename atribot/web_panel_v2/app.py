@@ -17,7 +17,9 @@ from .core.logs import install_log_stream, uninstall_log_stream
 from .core.middleware import PanelHttpMiddleware
 from .core.response import ok
 from .extensions import assets as ext_assets
+from .extensions import routes as ext_routes
 from .extensions.dispatcher import ExtensionDispatcherApp
+from .extensions.plugin_bridge import attach_panel_state, detach_panel_state
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = PACKAGE_DIR / "static"
@@ -29,12 +31,14 @@ API_PREFIX = "/api/v1"
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     state: PanelState = app.state.panel
+    attach_panel_state(state)
     handler = install_log_stream(state.hub)
     if state.auto_load_builtin:
         await state.loader.load_all()
     try:
         yield
     finally:
+        detach_panel_state(state)
         await state.loader.unload_all()
         uninstall_log_stream(handler)
         await state.jobs.shutdown()
@@ -58,6 +62,7 @@ def create_app(state: Optional[PanelState] = None) -> FastAPI:
     app.include_router(auth_routes.router, prefix=API_PREFIX)
     app.include_router(jobs.router, prefix=API_PREFIX)
     app.include_router(ws.router, prefix=API_PREFIX)
+    app.include_router(ext_routes.router, prefix=API_PREFIX)
     app.include_router(ext_assets.router)
     app.mount(f"{API_PREFIX}/ext", ExtensionDispatcherApp(app.state.panel, f"{API_PREFIX}/ext"), name="ext_dispatcher")
 

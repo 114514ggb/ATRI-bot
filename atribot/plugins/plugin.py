@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from atribot.core.event_bus.bus import EventBus
     from atribot.core.event_bus.rule import Rule
     from atribot.plugins.runtime import PluginRuntime
+    from atribot.web_panel_v2.extensions.spec import PanelExtension
 
 
 class Plugin:
@@ -42,6 +43,9 @@ class Plugin:
 
     plugin_author: str = ""
     """插件作者"""
+
+    panel: "PanelExtension | None" = None
+    """可选：随插件生命周期联动挂载到 Web 管理面板的扩展声明（``PanelExtension``）"""
 
 
     _definition: ClassVar[PluginDefinition | None] = None

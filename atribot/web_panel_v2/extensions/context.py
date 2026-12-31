@@ -24,8 +24,11 @@ class ExtensionSettings:
         self,
         schema: Optional["SettingsSchemaType"] = None,
         initial: Optional[Dict[str, Any]] = None,
+        *,
+        on_update: Optional[Any] = None,
     ) -> None:
         self._schema = schema
+        self._on_update = on_update
         self._values: Dict[str, Any] = self._validate_and_merge(initial or {})
 
     def _validate_and_merge(self, raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -56,7 +59,10 @@ class ExtensionSettings:
     def update(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         merged = {**self._values, **patch}
         self._values = self._validate_and_merge(merged)
-        return self.all()
+        snapshot = self.all()
+        if callable(self._on_update):
+            self._on_update(snapshot)
+        return snapshot
 
 
 class ExtensionContext:

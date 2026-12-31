@@ -16,6 +16,11 @@ from .context import ExtensionContext, ExtensionSettings
 from .dispatcher import build_extension_sub_app
 from .registry import ExtensionOrigin, ExtensionRecord, ExtensionStatus, compute_asset_tag
 from .spec import PANEL_API_VERSION, ExtensionSpecError, PanelExtension
+from .state_store import (
+    ExtensionStateBackend,
+    MemoryExtensionStateBackend,
+    resolve_extension_enabled,
+)
 
 if TYPE_CHECKING:
     from ..core.deps import PanelState
@@ -65,6 +70,7 @@ class ExtensionLoader:
         builtin_dir: Optional[Path] = None,
         plugin_dirs: Optional[Sequence[Path]] = None,
         service_checker: Callable[[Union[str, type]], bool] = _default_service_checker,
+        state_backend: Optional[ExtensionStateBackend] = None,
         drain_timeout: float = 5.0,
         supported_api_version: str = PANEL_API_VERSION,
     ) -> None:
@@ -74,12 +80,41 @@ class ExtensionLoader:
             if builtin_dir is not None
             else Path(__file__).resolve().parent.parent / "builtin"
         )
-        self._plugin_dirs: List[Path] = [Path(p) for p in (plugin_dirs or ())]
+        self._plugin_dirs: List[Path] = (
+            [Path(p) for p in plugin_dirs]
+            if plugin_dirs is not None
+            else self._default_plugin_dirs()
+        )
         self._service_checker = service_checker
+        self._state_backend: ExtensionStateBackend = (
+            state_backend
+            if state_backend is not None
+            else (state.ext_state or MemoryExtensionStateBackend())
+        )
         self._drain_timeout = drain_timeout
         self._supported_api_version = supported_api_version
         self._sources: Dict[str, DiscoveredExtension] = {}
+        self._plugin_specs: Dict[str, PanelExtension] = {}
         self._settings_store: Dict[str, Dict[str, Any]] = {}
+
+    @staticmethod
+    def _default_plugin_dirs() -> List[Path]:
+        from atribot.core.atri_config import atriConfig
+        from atribot.core.service_container import container
+
+        try:
+            plugins_path = Path(container.get_by_type(atriConfig).file_path.plugins)
+            return [plugins_path] if plugins_path.is_dir() else []
+        except Exception:
+            return []
+
+    @property
+    def state_backend(self) -> ExtensionStateBackend:
+        return self._state_backend
+
+    def is_enabled(self, ext_id: str, origin: ExtensionOrigin = ExtensionOrigin.MANUAL) -> bool:
+        """查询扩展是否已启用（builtin 默认启用，第三方默认禁用）"""
+        return resolve_extension_enabled(self._state_backend, ext_id, origin)
 
     @property
     def discovered_sources(self) -> Dict[str, DiscoveredExtension]:
@@ -91,7 +126,17 @@ class ExtensionLoader:
             self._plugin_dirs.append(path)
 
     def set_initial_settings(self, ext_id: str, values: Dict[str, Any]) -> None:
-        self._settings_store[ext_id] = dict(values)
+        clean = dict(values)
+        self._settings_store[ext_id] = clean
+        self._state_backend.set_settings(ext_id, clean)
+
+    def _resolve_initial_settings(self, ext_id: str) -> Dict[str, Any]:
+        persisted = self._state_backend.get_settings(ext_id) or {}
+        in_mem = self._settings_store.get(ext_id) or {}
+        return {**persisted, **in_mem}
+
+    def summarize(self, rec: ExtensionRecord) -> Dict[str, Any]:
+        return rec.to_summary(enabled=self.is_enabled(rec.ext_id, rec.origin))
 
     # --- 扫描发现 ---------------------------------------------------------
 
@@ -156,7 +201,22 @@ class ExtensionLoader:
 
     # --- 模块导入与清理 ---------------------------------------------------
 
+    @staticmethod
+    def _clear_bytecode_cache(folder: Optional[Path]) -> None:
+        """清除扩展源码目录下的 ``__pycache__/*.pyc``，防止同一秒内修改源码并热重载时命中同 mtime+size 的旧字节码"""
+        if folder is None or not folder.is_dir():
+            return
+        for cache_dir in folder.rglob("__pycache__"):
+            if not cache_dir.is_dir():
+                continue
+            for pyc in cache_dir.glob("*.pyc"):
+                try:
+                    pyc.unlink()
+                except OSError:
+                    pass
+
     def _import_extension_module(self, disc: DiscoveredExtension) -> types.ModuleType:
+        self._clear_bytecode_cache(disc.source_dir)
         importlib.invalidate_caches()
         if disc.module_name.startswith("atribot."):
             return importlib.import_module(disc.module_name)
@@ -243,11 +303,16 @@ class ExtensionLoader:
     # --- 加载 / 注册 ------------------------------------------------------
 
     async def load_all(self, *, enabled_predicate: Optional[Callable[[DiscoveredExtension], bool]] = None) -> List[ExtensionRecord]:
-        """扫描并加载全部已发现扩展；单个坏扩展记为 ``FAILED``，不阻断其他扩展"""
+        """扫描并加载全部已发现扩展；单个坏扩展记为 ``FAILED``，不阻断其他扩展
+
+        未传入 ``enabled_predicate`` 时使用持久化配置（builtin 默认启用，第三方默认禁用）。
+        此外同步当前已加载 ``PluginManager`` 中附带 ``panel`` 属性的插件扩展。
+        """
+        predicate = enabled_predicate or (lambda d: self.is_enabled(d.ext_id, d.origin))
         discovered = self.discover()
         results: List[ExtensionRecord] = []
         for disc in discovered:
-            if enabled_predicate is not None and not enabled_predicate(disc):
+            if not predicate(disc):
                 rec = ExtensionRecord(
                     ext_id=disc.ext_id,
                     origin=disc.origin,
@@ -260,7 +325,168 @@ class ExtensionLoader:
                 continue
             rec = await self.load_from_source(disc)
             results.append(rec)
+
+        for rec in await self.sync_loaded_plugins():
+            results.append(rec)
         return results
+
+    async def sync_loaded_plugins(self) -> List[ExtensionRecord]:
+        """发现并接入当前 ``PluginManager`` 中已加载且声明了 ``panel`` 的插件"""
+        from atribot.core.service_container import container
+
+        try:
+            from atribot.plugins.manager import PluginManager
+
+            pm = container.get_by_type(PluginManager)
+        except Exception:
+            return []
+
+        synced: List[ExtensionRecord] = []
+        for plugin in list(pm.loaded_plugins.values()):
+            panel = getattr(plugin, "panel", None)
+            if isinstance(panel, PanelExtension) and panel.id not in self._state.extensions:
+                rec = await self.register_plugin_panel(plugin)
+                if rec is not None:
+                    synced.append(rec)
+        return synced
+
+    async def register_plugin_panel(self, plugin: Any) -> Optional[ExtensionRecord]:
+        """由 ``PluginManager`` 在插件加载时调用：接入 ``plugin.panel``（遵循第三方启用状态）"""
+        panel = getattr(plugin, "panel", None)
+        if not isinstance(panel, PanelExtension):
+            return None
+
+        self._plugin_specs[panel.id] = panel
+        mod = sys.modules.get(plugin.__class__.__module__)
+        mod_file = getattr(mod, "__file__", None) if mod is not None else None
+        src_dir = Path(mod_file).resolve().parent if mod_file else None
+
+        if not self.is_enabled(panel.id, ExtensionOrigin.PLUGIN):
+            rec = ExtensionRecord(
+                ext_id=panel.id,
+                origin=ExtensionOrigin.PLUGIN,
+                status=ExtensionStatus.DISABLED,
+                spec=panel,
+                source_dir=src_dir,
+            )
+            self._state.extensions.put(rec)
+            self._notify_changed("disabled", panel.id)
+            return rec
+
+        # 不绑定 plugin 自身的 module_name，避免面板侧单独禁用/重载时清空 Bot 插件的 sys.modules
+        return await self.load_spec(
+            panel,
+            origin=ExtensionOrigin.PLUGIN,
+            module_name="",
+            source_dir=src_dir,
+        )
+
+    async def unregister_plugin_panel(self, plugin: Any) -> bool:
+        """由 ``PluginManager`` 在插件卸载时调用：移除对应的面板扩展"""
+        panel = getattr(plugin, "panel", None)
+        if not isinstance(panel, PanelExtension):
+            return False
+        self._plugin_specs.pop(panel.id, None)
+        return await self.unload(panel.id, keep_disabled=False)
+
+    async def enable(self, ext_id: str) -> ExtensionRecord:
+        """启用扩展并写入持久化配置；若当前未加载则立即加载"""
+        self._state_backend.set_enabled(ext_id, True)
+        existing = self._state.extensions.get(ext_id)
+        if existing is not None and existing.status == ExtensionStatus.LOADED:
+            self._notify_changed("enabled", ext_id)
+            return existing
+
+        if ext_id in self._plugin_specs:
+            return await self.load_spec(
+                self._plugin_specs[ext_id],
+                origin=ExtensionOrigin.PLUGIN,
+                module_name="",
+                source_dir=existing.source_dir if existing else None,
+            )
+
+        if existing is not None and existing.spec is not None and ext_id not in self._sources:
+            return await self.load_spec(
+                existing.spec,
+                origin=existing.origin,
+                module_name=existing.module_name,
+                source_dir=existing.source_dir,
+            )
+
+        return await self.load_by_id(ext_id)
+
+    async def disable(self, ext_id: str) -> ExtensionRecord:
+        """禁用扩展并写入持久化配置；保留注册表中的 ``DISABLED`` 记录供管理页展示"""
+        rec = self._state.extensions.get(ext_id)
+        disc = self._sources.get(ext_id)
+        if rec is None and disc is None and ext_id not in self._plugin_specs:
+            self.discover()
+            disc = self._sources.get(ext_id)
+        if rec is None and disc is None and ext_id not in self._plugin_specs:
+            raise KeyError(f"未找到扩展: {ext_id}")
+
+        self._state_backend.set_enabled(ext_id, False)
+        if rec is not None and rec.status != ExtensionStatus.DISABLED:
+            await self.unload(ext_id, keep_disabled=True)
+            out = self._state.extensions.get(ext_id)
+            assert out is not None
+            return out
+
+        if rec is None:
+            origin = disc.origin if disc is not None else ExtensionOrigin.PLUGIN
+            rec = ExtensionRecord(
+                ext_id=ext_id,
+                origin=origin,
+                status=ExtensionStatus.DISABLED,
+                spec=self._plugin_specs.get(ext_id),
+                module_name=disc.module_name if disc else "",
+                source_dir=disc.source_dir if disc else None,
+            )
+            self._state.extensions.put(rec)
+        else:
+            rec.status = ExtensionStatus.DISABLED
+            rec.error = ""
+        self._notify_changed("disabled", ext_id)
+        return rec
+
+    def get_settings_payload(self, ext_id: str) -> Dict[str, Any]:
+        """读取扩展的设置 JSON Schema 与当前生效值（即便处于禁用状态也可读取已保存值）"""
+        rec = self._state.extensions.get(ext_id)
+        if rec is None:
+            raise KeyError(f"未找到扩展: {ext_id}")
+        schema_json = rec.spec.settings_json_schema() if rec.spec is not None else None
+        if rec.context is not None:
+            values = rec.context.settings.all()
+        else:
+            temp = ExtensionSettings(
+                rec.spec.settings_schema if rec.spec is not None else None,
+                self._resolve_initial_settings(ext_id),
+            )
+            values = temp.all()
+        return {
+            "id": ext_id,
+            "has_settings": bool(rec.spec and rec.spec.settings_schema is not None),
+            "schema": schema_json,
+            "values": values,
+        }
+
+    def update_settings(self, ext_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
+        """校验并更新扩展设置，同时持久化到状态后端"""
+        rec = self._state.extensions.get(ext_id)
+        if rec is None:
+            raise KeyError(f"未找到扩展: {ext_id}")
+        if rec.context is not None:
+            updated = rec.context.settings.update(patch)
+        else:
+            temp = ExtensionSettings(
+                rec.spec.settings_schema if rec.spec is not None else None,
+                self._resolve_initial_settings(ext_id),
+            )
+            updated = temp.update(patch)
+        self._settings_store[ext_id] = dict(updated)
+        self._state_backend.set_settings(ext_id, updated)
+        self._notify_changed("settings_updated", ext_id)
+        return updated
 
     async def load_by_id(self, ext_id: str) -> ExtensionRecord:
         disc = self._sources.get(ext_id)
@@ -352,9 +578,14 @@ class ExtensionLoader:
 
         # 3. 创建上下文 + 调用 on_load
         try:
+            def _persist_settings(vals: Dict[str, Any]) -> None:
+                self._settings_store[spec.id] = dict(vals)
+                self._state_backend.set_settings(spec.id, vals)
+
             settings = ExtensionSettings(
                 spec.settings_schema,
-                self._settings_store.get(spec.id),
+                self._resolve_initial_settings(spec.id),
+                on_update=_persist_settings,
             )
             ctx = ExtensionContext(
                 spec.id,
@@ -481,6 +712,7 @@ class ExtensionLoader:
         origin = existing.origin if existing is not None else ExtensionOrigin.MANUAL
         source_dir = existing.source_dir if existing is not None else None
         module_name = existing.module_name if existing is not None else ""
+        prior_spec = existing.spec if existing is not None else None
 
         if existing is not None:
             await self.unload(ext_id, keep_disabled=False)
@@ -493,13 +725,29 @@ class ExtensionLoader:
                 source_dir=source_dir,
             )
 
+        if ext_id in self._plugin_specs:
+            return await self.load_spec(
+                self._plugin_specs[ext_id],
+                origin=ExtensionOrigin.PLUGIN,
+                module_name="",
+                source_dir=source_dir,
+            )
+
         disc = self._sources.get(ext_id)
         if disc is None:
             self.discover()
             disc = self._sources.get(ext_id)
-        if disc is None:
-            raise KeyError(f"无法热重载扩展 '{ext_id}'：未找到对应的源码目录")
-        return await self.load_from_source(disc)
+        if disc is not None:
+            return await self.load_from_source(disc)
+
+        if prior_spec is not None and not module_name:
+            return await self.load_spec(
+                prior_spec,
+                origin=origin,
+                module_name="",
+                source_dir=source_dir,
+            )
+        raise KeyError(f"无法热重载扩展 '{ext_id}'：未找到对应的源码目录")
 
     def _notify_changed(self, action: str, ext_id: str) -> None:
         rec = self._state.extensions.get(ext_id)
@@ -508,6 +756,6 @@ class ExtensionLoader:
             {
                 "action": action,
                 "ext_id": ext_id,
-                "extension": rec.to_summary() if rec is not None else None,
+                "extension": self.summarize(rec) if rec is not None else None,
             },
         )

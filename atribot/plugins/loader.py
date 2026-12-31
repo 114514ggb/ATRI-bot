@@ -132,6 +132,7 @@ class PluginLoader:
             raise
 
         self._log.info("插件已加载: %s v%s", metadata.name, metadata.version)
+        await self._sync_panel_load(instance)
         return instance
 
     async def load_all(self, enabled_only: bool = True) -> list[Plugin]:
@@ -167,6 +168,8 @@ class PluginLoader:
             return
 
         instance, runtime = self._loaded_runtimes[module_path]
+
+        await self._sync_panel_unload(instance)
 
         try:
             await instance.cleanup()
@@ -210,6 +213,14 @@ class PluginLoader:
 
         unregister(module_path)
 
+        for cache_dir in self._plugins_dir.rglob("__pycache__"):
+            for pyc in cache_dir.glob("*.pyc"):
+                try:
+                    pyc.unlink()
+                except OSError:
+                    pass
+        importlib.invalidate_caches()
+
         try:
             importlib.import_module(module_path)
         except Exception:
@@ -233,3 +244,23 @@ class PluginLoader:
     def plugin_count(self) -> int:
         """已注册的插件总数"""
         return len(get_all())
+
+    async def _sync_panel_load(self, instance: "Plugin") -> None:
+        if getattr(instance, "panel", None) is None:
+            return
+        try:
+            from atribot.web_panel_v2.extensions.plugin_bridge import notify_plugin_loaded
+
+            await notify_plugin_loaded(instance)
+        except Exception:
+            self._log.exception("同步插件 '%s' 的面板扩展失败", instance.plugin_name)
+
+    async def _sync_panel_unload(self, instance: "Plugin") -> None:
+        if getattr(instance, "panel", None) is None:
+            return
+        try:
+            from atribot.web_panel_v2.extensions.plugin_bridge import notify_plugin_unloaded
+
+            await notify_plugin_unloaded(instance)
+        except Exception:
+            self._log.exception("卸载插件 '%s' 的面板扩展失败", instance.plugin_name)

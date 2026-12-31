@@ -285,6 +285,8 @@ class WebPanelConfig:
     """SQL 控制台是否只允许查询语句"""
     v2: bool = False
     """启用重写中的新面板（atribot/web_panel_v2，替换旧面板、同端口）"""
+    extensions: Dict[str, Dict[str, Any]] = field(default_factory=FreeForm)
+    """面板扩展状态与设置：``{ext_id: {"enabled": bool, "settings": {...}}}``"""
 
 
 @dataclass(slots=True)

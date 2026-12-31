@@ -23,6 +23,7 @@ from .stream import StreamHub
 if TYPE_CHECKING:
     from ..extensions.loader import ExtensionLoader
     from ..extensions.registry import ExtensionRegistry
+    from ..extensions.state_store import ExtensionStateBackend
     from .jobs import JobManager
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -68,6 +69,8 @@ class PanelState:
     """WS 会话复验与心跳间隔（秒）"""
     jobs: "JobManager" = field(init=False)
     extensions: "ExtensionRegistry" = field(init=False)
+    ext_state: Optional["ExtensionStateBackend"] = None
+    """扩展启用状态与设置持久化后端（缺省使用 ConfigExtensionStateBackend，单测可传内存后端）"""
     loader: "ExtensionLoader" = field(init=False)
     auto_load_builtin: bool = True
     """应用启动时是否自动扫描并加载 builtin/ 下的扩展"""
@@ -76,11 +79,14 @@ class PanelState:
     def __post_init__(self) -> None:
         from ..extensions.loader import ExtensionLoader
         from ..extensions.registry import ExtensionRegistry
+        from ..extensions.state_store import ConfigExtensionStateBackend
         from .jobs import JobManager
 
         self.jobs = JobManager(self.hub)
         self.extensions = ExtensionRegistry()
-        self.loader = ExtensionLoader(self)
+        if self.ext_state is None:
+            self.ext_state = ConfigExtensionStateBackend()
+        self.loader = ExtensionLoader(self, state_backend=self.ext_state)
 
     def master_token(self) -> Optional[str]:
         token = self.token_provider() or None

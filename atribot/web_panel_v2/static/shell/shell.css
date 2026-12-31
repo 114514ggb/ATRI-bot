@@ -23,10 +23,28 @@ input { border: 1px solid var(--border); border-radius: var(--radius); padding: 
   grid-template-columns: 200px 1fr; grid-template-rows: 48px 1fr;
   grid-template-areas: "side top" "side main";
 }
-.sidebar { grid-area: side; background: var(--surface); border-right: 1px solid var(--border); padding: var(--space); }
+.sidebar { grid-area: side; background: var(--surface); border-right: 1px solid var(--border); padding: var(--space); overflow-y: auto; }
 .brand { font-weight: 700; font-size: 18px; margin-bottom: var(--space); }
+.nav-group-title {
+  margin: 12px 0 4px; padding: 0 8px;
+  font-size: 11px; font-weight: 600; color: var(--muted); letter-spacing: .04em;
+}
 .sidebar a { display: block; padding: 6px 8px; border-radius: var(--radius); color: var(--text); text-decoration: none; }
-.sidebar a.active { background: var(--bg); color: var(--primary); }
+.sidebar a:hover { background: var(--surface-2); }
+.sidebar a.active { background: var(--bg); color: var(--primary); font-weight: 500; }
+
+.ext-badge {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  font-size: 12px; line-height: 1.4; border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+}
+.ext-badge[data-status="loaded"] { color: var(--success); border-color: color-mix(in srgb, var(--success) 40%, var(--border)); }
+.ext-badge[data-status="failed"] { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
+.ext-badge[data-status="unavailable"], .ext-badge[data-status="draining"] { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 40%, var(--border)); }
+.ext-notice {
+  margin-bottom: var(--space); padding: 10px 12px; border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+  background: var(--surface); color: var(--text); font-size: 13px;
+}
 .topbar {
   grid-area: top; display: flex; align-items: center; justify-content: flex-end; gap: var(--space);
   padding: 0 var(--space); background: var(--surface); border-bottom: 1px solid var(--border);

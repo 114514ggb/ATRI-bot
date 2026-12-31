@@ -815,7 +815,9 @@ def test_m6_5_6_7_8_loader_isolation_ctx_tasks_and_hot_reload(tmp_path, state: P
     headers = auth_header(client)
 
     with client:
-        records = client.portal.call(state.loader.load_all)
+        records = client.portal.call(
+            lambda: state.loader.load_all(enabled_predicate=lambda _d: True)
+        )
         by_id = {r.ext_id: r for r in records}
         assert "_template" not in by_id
         assert by_id["broken_ext"].status == ExtensionStatus.FAILED
@@ -857,4 +859,406 @@ def test_m6_5_6_7_8_loader_isolation_ctx_tasks_and_hot_reload(tmp_path, state: P
         assert new_ctx is not None and new_ctx.active_task_count == 0
         assert not any(k.startswith(mod_prefix) for k in sys.modules)
         assert client.get("/api/v1/ext/counter/val", headers=headers).status_code == 404
+
+
+def test_m6_9_enabled_persistence_and_third_party_default_disabled(tmp_path) -> None:
+    import json
+    from atribot.web_panel_v2.extensions import (
+        ConfigExtensionStateBackend,
+        ExtensionLoader,
+        ExtensionStatus,
+    )
+
+    builtin_dir = tmp_path / "builtin"
+    plugin_dir = tmp_path / "plugins"
+    config_file = tmp_path / "config.json"
+    builtin_dir.mkdir()
+    plugin_dir.mkdir()
+    config_file.write_text('{"web_panel": {"enable": true}}\n', encoding="utf-8")
+
+    (builtin_dir / "core_ext").mkdir()
+    (builtin_dir / "core_ext" / "extension.py").write_text(
+        "from atribot.web_panel_v2.extensions import PanelExtension\n"
+        "extension = PanelExtension(id='core_ext', version='1.0.0', title='CoreExt')\n",
+        encoding="utf-8",
+    )
+
+    (plugin_dir / "third_ext").mkdir()
+    (plugin_dir / "third_ext" / "extension.py").write_text(
+        "from pydantic import BaseModel\n"
+        "from atribot.web_panel_v2.extensions import PanelExtension\n"
+        "class Cfg(BaseModel):\n"
+        "    limit: int = 10\n"
+        "extension = PanelExtension(id='third_ext', version='1.0.0', title='ThirdExt', settings_schema=Cfg)\n",
+        encoding="utf-8",
+    )
+
+    backend1 = ConfigExtensionStateBackend(config_file=config_file)
+    state1 = PanelState(
+        token_provider=lambda: TOKEN,
+        fail_delay=0,
+        auto_load_builtin=False,
+        ext_state=backend1,
+    )
+    state1.loader = ExtensionLoader(
+        state1,
+        builtin_dir=builtin_dir,
+        plugin_dirs=[plugin_dir],
+        state_backend=backend1,
+    )
+    client1 = TestClient(create_app(state1), raise_server_exceptions=False)
+
+    with client1:
+        recs = client1.portal.call(state1.loader.load_all)
+        by_id = {r.ext_id: r for r in recs}
+        # builtin 默认启用；第三方默认禁用且不执行导入
+        assert by_id["core_ext"].status == ExtensionStatus.LOADED
+        assert by_id["third_ext"].status == ExtensionStatus.DISABLED
+        assert by_id["third_ext"].spec is None
+
+        # 显式启用第三方扩展并更新设置 -> 落盘到 config.json
+        enabled_rec = client1.portal.call(state1.loader.enable, "third_ext")
+        assert enabled_rec.status == ExtensionStatus.LOADED
+        state1.loader.update_settings("third_ext", {"limit": 42})
+        client1.portal.call(state1.loader.disable, "core_ext")
+
+    persisted = json.loads(config_file.read_text(encoding="utf-8"))
+    ext_cfg = persisted["web_panel"]["extensions"]
+    assert ext_cfg["third_ext"]["enabled"] is True
+    assert ext_cfg["third_ext"]["settings"] == {"limit": 42}
+    assert ext_cfg["core_ext"]["enabled"] is False
+
+    # 重建全新 PanelState 读取同一份 config.json，验证跨重启持久化恢复
+    backend2 = ConfigExtensionStateBackend(config_file=config_file)
+    state2 = PanelState(
+        token_provider=lambda: TOKEN,
+        fail_delay=0,
+        auto_load_builtin=False,
+        ext_state=backend2,
+    )
+    state2.loader = ExtensionLoader(
+        state2,
+        builtin_dir=builtin_dir,
+        plugin_dirs=[plugin_dir],
+        state_backend=backend2,
+    )
+    client2 = TestClient(create_app(state2), raise_server_exceptions=False)
+
+    with client2:
+        recs2 = client2.portal.call(state2.loader.load_all)
+        by_id2 = {r.ext_id: r for r in recs2}
+        assert by_id2["core_ext"].status == ExtensionStatus.DISABLED
+        assert by_id2["third_ext"].status == ExtensionStatus.LOADED
+        assert by_id2["third_ext"].context is not None
+        assert by_id2["third_ext"].context.settings.get("limit") == 42
+
+
+def test_m6_10_11_extensions_manifest_and_admin_endpoints_and_ws_events(tmp_path) -> None:
+    from atribot.web_panel_v2.extensions import (
+        ExtensionLoader,
+        MemoryExtensionStateBackend,
+    )
+
+    builtin_dir = tmp_path / "builtin"
+    plugin_dir = tmp_path / "plugins"
+    builtin_dir.mkdir()
+    plugin_dir.mkdir()
+
+    # 核心 extensions 自身保护不可禁用
+    (builtin_dir / "extensions").mkdir()
+    (builtin_dir / "extensions" / "extension.py").write_text(
+        "from atribot.web_panel_v2.extensions import NavItem, PanelExtension\n"
+        "extension = PanelExtension(id='extensions', version='1.0.0', title='扩展管理', nav=[NavItem(view='extensions', title='扩展管理', group='系统', order=850)])\n",
+        encoding="utf-8",
+    )
+
+    ext_dir = plugin_dir / "greeter"
+    (ext_dir / "static").mkdir(parents=True)
+    (ext_dir / "static" / "index.js").write_text("export default { mount() {} };\n", encoding="utf-8")
+    (ext_dir / "extension.py").write_text(
+        "from pathlib import Path\n"
+        "from fastapi import APIRouter, Depends\n"
+        "from pydantic import BaseModel, Field\n"
+        "from atribot.web_panel_v2.core.response import ok\n"
+        "from atribot.web_panel_v2.extensions import ExtensionContext, NavItem, PanelExtension, get_ext_context\n"
+        "MSG = 'hello-v1'\n"
+        "class Settings(BaseModel):\n"
+        "    count: int = Field(default=3, ge=1, le=20)\n"
+        "router = APIRouter()\n"
+        "@router.get('/say')\n"
+        "async def say(ctx: ExtensionContext = Depends(get_ext_context)):\n"
+        "    return ok({'msg': MSG, 'count': ctx.settings.get('count')})\n"
+        "extension = PanelExtension(\n"
+        "    id='greeter', version='1.0.0', title='Greeter',\n"
+        "    nav=[NavItem(view='greeter', title='问候', group='工具', order=10)],\n"
+        "    router=router, static_dir=Path(__file__).parent / 'static', entry='index.js',\n"
+        "    settings_schema=Settings,\n"
+        ")\n",
+        encoding="utf-8",
+    )
+
+    mem_store = MemoryExtensionStateBackend()
+    state = PanelState(
+        token_provider=lambda: TOKEN,
+        fail_delay=0,
+        auto_load_builtin=True,
+        ext_state=mem_store,
+    )
+    state.loader = ExtensionLoader(
+        state,
+        builtin_dir=builtin_dir,
+        plugin_dirs=[plugin_dir],
+        state_backend=mem_store,
+    )
+    app = create_app(state)
+    client = TestClient(app, raise_server_exceptions=False)
+    headers = auth_header(client)
+    token = headers["Authorization"].split(" ", 1)[1]
+
+    # 未登录访问清单返回 401
+    assert client.get("/api/v1/extensions").status_code == 401
+
+    with client:
+        # 初始清单：extensions 已加载，greeter（第三方）默认 disabled
+        listing = client.get("/api/v1/extensions", headers=headers)
+        assert listing.status_code == 200
+        payload = listing.json()["data"]
+        assert payload["api_version"] == "1"
+        by_id = {item["id"]: item for item in payload["extensions"]}
+        assert by_id["extensions"]["status"] == "loaded"
+        assert by_id["greeter"]["status"] == "disabled"
+        assert by_id["greeter"]["enabled"] is False
+        assert [n["view"] for n in payload["nav"]] == ["extensions"]
+
+        # 禁用状态的扩展直接 reload 返回 409
+        assert client.post("/api/v1/extensions/greeter/reload", headers=headers).status_code == 409
+        # 核心管理扩展禁止被禁用
+        assert client.post("/api/v1/extensions/extensions/disable", headers=headers).status_code == 400
+
+        # 打开 WS 订阅 ext.changed，验证启用/设置/重载/禁用全流程推送
+        with client.websocket_connect(
+            "/api/v1/stream",
+            subprotocols=["atri.v1", f"bearer.{token}"],
+        ) as ws:
+            assert ws.receive_json()["type"] == "ready"
+            ws.send_json({"op": "subscribe", "topic": "ext.changed"})
+            assert ws.receive_json()["type"] == "subscribed"
+
+            # 1) 启用 greeter
+            en = client.post("/api/v1/extensions/greeter/enable", headers=headers)
+            assert en.status_code == 200
+            assert en.json()["data"]["status"] == "loaded"
+            assert en.json()["data"]["entry"].startswith("/static/ext/greeter/1.0.0+")
+            ev1 = ws.receive_json()
+            assert ev1["type"] == "event" and ev1["topic"] == "ext.changed"
+            assert ev1["data"]["ext_id"] == "greeter" and ev1["data"]["action"] == "loaded"
+
+            # 路由已生效
+            say1 = client.get("/api/v1/ext/greeter/say", headers=headers)
+            assert say1.status_code == 200 and say1.json()["data"] == {"msg": "hello-v1", "count": 3}
+
+            # 2) 读取与修改设置（含 422 校验拦截）
+            s_get = client.get("/api/v1/extensions/greeter/settings", headers=headers)
+            assert s_get.status_code == 200
+            assert s_get.json()["data"]["has_settings"] is True
+            assert "count" in s_get.json()["data"]["schema"]["properties"]
+
+            s_bad = client.put(
+                "/api/v1/extensions/greeter/settings",
+                headers=headers,
+                json={"values": {"count": 999}},
+            )
+            assert s_bad.status_code == 422
+
+            s_ok = client.put(
+                "/api/v1/extensions/greeter/settings",
+                headers=headers,
+                json={"values": {"count": 9}},
+            )
+            assert s_ok.status_code == 200 and s_ok.json()["data"]["values"]["count"] == 9
+            ev_set = ws.receive_json()
+            assert ev_set["data"]["action"] == "settings_updated"
+
+            # 3) 修改代码并调用 reload 管理接口
+            old_entry = en.json()["data"]["entry"]
+            text = (ext_dir / "extension.py").read_text(encoding="utf-8").replace("hello-v1", "hello-v2")
+            (ext_dir / "extension.py").write_text(text, encoding="utf-8")
+            (ext_dir / "static" / "index.js").write_text("export default { mount() { return 2; } };\n", encoding="utf-8")
+
+            rel = client.post("/api/v1/extensions/greeter/reload", headers=headers)
+            assert rel.status_code == 200
+            assert rel.json()["data"]["entry"] != old_entry
+            say2 = client.get("/api/v1/ext/greeter/say", headers=headers)
+            assert say2.status_code == 200 and say2.json()["data"] == {"msg": "hello-v2", "count": 9}
+
+            # 4) 禁用 greeter 后接口变 404，导航移除
+            dis = client.post("/api/v1/extensions/greeter/disable", headers=headers)
+            assert dis.status_code == 200 and dis.json()["data"]["status"] == "disabled"
+            assert client.get("/api/v1/ext/greeter/say", headers=headers).status_code == 404
+
+
+def test_m6_14_plugin_manager_panel_bridge(tmp_path) -> None:
+    import logging
+    from atribot.core.event_bus.bus import EventBus
+    from atribot.core.pipeline.pipeline import Pipeline
+    from atribot.core.platform.message_queue import MessageQueue
+    from atribot.core.service_container import container
+    from atribot.plugins.loader import PluginLoader
+    from atribot.plugins.registry import unregister
+    from atribot.web_panel_v2.extensions import (
+        ExtensionLoader,
+        MemoryExtensionStateBackend,
+    )
+
+    if not container.exists("log"):
+        container.register("log", logging.getLogger("atri-bot"))
+
+    # 构造一个带 panel = PanelExtension(...) 的外部插件包
+    plugins_root = tmp_path / "bot_plugins"
+    pkg_dir = plugins_root / "bridge_demo"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text(
+        "from fastapi import APIRouter\n"
+        "from atribot.plugins.plugin import Plugin\n"
+        "from atribot.web_panel_v2.core.response import ok\n"
+        "from atribot.web_panel_v2.extensions import PanelExtension\n"
+        "\n"
+        "VAL = 'p-v1'\n"
+        "router = APIRouter()\n"
+        "@router.get('/ping')\n"
+        "async def ping():\n"
+        "    return ok(VAL)\n"
+        "\n"
+        "class BridgeDemoPlugin(Plugin):\n"
+        "    plugin_name = 'bridge_demo'\n"
+        "    plugin_version = '1.0.0'\n"
+        "    panel = PanelExtension(id='bridge_demo_panel', version='1.0.0', title='BridgeDemo', router=router)\n",
+        encoding="utf-8",
+    )
+
+    import sys
+    sys.path.insert(0, str(tmp_path))
+    mod_path = "bot_plugins.bridge_demo"
+    try:
+        mem_store = MemoryExtensionStateBackend()
+        state = PanelState(
+            token_provider=lambda: TOKEN,
+            fail_delay=0,
+            auto_load_builtin=False,
+            ext_state=mem_store,
+        )
+        state.loader = ExtensionLoader(
+            state,
+            builtin_dir=tmp_path / "empty_builtin",
+            plugin_dirs=[],
+            state_backend=mem_store,
+        )
+        app = create_app(state)
+        client = TestClient(app, raise_server_exceptions=False)
+        headers = auth_header(client)
+
+        pipe = Pipeline()
+        bus = EventBus(MessageQueue(), pipe)
+        p_loader = PluginLoader(plugins_dir=plugins_root, event_bus=bus, pipeline=pipe)
+
+        import importlib
+        importlib.import_module(mod_path)
+
+        with client:
+            # 1) 插件加载时自动在活跃面板中登记（第三方默认 disabled）
+            client.portal.call(p_loader.load_plugin, mod_path)
+            rec = state.extensions.get("bridge_demo_panel")
+            assert rec is not None and rec.status.value == "disabled"
+            assert client.get("/api/v1/ext/bridge_demo_panel/ping", headers=headers).status_code == 404
+
+            # 2) 在面板管理接口启用该插件面板 -> 路由立即通畅
+            en = client.post("/api/v1/extensions/bridge_demo_panel/enable", headers=headers)
+            assert en.status_code == 200 and en.json()["data"]["status"] == "loaded"
+            r1 = client.get("/api/v1/ext/bridge_demo_panel/ping", headers=headers)
+            assert r1.status_code == 200 and r1.json()["data"] == "p-v1"
+
+            # 3) 插件热重载 -> 面板扩展自动随之热更新为新路由
+            src = (pkg_dir / "__init__.py").read_text(encoding="utf-8").replace("p-v1", "p-v2")
+            (pkg_dir / "__init__.py").write_text(src, encoding="utf-8")
+            client.portal.call(p_loader.reload_plugin, mod_path)
+            r2 = client.get("/api/v1/ext/bridge_demo_panel/ping", headers=headers)
+            assert r2.status_code == 200 and r2.json()["data"] == "p-v2"
+
+            # 4) 插件卸载 -> 面板扩展一并卸载
+            client.portal.call(p_loader.unload_plugin, mod_path)
+            assert state.extensions.get("bridge_demo_panel") is None
+            assert client.get("/api/v1/ext/bridge_demo_panel/ping", headers=headers).status_code == 404
+    finally:
+        unregister(mod_path)
+        for k in [k for k in list(sys.modules) if k == "bot_plugins" or k.startswith("bot_plugins.")]:
+            sys.modules.pop(k, None)
+        if str(tmp_path) in sys.path:
+            sys.path.remove(str(tmp_path))
+
+
+def test_m6_15_16_template_copy_and_builtin_extensions_page(tmp_path) -> None:
+    import shutil
+    from pathlib import Path
+    from atribot.web_panel_v2.app import PACKAGE_DIR
+    from atribot.web_panel_v2.extensions import (
+        ExtensionLoader,
+        MemoryExtensionStateBackend,
+    )
+
+    # 1. 验证真实 builtin/extensions 默认随应用启动加载，且静态入口可读
+    real_state = PanelState(
+        token_provider=lambda: TOKEN,
+        fail_delay=0,
+        ext_state=MemoryExtensionStateBackend(),
+    )
+    real_client = TestClient(create_app(real_state), raise_server_exceptions=False)
+    real_headers = auth_header(real_client)
+    with real_client:
+        res = real_client.get("/api/v1/extensions", headers=real_headers)
+        assert res.status_code == 200
+        exts = {e["id"]: e for e in res.json()["data"]["extensions"]}
+        assert "extensions" in exts
+        assert exts["extensions"]["status"] == "loaded"
+        entry_url = exts["extensions"]["entry"]
+        assert entry_url
+        js_resp = real_client.get(entry_url)
+        assert js_resp.status_code == 200 and "atri-table" in js_resp.text
+
+    # 2. 验证 M6.15 模板：复制 builtin/_template 并改名为 my_sample 即可零代码修改直接加载
+    sandbox_builtin = tmp_path / "builtin"
+    sandbox_builtin.mkdir()
+    shutil.copytree(PACKAGE_DIR / "builtin" / "_template", sandbox_builtin / "my_sample")
+
+    tpl_store = MemoryExtensionStateBackend()
+    tpl_state = PanelState(
+        token_provider=lambda: TOKEN,
+        fail_delay=0,
+        auto_load_builtin=True,
+        ext_state=tpl_store,
+    )
+    tpl_state.loader = ExtensionLoader(
+        tpl_state,
+        builtin_dir=sandbox_builtin,
+        plugin_dirs=[],
+        state_backend=tpl_store,
+    )
+    tpl_client = TestClient(create_app(tpl_state), raise_server_exceptions=False)
+    tpl_headers = auth_header(tpl_client)
+    with tpl_client:
+        hello = tpl_client.get("/api/v1/ext/my_sample/hello", headers=tpl_headers)
+        assert hello.status_code == 200
+        assert hello.json()["data"]["ext_id"] == "my_sample"
+        assert hello.json()["data"]["calls"] == 1
+
+        # 更新模板设置后再次调用接口，返回新问候语
+        put_res = tpl_client.put(
+            "/api/v1/extensions/my_sample/settings",
+            headers=tpl_headers,
+            json={"values": {"greeting": "来自测试的问候", "refresh_seconds": 15, "verbose": True}},
+        )
+        assert put_res.status_code == 200
+        hello2 = tpl_client.get("/api/v1/ext/my_sample/hello", headers=tpl_headers)
+        assert hello2.json()["data"]["greeting"] == "来自测试的问候"
+        assert hello2.json()["data"]["calls"] == 2
+
 
