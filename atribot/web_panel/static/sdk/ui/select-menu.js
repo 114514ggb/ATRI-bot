@@ -82,7 +82,7 @@ function openSelectMenu(sel) {
 
     const label = document.createElement('span');
     label.className = 'dd-label';
-    label.textContent = opt.textContent || '—';
+    label.textContent = opt.textContent || opt.value || '';
 
     const iconWrap = document.createElement('span');
     iconWrap.style.display = 'inline-flex';

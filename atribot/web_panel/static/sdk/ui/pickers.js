@@ -108,7 +108,8 @@ export class AtriSelect extends FieldBase {
     super.update(changed);
     if (changed.has('options') || changed.has('placeholder')) {
       const items = normalizeOptions(this.options).map((o) => el('option', { value: o.value, textContent: o.label, disabled: o.disabled }));
-      if (this.placeholder || !this.required) {
+      // 仅在显式配置了 placeholder 时才添加空值选项，避免无意义的空白/“—”选项
+      if (this.placeholder) {
         items.unshift(el('option', { value: '', textContent: this.placeholder }));
       }
       this._control.replaceChildren(...items);
