@@ -1,0 +1,537 @@
+/* 系统配置页结构化编辑器样式：全部使用 tokens.css 设计令牌，自动适配明暗主题 */
+
+.cfg-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.cfg-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 16px;
+}
+
+.cfg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cfg-field.cfg-span-2 {
+  grid-column: 1 / -1;
+}
+
+.cfg-label {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cfg-optional {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.cfg-required {
+  color: var(--danger);
+}
+
+.cfg-hint {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.cfg-muted {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.cfg-group {
+  margin: 0;
+  padding: 14px 16px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.cfg-group-title {
+  padding: 0 4px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.cfg-group-desc {
+  margin-top: -6px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+/* ---- 平台连接卡片 ---- */
+.cfg-platform-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cfg-platform-card {
+  padding: 14px 16px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.cfg-platform-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cfg-platform-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cfg-platform-title strong {
+  font-size: 14px;
+  word-break: break-all;
+}
+
+/* ---- 模型端点选择器 ---- */
+.cfg-endpoint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+  min-height: 40px;
+}
+
+.cfg-endpoint-info {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.cfg-endpoint-info code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+}
+
+.cfg-endpoint-info strong {
+  word-break: break-all;
+}
+
+.cfg-endpoint-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* ---- 备用模型链 ---- */
+.cfg-standby-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cfg-standby-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cfg-standby-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+}
+
+.cfg-standby-index {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.cfg-standby-info {
+  flex: 1;
+  min-width: 120px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.cfg-standby-info code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.cfg-standby-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* ---- 聊天请求参数 / 键值对编辑器 ---- */
+.cfg-kv-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cfg-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cfg-kv-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+}
+
+.cfg-kv-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cfg-kv-line > atri-input:first-child {
+  flex: 1 1 150px;
+  min-width: 120px;
+}
+
+.cfg-kv-line > atri-select {
+  flex: 0 0 112px;
+}
+
+.cfg-kv-line > .cfg-kv-value {
+  flex: 1 1 200px;
+  min-width: 150px;
+}
+
+.cfg-kv-value {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cfg-kv-desc {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* ---- TTS 情感卡片 ---- */
+.cfg-emotion-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cfg-emotion-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+/* ---- 模型 / 人设选择弹窗 ---- */
+.cfg-picker-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 260px;
+}
+
+.cfg-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(460px, 55vh);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+/* 两级模型选择：左侧供应商，右侧模型 */
+.cfg-picker-split {
+  min-height: 0;
+}
+
+.cfg-picker-columns {
+  display: grid;
+  grid-template-columns: minmax(160px, 0.85fr) minmax(0, 1.4fr);
+  gap: 10px;
+  min-height: 0;
+}
+
+.cfg-picker-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: min(440px, 52vh);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.cfg-picker-pane-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+.cfg-picker-pane-title strong {
+  font-size: 13px;
+  word-break: break-all;
+}
+
+.cfg-picker-pane-title .cfg-muted {
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.cfg-picker-suppliers,
+.cfg-picker-models {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+
+.cfg-picker-supplier {
+  width: 100%;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.cfg-picker-supplier:last-child {
+  border-bottom: none;
+}
+
+.cfg-picker-supplier:hover {
+  background: var(--bg-hover);
+}
+
+.cfg-picker-supplier.is-active {
+  background: var(--primary-soft);
+}
+
+.cfg-picker-supplier-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  word-break: break-all;
+}
+
+.cfg-picker-supplier-count {
+  flex-shrink: 0;
+  min-width: 22px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.cfg-picker-supplier.is-active .cfg-picker-supplier-count {
+  background: var(--surface);
+  color: var(--primary);
+}
+
+.cfg-picker-row {
+  width: 100%;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.cfg-picker-row:last-child {
+  border-bottom: none;
+}
+
+.cfg-picker-row:hover {
+  background: var(--bg-hover);
+}
+
+.cfg-picker-row.is-current {
+  background: var(--primary-soft);
+}
+
+.cfg-picker-model {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  word-break: break-all;
+}
+
+.cfg-picker-caps {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+
+.cfg-cap {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.cfg-cap-current {
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-color: color-mix(in srgb, var(--primary) 35%, transparent);
+}
+
+.cfg-picker-empty {
+  padding: 14px 12px;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.cfg-picker-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+}
+
+/* ---- 响应式 ---- */
+@media (max-width: 760px) {
+  .cfg-fields {
+    grid-template-columns: 1fr;
+  }
+
+  .cfg-field.cfg-span-2 {
+    grid-column: auto;
+  }
+
+  .cfg-kv-line > atri-input:first-child,
+  .cfg-kv-line > atri-select,
+  .cfg-kv-line > .cfg-kv-value {
+    flex: 1 1 100%;
+  }
+}
+
+@media (max-width: 620px) {
+  .cfg-picker-columns {
+    grid-template-columns: 1fr;
+  }
+
+  .cfg-picker-pane-suppliers {
+    height: min(170px, 24vh);
+  }
+
+  .cfg-picker-pane-models {
+    height: min(300px, 40vh);
+  }
+}
