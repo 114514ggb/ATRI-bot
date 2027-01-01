@@ -289,11 +289,34 @@ def get_attachment(att_id: str) -> Optional[Dict[str, Any]]:
     if not isinstance(att_id, str) or not re.fullmatch(r"[0-9a-f]{16,64}", att_id):
         return None
     info = _attachments.get(att_id)
-    if info is None:
-        return None
-    if not Path(info["path"]).is_file():
+    if info is not None:
+        if Path(info["path"]).is_file():
+            return info
         _attachments.pop(att_id, None)
+
+    # 进程重启后内存注册表为空：按随机 id 前缀回查落盘文件，保证历史消息里的附件仍可展示
+    try:
+        matches = [p for p in upload_dir().glob(f"{att_id}.*") if p.is_file()]
+    except OSError:
+        matches = []
+    if not matches:
         return None
+    path = matches[0]
+    ext = path.suffix.lower()
+    mime = _EXT_MIME.get(ext, "") or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    info = {
+        "id": att_id,
+        "path": str(path),
+        "name": f"{att_id}{ext}",
+        "mime": mime,
+        "kind": classify_file(path.name, mime),
+        "size": size,
+    }
+    _attachments[att_id] = info
     return info
 
 

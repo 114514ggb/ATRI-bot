@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from atribot.core.service_container import container
 from atribot.web_panel.core.errors import ApiError
 from atribot.web_panel.core.response import Page, clamp_limit
+from atribot.web_panel.services.chat_service import WEBUI_ID_MAX
 
 
 def _require_db() -> Any:
@@ -116,7 +117,8 @@ async def list_users_page(
     cursor_id = _parse_int_cursor(cursor)
 
     conds: List[str] = []
-    filter_conds: List[str] = []
+    # WebUI 在线聊天会话复用 1..WEBUI_ID_MAX 作为虚拟私聊用户 id，不属于真实 QQ 用户，列表需屏蔽
+    filter_conds: List[str] = [f"u.user_id > {int(WEBUI_ID_MAX)}"]
     vals: List[Any] = []
     if cursor_id is not None:
         vals.append(cursor_id)
@@ -171,6 +173,8 @@ async def list_users_page(
 
 async def update_user_permission(user_id: int, action: str) -> Dict[str, Any]:
     """提升/撤销管理员或加入/移出黑名单（仅允许在 PermissionsManagement 就绪时操作）"""
+    if user_id <= WEBUI_ID_MAX:
+        raise ApiError("data.reserved_user", "WebUI 在线聊天会话使用虚拟用户 ID，不属于真实 QQ 用户", 400)
     from atribot.core.command.async_permissions_management import PermissionsManagement
 
     try:

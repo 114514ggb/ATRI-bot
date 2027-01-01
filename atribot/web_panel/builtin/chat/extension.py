@@ -1,7 +1,4 @@
 """M7.13 在线多会话流式聊天内置扩展声明"""
-
-from __future__ import annotations
-
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -19,7 +16,7 @@ class ChatExtensionSettings(BaseModel):
     )
     render_latex_formulas: bool = Field(
         default=True,
-        title="启用 LaTeX 数学公式渲染（codecogs 图片）",
+        title="启用 LaTeX 数学公式渲染",
     )
 
 

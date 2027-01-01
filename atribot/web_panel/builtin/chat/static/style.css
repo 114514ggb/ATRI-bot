@@ -1,36 +1,79 @@
-/* M7.13d–f AI 聊天视图样式：完全使用 tokens.css 设计令牌（--bg / --surface / --surface-2 / --text / --muted / --border / --primary / --danger / --warning / --success / --radius / --font / --font-mono），亮/暗主题自动跟随 */
+/* M7.13d–f AI 聊天视图样式：完全使用 tokens.css 设计令牌，亮/暗主题自动跟随 */
 
 .atri-chat-root {
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr) 290px;
+  grid-template-columns: minmax(0, 1fr) 324px;
   gap: 0;
-  height: calc(100vh - 88px);
-  min-height: 520px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+  background: var(--bg);
   overflow: hidden;
   position: relative;
 }
 
 .atri-chat-root.is-settings-closed {
-  grid-template-columns: 220px minmax(0, 1fr);
-}
-
-.atri-chat-root.is-sessions-closed {
-  grid-template-columns: minmax(0, 1fr) 290px;
-}
-
-.atri-chat-root.is-sessions-closed.is-settings-closed {
   grid-template-columns: minmax(0, 1fr);
 }
 
-/* ---- 左侧会话栏 (M7.13d) ---- */
+/* 图标基类 */
+.atri-ic {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.atri-ic svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.atri-chat-icon-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.atri-chat-icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.atri-chat-icon-btn.is-active {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.atri-chat-icon-btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
+.atri-chat-icon-btn .atri-ic {
+  width: 17px;
+  height: 17px;
+}
+
+/* ---- 左侧会话栏 ---- */
 .atri-chat-sessions {
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--border);
-  background: var(--surface-2);
+  background: var(--surface);
   min-width: 0;
   overflow: hidden;
 }
@@ -44,43 +87,91 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
-  font-weight: 600;
+  padding: 14px 14px 8px;
+  font-weight: 700;
   font-size: 13px;
+  letter-spacing: 0.2px;
+}
+
+.atri-chat-sessions-new {
+  padding: 0 10px 8px;
+}
+
+.atri-chat-new-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background-color 0.15s;
+}
+
+.atri-chat-new-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-soft);
 }
 
 .atri-chat-sessions-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 8px;
+  padding: 2px 8px 12px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
 }
 
 .atri-chat-session-item {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  border-radius: var(--radius);
+  gap: 8px;
+  padding: 8px 9px;
+  border-radius: 10px;
   border: 1px solid transparent;
   cursor: pointer;
   user-select: none;
-  color: var(--text);
+  color: var(--text-2);
   background: transparent;
   text-align: left;
   width: 100%;
+  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
 }
 
 .atri-chat-session-item:hover {
-  background: var(--surface);
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 .atri-chat-session-item.is-active {
-  background: var(--surface);
-  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.atri-chat-session-item:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.atri-chat-session-glyph {
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+
+.atri-chat-session-item.is-active .atri-chat-session-glyph {
+  opacity: 0.9;
 }
 
 .atri-chat-session-info {
@@ -88,7 +179,7 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 
 .atri-chat-session-name {
@@ -97,6 +188,13 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+
+.atri-chat-session-name > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .atri-chat-session-sub {
@@ -107,18 +205,35 @@
   text-overflow: ellipsis;
 }
 
+.atri-chat-session-item.is-active .atri-chat-session-sub {
+  color: inherit;
+  opacity: 0.72;
+}
+
 .atri-chat-session-del {
   opacity: 0;
-  padding: 2px 6px;
-  font-size: 12px;
-  line-height: 1.2;
-  border-radius: 4px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
+  cursor: pointer;
+  transition: opacity 0.15s, color 0.15s, background-color 0.15s, border-color 0.15s;
+}
+
+.atri-chat-session-del .atri-ic {
+  width: 13px;
+  height: 13px;
 }
 
 .atri-chat-session-item:hover .atri-chat-session-del,
+.atri-chat-session-item:focus-within .atri-chat-session-del,
 .atri-chat-session-item.is-active .atri-chat-session-del {
   opacity: 1;
 }
@@ -149,8 +264,162 @@
   background: var(--danger);
 }
 
-/* ---- 中间对话主栏 (M7.13e) ---- */
+/* ---- 全局侧边栏内的会话子列表（对齐 web_panel_legacy 的 nav-sublist） ---- */
+
+.atri-chat-nav-sublist {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 8px;
+  padding: 0 8px 0 38px;
+  animation: atri-nav-sub-in 0.24s var(--ease-out);
+}
+
+@keyframes atri-nav-sub-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.atri-chat-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.atri-chat-nav-new {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
+  padding: 6px 8px;
+  margin-bottom: 2px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--text-3, var(--muted));
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background-color 0.15s;
+}
+
+.atri-chat-nav-new .atri-ic {
+  width: 12px;
+  height: 12px;
+}
+
+.atri-chat-nav-new:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.atri-chat-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 5px 7px;
+  border-radius: 8px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  cursor: pointer;
+  user-select: none;
+  min-width: 0;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.atri-chat-nav-item:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.atri-chat-nav-item.is-active {
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.atri-chat-nav-item:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.atri-chat-nav-spinner {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--warning) 60%, transparent);
+  border-top-color: var(--warning);
+  animation: atri-spin 0.7s linear infinite;
+}
+
+.atri-chat-nav-name {
+  flex: none;
+  font-weight: inherit;
+  white-space: nowrap;
+}
+
+.atri-chat-nav-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.72;
+  font-weight: 400;
+}
+
+.atri-chat-nav-del {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-caption);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s, color 0.15s, background-color 0.15s;
+}
+
+.atri-chat-nav-del .atri-ic {
+  width: 12px;
+  height: 12px;
+}
+
+.atri-chat-nav-item:hover .atri-chat-nav-del,
+.atri-chat-nav-item:focus-within .atri-chat-nav-del,
+.atri-chat-nav-item.is-active .atri-chat-nav-del {
+  opacity: 1;
+}
+
+.atri-chat-nav-del:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.atri-chat-nav-empty {
+  padding: 6px 7px;
+  font-size: 11.5px;
+  color: var(--text-caption);
+}
+
+/* ---- 中间对话主栏 ---- */
 .atri-chat-main {
+  --atri-chat-input-h: 112px;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -163,10 +432,11 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 14px;
+  min-height: 52px;
+  padding: 6px 14px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .atri-chat-title {
@@ -175,29 +445,42 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 280px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.atri-chat-topbar .atri-chat-title {
+  flex: 1 1 auto;
 }
 
 .atri-chat-chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 12px;
-  padding: 2px 9px;
+  padding: 3px 10px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--muted);
   cursor: pointer;
+  transition: color 0.15s, border-color 0.15s, background-color 0.15s;
 }
 
 .atri-chat-chip:hover {
   color: var(--text);
   border-color: var(--primary);
+  background: var(--surface);
 }
 
-.atri-chat-topbar .spacer {
+.atri-chat-topbar .spacer,
+.atri-chat-topbar-spacer {
   flex: 1;
+  min-width: 4px;
 }
 
 .atri-chat-messages-wrap {
@@ -206,21 +489,116 @@
   position: relative;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .atri-chat-messages {
   flex: 1;
   overflow-y: auto;
-  padding: 18px 20px;
+  padding: 24px 54px calc(var(--atri-chat-input-h, 112px) + 18px) 40px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 20px;
+  position: relative;
+  scroll-behavior: smooth;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+/* 隐藏消息区原生滚动条：右侧已有自定义的圆润时间线/滚动指示条 */
+.atri-chat-messages::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+/* 右侧消息时间线（用户消息定位点 + 滚动位置指示） */
+.atri-chat-rail {
+  position: absolute;
+  right: 10px;
+  top: 18px;
+  bottom: calc(var(--atri-chat-input-h, 112px) + 18px);
+  width: 24px;
+  z-index: 4;
+  border-radius: 999px;
+}
+
+.atri-chat-rail-line {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  transition: width 0.16s ease, background-color 0.16s ease;
+}
+
+.atri-chat-rail:hover .atri-chat-rail-line {
+  width: 5px;
+  background: color-mix(in srgb, var(--text) 15%, transparent);
+}
+
+.atri-chat-rail-thumb {
+  position: absolute;
+  left: 50%;
+  width: 6px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 24%, transparent);
+  pointer-events: none;
+  transition: top 0.08s linear, height 0.12s ease, background-color 0.16s ease;
+}
+
+.atri-chat-rail:hover .atri-chat-rail-thumb {
+  background: color-mix(in srgb, var(--text) 34%, transparent);
+}
+
+.atri-chat-rail-track {
+  position: absolute;
+  inset: 0;
+}
+
+.atri-chat-rail-dot {
+  position: absolute;
+  left: 50%;
+  width: 9px;
+  height: 9px;
+  padding: 0;
+  margin: 0;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: none;
+  background: var(--text-2);
+  opacity: 0.78;
+  cursor: pointer;
+  box-shadow: 0 0 0 2px var(--bg);
+  transition: transform 0.16s var(--ease-spring), opacity 0.15s, background-color 0.15s, box-shadow 0.16s;
+}
+
+.atri-chat-rail-dot::after {
+  content: '';
+  position: absolute;
+  inset: -7px;
+}
+
+.atri-chat-rail-dot:hover {
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1.35);
+  background: var(--primary);
+}
+
+.atri-chat-rail-dot.is-active {
+  opacity: 1;
+  background: var(--primary);
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 5px var(--primary-soft);
 }
 
 .atri-chat-scroll-btn {
   position: absolute;
-  right: 18px;
-  bottom: 14px;
+  right: 44px;
+  bottom: calc(var(--atri-chat-input-h, 112px) + 12px);
   padding: 5px 12px;
   border-radius: 999px;
   border: 1px solid var(--border);
@@ -229,6 +607,7 @@
   font-size: 12px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
   z-index: 5;
+  cursor: pointer;
 }
 
 .atri-chat-scroll-btn.has-new {
@@ -239,7 +618,7 @@
 /* 空状态与建议提问 */
 .atri-chat-empty {
   margin: auto;
-  max-width: 560px;
+  max-width: 580px;
   text-align: center;
   padding: 24px 12px;
   display: flex;
@@ -249,8 +628,8 @@
 }
 
 .atri-chat-empty-logo {
-  width: 56px;
-  height: 56px;
+  width: 58px;
+  height: 58px;
   border-radius: 50%;
   background: color-mix(in srgb, var(--primary) 16%, var(--surface));
   color: var(--primary);
@@ -260,6 +639,7 @@
   font-weight: 700;
   overflow: hidden;
   border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
 }
 
 .atri-chat-empty-logo img {
@@ -296,6 +676,8 @@
   color: var(--text);
   font-size: 12px;
   line-height: 1.45;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s;
 }
 
 .atri-chat-suggest-btn:hover {
@@ -308,11 +690,27 @@
   display: flex;
   gap: 10px;
   align-items: flex-start;
-  max-width: 100%;
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
 }
 
 .atri-chat-row.is-user {
-  flex-direction: row-reverse;
+  justify-content: flex-end;
+}
+
+.atri-chat-msgcol {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  max-width: calc(100% - 42px);
+  align-items: flex-start;
+}
+
+.atri-chat-row.is-user .atri-chat-msgcol {
+  align-items: flex-end;
+  max-width: 82%;
 }
 
 .atri-chat-avatar {
@@ -328,6 +726,7 @@
   color: var(--primary);
   flex-shrink: 0;
   overflow: hidden;
+  box-shadow: var(--shadow-sm);
 }
 
 .atri-chat-avatar img {
@@ -341,10 +740,10 @@
 }
 
 .atri-chat-bubble {
-  max-width: min(82%, 780px);
-  min-width: 120px;
-  padding: 10px 14px;
-  border-radius: var(--radius);
+  max-width: 100%;
+  min-width: 88px;
+  padding: 11px 15px;
+  border-radius: 16px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
@@ -352,16 +751,36 @@
   flex-direction: column;
   gap: 8px;
   word-break: break-word;
+  box-shadow: var(--shadow-sm);
+}
+
+.atri-chat-row:not(.is-user) .atri-chat-bubble {
+  border-top-left-radius: 5px;
+}
+
+.atri-chat-bubble.is-editing {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
 }
 
 .atri-chat-row.is-user .atri-chat-bubble {
-  background: color-mix(in srgb, var(--primary) 13%, var(--surface));
-  border-color: color-mix(in srgb, var(--primary) 38%, var(--border));
+  background: color-mix(in srgb, var(--primary) 10%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--primary) 26%, var(--border));
+  border-top-right-radius: 5px;
+  box-shadow: none;
 }
 
 .atri-chat-user-text {
   white-space: pre-wrap;
   line-height: 1.55;
+}
+
+.atri-chat-ts {
+  font-size: 11px;
+  color: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  margin-right: 2px;
 }
 
 /* 步骤、思考链与工具折叠块 */
@@ -410,6 +829,7 @@
   color: var(--text);
   font-size: 12px;
   text-align: left;
+  cursor: pointer;
 }
 
 .atri-chat-fold-head:hover {
@@ -594,6 +1014,32 @@
   vertical-align: middle;
 }
 
+.atri-chat-md .atri-chat-math {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.atri-chat-md .atri-chat-math.is-display {
+  display: block;
+  margin: 8px 0;
+  padding: 2px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.atri-chat-md .atri-chat-math .katex-display {
+  margin: 0;
+}
+
+.atri-chat-md .atri-chat-math .katex {
+  font-size: 1.05em;
+}
+
+.atri-chat-md code.atri-chat-math-fallback {
+  word-break: break-all;
+}
+
 .atri-chat-codewrap {
   margin: 6px 0;
   border: 1px solid var(--border);
@@ -618,7 +1064,7 @@
   border-radius: 0;
 }
 
-/* 回合状态与底部操作栏 */
+/* 回合状态与消息底部操作栏 */
 .atri-chat-status {
   font-size: 11px;
   color: var(--muted);
@@ -648,10 +1094,41 @@
 .atri-chat-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   flex-wrap: wrap;
   font-size: 11px;
   color: var(--muted);
+  padding: 0 2px;
+}
+
+.atri-chat-row.is-user .atri-chat-actions {
+  justify-content: flex-end;
+}
+
+.atri-chat-msg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: color 0.15s, background-color 0.15s, border-color 0.15s;
+}
+
+.atri-chat-msg-btn .atri-ic {
+  width: 13px;
+  height: 13px;
+}
+
+.atri-chat-msg-btn:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+  border-color: var(--border);
 }
 
 .atri-chat-act-btn {
@@ -661,6 +1138,7 @@
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--muted);
+  cursor: pointer;
 }
 
 .atri-chat-act-btn:hover {
@@ -672,65 +1150,452 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  min-width: 260px;
+  width: 100%;
+  min-width: 0;
 }
 
 .atri-chat-edit-box textarea {
   width: 100%;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 8px;
+  border: none;
+  border-radius: 0;
+  padding: 0;
   font: inherit;
-  background: var(--surface);
+  line-height: inherit;
+  background: transparent;
   color: var(--text);
   resize: vertical;
+  display: block;
+}
+
+.atri-chat-edit-box textarea:focus {
+  outline: none;
 }
 
 .atri-chat-edit-btns {
   display: flex;
   gap: 6px;
   justify-content: flex-end;
+  flex-wrap: wrap;
 }
 
-/* ---- 附件展示与上传栏 (M7.13f) ---- */
+.atri-chat-edit-btn {
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s, color 0.15s;
+}
+
+.atri-chat-edit-btn:hover {
+  color: var(--text);
+  border-color: var(--primary);
+  background: var(--bg-hover);
+}
+
+.atri-chat-edit-btn.is-primary {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-text);
+}
+
+.atri-chat-edit-btn.is-primary:hover {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+  color: var(--primary-text);
+}
+
+/* ---- 附件展示与上传栏 ---- */
 .atri-chat-attach-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-}
-
-.atri-chat-attach-card {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: var(--radius);
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  font-size: 12px;
+  gap: 10px;
+  align-items: flex-start;
   max-width: 100%;
 }
 
-.atri-chat-attach-img {
-  max-width: 240px;
-  max-height: 180px;
-  border-radius: var(--radius);
+.atri-chat-attach-list > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* 图片附件：自适应缩略图 + 点击放大 */
+.atri-chat-attach-image {
+  margin: 0;
+  width: min(100%, 340px);
   border: 1px solid var(--border);
-  cursor: pointer;
+  border-radius: 12px;
+  background: var(--surface-2);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.atri-chat-attach-image:hover {
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+  box-shadow: 0 4px 16px color-mix(in srgb, #000 14%, transparent);
+}
+
+.atri-chat-attach-image-frame {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 96px;
+  max-height: 280px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  cursor: zoom-in;
+  overflow: hidden;
+}
+
+.atri-chat-attach-image-frame.is-loading {
+  background:
+    linear-gradient(
+        110deg,
+        transparent 30%,
+        color-mix(in srgb, var(--text) 5%, transparent) 45%,
+        transparent 60%
+      )
+      var(--surface-2);
+  background-size: 220% 100%;
+  animation: atri-attach-shimmer 1.4s linear infinite;
+}
+
+.atri-chat-attach-image-placeholder {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 18px 14px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.atri-chat-attach-image-placeholder .atri-ic {
+  width: 15px;
+  height: 15px;
+}
+
+.atri-chat-attach-image-frame.is-loaded img {
   display: block;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: 280px;
+  object-fit: contain;
 }
 
-.atri-chat-attach-media {
-  max-width: 280px;
-}
-
-.atri-chat-input-area {
-  padding: 10px 14px 12px;
-  background: var(--surface);
+.atri-chat-attach-image-cap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px 6px 10px;
   border-top: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 11px;
+  min-width: 0;
+}
+
+.atri-chat-attach-image-cap .atri-chat-file-name {
+  flex: 1;
+}
+
+.atri-chat-attach-image-size {
+  color: var(--muted);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 音频 / 视频附件：卡片内直接播放（不自动播放） */
+.atri-chat-attach-media-card {
+  width: min(100%, 380px);
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.atri-chat-attach-media-card.is-audio {
+  width: min(100%, 340px);
+}
+
+.atri-chat-attach-media-card.is-video {
+  width: min(100%, 420px);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.atri-chat-attach-media-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.atri-chat-attach-media-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+}
+
+.atri-chat-attach-media-status {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 4px 2px;
+}
+
+.atri-chat-attach-media-status.is-error {
+  color: var(--danger);
+}
+
+.atri-chat-attach-media {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  border-radius: 8px;
+}
+
+audio.atri-chat-attach-media {
+  height: 36px;
+}
+
+video.atri-chat-attach-media {
+  max-height: 300px;
+  background: #000;
+}
+
+/* 普通文件卡片：文本类可在线预览，其余提供下载 */
+.atri-chat-file-card {
+  width: min(100%, 380px);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+}
+
+.atri-chat-file-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 8px 8px 10px;
+  min-width: 0;
+}
+
+.atri-chat-file-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: var(--surface-2);
+  color: var(--text-2);
+  border: 1px solid var(--border);
+}
+
+.atri-chat-file-icon .atri-ic {
+  width: 17px;
+  height: 17px;
+}
+
+.atri-chat-file-icon.is-image {
+  color: var(--primary);
+}
+
+.atri-chat-file-icon.is-audio {
+  color: var(--purple);
+}
+
+.atri-chat-file-icon.is-video {
+  color: var(--teal);
+}
+
+.atri-chat-file-icon.is-archive {
+  color: var(--warning);
+}
+
+.atri-chat-file-icon.is-text {
+  color: var(--primary);
+}
+
+.atri-chat-file-icon.is-doc {
+  color: var(--danger);
+}
+
+.atri-chat-file-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.atri-chat-file-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.atri-chat-file-meta,
+.atri-chat-file-meta-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.atri-chat-file-tag {
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.atri-chat-file-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.atri-chat-file-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.atri-chat-file-action .atri-ic {
+  width: 12px;
+  height: 12px;
+}
+
+.atri-chat-file-action.is-active {
+  color: var(--primary);
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.atri-chat-icon-action {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s, background-color 0.15s, border-color 0.15s;
+}
+
+.atri-chat-icon-action:hover {
+  color: var(--primary);
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.atri-chat-icon-action .atri-ic {
+  width: 14px;
+  height: 14px;
+}
+
+.atri-chat-file-preview {
+  border-top: 1px solid var(--border);
+  padding: 8px 10px 10px;
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.atri-chat-file-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.atri-chat-file-preview-loading {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 6px 2px;
+}
+
+.atri-chat-file-pre {
+  max-height: 240px;
+  font-size: 12px;
+  background: var(--surface);
+}
+
+.atri-chat-file-md {
+  font-size: 12.5px;
+  max-height: 240px;
+  overflow: auto;
+}
+
+@keyframes atri-attach-shimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
+/* 输入区：悬浮贴合在消息流底部，去掉独立分隔条 */
+.atri-chat-input-area {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 6;
+  padding: 12px 54px 12px 40px;
+  background: linear-gradient(
+    to top,
+    var(--bg) 0%,
+    var(--bg) 62%,
+    color-mix(in srgb, var(--bg) 78%, transparent) 82%,
+    transparent 100%
+  );
+  pointer-events: none;
+}
+
+.atri-chat-input-inner {
+  max-width: 920px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: auto;
 }
 
 .atri-chat-pending-chips {
@@ -746,7 +1611,7 @@
   padding: 3px 8px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: var(--surface-2);
+  background: var(--surface);
   font-size: 12px;
 }
 
@@ -768,35 +1633,77 @@
 
 .atri-chat-composer {
   display: flex;
-  align-items: flex-end;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 10px 12px 8px;
+  border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+  border-radius: 22px;
+  background: var(--surface);
+  box-shadow: 0 6px 24px color-mix(in srgb, #000 12%, transparent), 0 1px 2px color-mix(in srgb, #000 6%, transparent);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.atri-chat-composer:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft),
+    0 6px 24px color-mix(in srgb, #000 12%, transparent);
 }
 
 .atri-chat-textarea {
-  flex: 1;
-  min-height: 38px;
+  width: 100%;
+  min-height: 26px;
   max-height: 160px;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg);
+  padding: 4px 4px 2px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
   color: var(--text);
   font: var(--font);
   resize: none;
-  line-height: 1.45;
+  line-height: 1.55;
+}
+
+.atri-chat-textarea::placeholder {
+  color: var(--text-caption);
 }
 
 .atri-chat-textarea:focus {
   outline: none;
-  border-color: var(--primary);
+}
+
+.atri-chat-composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.atri-chat-attach-btn {
+  border-radius: 999px !important;
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+atri-button.atri-chat-send-btn {
+  border-radius: 999px;
+  padding: 6px 16px;
+  min-height: 30px;
+  flex-shrink: 0;
+  font-size: 12.5px;
 }
 
 .atri-chat-hint-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex: 1;
+  min-width: 0;
+  padding: 0 2px;
   font-size: 11px;
   color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .atri-chat-drop-mask {
@@ -817,11 +1724,11 @@
 .atri-chat-settings {
   border-left: 1px solid var(--border);
   background: var(--surface);
-  padding: 12px 14px;
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .atri-chat-root.is-settings-closed .atri-chat-settings {
@@ -832,8 +1739,416 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  padding: 10px 10px 10px 16px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.atri-chat-settings-title {
   font-weight: 600;
   font-size: 13px;
+}
+
+.atri-chat-settings-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.atri-chat-setting-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.atri-chat-setting-group-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.4px;
+}
+
+.atri-chat-acc {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.atri-chat-acc-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 12px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.atri-chat-acc-head:hover {
+  background: var(--bg-hover);
+}
+
+.atri-chat-acc-title {
+  flex: 1;
+}
+
+.atri-chat-acc-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.atri-chat-acc-chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  transition: transform 0.18s ease;
+}
+
+.atri-chat-acc-chev .atri-ic {
+  width: 14px;
+  height: 14px;
+}
+
+.atri-chat-acc:not(.is-open) .atri-chat-acc-chev {
+  transform: rotate(-90deg);
+}
+
+.atri-chat-acc-body {
+  padding: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.atri-chat-acc-body[hidden] {
+  display: none !important;
+}
+
+.atri-chat-preset-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+.atri-chat-preset-summary {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+/* ---- 聊天内 WebUI 工具配置抽屉 ---- */
+
+atri-drawer.atri-chat-tools-drawer .atri-overlay-panel {
+  width: min(780px, 96vw);
+}
+
+.atri-toolcfg {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.atri-toolcfg-intro {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.atri-toolcfg-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.atri-toolcfg-stat {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.atri-toolcfg-stat-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.atri-toolcfg-stat-line strong {
+  font-weight: 600;
+}
+
+.atri-toolcfg-stat-chip {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+  background: var(--warning-soft);
+  color: color-mix(in srgb, var(--warning) 76%, var(--text));
+  white-space: nowrap;
+}
+
+.atri-toolcfg-stat-desc {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.atri-toolcfg-auto-note {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px dashed color-mix(in srgb, var(--warning) 50%, var(--border));
+  background: color-mix(in srgb, var(--warning) 7%, var(--surface));
+  color: color-mix(in srgb, var(--warning) 72%, var(--text));
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.atri-toolcfg-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.atri-toolcfg-search {
+  flex: 1;
+  min-width: 220px;
+}
+
+.atri-toolcfg-filter {
+  width: 150px;
+  flex-shrink: 0;
+}
+
+.atri-toolcfg-status {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.atri-toolcfg-status.is-warn {
+  border-color: color-mix(in srgb, var(--warning) 45%, var(--border));
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface));
+  color: color-mix(in srgb, var(--warning) 74%, var(--text));
+}
+
+.atri-toolcfg-status.is-error {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+  color: var(--danger);
+}
+
+.atri-toolcfg-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.atri-toolcfg-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.atri-toolcfg-row.is-default {
+  border-color: color-mix(in srgb, var(--primary) 38%, var(--border));
+  background: color-mix(in srgb, var(--primary) 5%, var(--surface));
+}
+
+.atri-toolcfg-row.is-deferred {
+  border-color: color-mix(in srgb, var(--purple) 40%, var(--border));
+  background: color-mix(in srgb, var(--purple) 6%, var(--surface));
+}
+
+.atri-toolcfg-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.atri-toolcfg-row-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.atri-toolcfg-name {
+  font: var(--font-mono);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.atri-toolcfg-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.atri-toolcfg-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.atri-toolcfg-badge.is-mcp {
+  border-color: color-mix(in srgb, var(--teal) 55%, var(--border));
+  background: var(--teal-soft);
+  color: color-mix(in srgb, var(--teal) 70%, var(--text));
+}
+
+.atri-toolcfg-badge.is-group {
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.atri-toolcfg-badge.is-private {
+  border-color: color-mix(in srgb, var(--purple) 45%, var(--border));
+  background: var(--purple-soft);
+  color: var(--purple);
+}
+
+.atri-toolcfg-badge.is-off {
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.atri-toolcfg-row-desc {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.atri-toolcfg-modes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.atri-toolcfg-mode {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.atri-toolcfg-mode:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.atri-toolcfg-mode[data-mode="default"].is-on {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-text);
+}
+
+.atri-toolcfg-mode[data-mode="deferred"].is-on {
+  background: var(--purple);
+  border-color: var(--purple);
+  color: #fff;
+}
+
+.atri-toolcfg-empty {
+  padding: 22px 12px;
+  text-align: center;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.atri-toolcfg-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+}
+
+.atri-toolcfg-dirty {
+  margin-right: auto;
+  font-size: 12px;
+  color: color-mix(in srgb, var(--warning) 76%, var(--text));
+}
+
+@media (max-width: 640px) {
+  .atri-toolcfg-stats {
+    grid-template-columns: 1fr;
+  }
+  .atri-toolcfg-row {
+    flex-direction: column;
+  }
+  .atri-toolcfg-modes {
+    align-self: flex-end;
+  }
+}
+
+.atri-chat-preset-btn,
+.atri-chat-reset-btn {
+  width: 100%;
 }
 
 .atri-chat-settings-sep {
@@ -844,29 +2159,79 @@
   border-top: 1px solid var(--border);
 }
 
+@media (max-width: 1240px) {
+  .atri-chat-root {
+    grid-template-columns: minmax(0, 1fr) 300px;
+  }
+  .atri-chat-root.is-settings-closed {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .atri-chat-chip {
+    max-width: 160px;
+  }
+}
+
+@media (max-width: 1320px) {
+  .atri-chat-topbar .atri-chat-chip {
+    display: none;
+  }
+}
+
 @media (max-width: 980px) {
   .atri-chat-root {
     grid-template-columns: minmax(0, 1fr) !important;
-  }
-  .atri-chat-sessions {
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: 240px;
-    z-index: 15;
-    box-shadow: 4px 0 16px rgba(0, 0, 0, 0.2);
   }
   .atri-chat-settings {
     position: absolute;
     right: 0;
     top: 0;
     bottom: 0;
-    width: 290px;
+    width: 310px;
     z-index: 15;
     box-shadow: -4px 0 16px rgba(0, 0, 0, 0.2);
   }
   .atri-chat-suggests {
     grid-template-columns: 1fr;
+  }
+  .atri-chat-messages {
+    padding: 18px 44px calc(var(--atri-chat-input-h, 112px) + 16px) 20px;
+  }
+  .atri-chat-input-area {
+    padding: 10px 14px 12px;
+  }
+}
+
+@media (max-width: 640px) {
+  .atri-chat-messages {
+    padding: 14px 36px calc(var(--atri-chat-input-h, 112px) + 14px) 12px;
+    gap: 16px;
+  }
+  .atri-chat-rail {
+    right: 4px;
+    width: 22px;
+  }
+  .atri-chat-scroll-btn {
+    right: 34px;
+  }
+  .atri-chat-title {
+    max-width: 45%;
+  }
+  .atri-chat-topbar {
+    padding: 6px 8px;
+  }
+  .atri-chat-hint-bar {
+    display: none;
+  }
+  .atri-chat-composer {
+    border-radius: 18px;
+    padding: 8px 10px 7px;
+  }
+  .atri-chat-input-area {
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+  .atri-chat-file-card,
+  .atri-chat-attach-image,
+  .atri-chat-attach-media-card {
+    width: 100%;
   }
 }

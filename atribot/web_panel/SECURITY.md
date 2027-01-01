@@ -21,8 +21,8 @@
 | 登录锁定 | 连续 3 次失败即锁定，时长 `10min × 2^(n-3)`、封顶 24h；锁定期内**正确口令也 429**（硬锁定）；每次失败加固定延迟（默认 1s）拖慢爆破；成功后清零 |
 | 会话容量与过期 | 默认 100 条上限（满额淘汰最早）；有效期钳制 1–24 小时，不滑动；前端到点自动退出 |
 | 主口令轮换 | `PanelState.master_token()` 每次校验比对摘要，主口令变更立刻清空全部旧会话 |
-| 安全响应头 | 全站下放：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Content-Security-Policy`（`default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://latex.codecogs.com https://q1.qlogo.cn; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`） |
-| 前端 XSS 防护 | 原生 ES module、**零内联脚本**（CSP `script-src 'self'`）、组件统一 `textContent` 渲染；Markdown 富文本必须经 `sdk/ui/safe-html.js` 白名单净化（拦截 `script`/`on*`/`style`/`javascript:` 等） |
+| 安全响应头 | 全站下放：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Content-Security-Policy`（`default-src 'none'; script-src 'self' https://cdn.jsdelivr.net/npm/katex@0.19.8/dist/katex.min.mjs; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/katex@0.19.8/dist/katex.min.css; img-src 'self' data: blob: https://q1.qlogo.cn; media-src 'self' blob:; connect-src 'self'; font-src 'self' https://cdn.jsdelivr.net/npm/katex@0.19.8/dist/fonts/; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'`）；KaTeX 仅放行 jsDelivr 上指定版本的脚本、样式与字体路径 |
+| 前端 XSS 防护 | 原生 ES module、**零内联脚本**（CSP `script-src 'self'`，仅额外放行 KaTeX CDN 脚本）、组件统一 `textContent` 渲染；Markdown 富文本必须经 `sdk/ui/safe-html.js` 白名单净化（拦截 `script`/`on*`/`style`/`javascript:` 等） |
 | 日志脱敏 | `RedactFilter` 挂在 `atri-bot.WebPanel` 与 uvicorn 日志器，屏蔽 `Bearer`/`Basic`、`token=`/`password:`、JSON 键值、异常堆栈中的凭据 |
 | 路径穿越防护 | 扩展静态资源 `/static/ext/{id}/{version}/{path}` 经原始路径中间件拦截 `..` 并以 `resolve()` 双校验必须位于扩展 `static_dir` 内 |
 | 聊天附件安全 | 落盘名 = 128-bit 随机 hex ID + 净化扩展名（仅字母数字）；MIME 仅查服务端白名单推导（**绝不信任客户端 content_type**，HTML/SVG 伪装成图片一律降级 `application/octet-stream`）；下载强制响应头 `Content-Security-Policy: default-src 'none'` + `nosniff`；按类别限制大小（图片 30MB / 音频 50MB / 文件 100MB / 视频 200MB）；24h 自动过期清理 |

@@ -569,6 +569,18 @@ input {
   scroll-behavior: smooth;
 }
 
+/* 扩展可通过给 #content 加此类实现整页铺满（如 AI 聊天），避免外层页面滚动条 */
+.content.atri-content-fullbleed {
+  padding: 0;
+  overflow: hidden;
+  scroll-behavior: auto;
+}
+
+.content.atri-content-fullbleed > * {
+  height: 100%;
+  min-height: 0;
+}
+
 .content.view-enter {
   animation: fade-slide-in 0.36s var(--ease-out);
 }

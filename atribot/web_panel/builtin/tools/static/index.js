@@ -1,4 +1,4 @@
-// M7.9b 函数工具页：工具清单表格 + atri-form 自动生成测试调用抽屉 + 工具预设（常驻 / 发现 / MCP 引用）可视化编辑器
+// M7.9b 函数工具页：工具清单 + 测试调用 + 工具预设（常驻 / 发现 / MCP 引用）可视化编辑器
 import { ui } from '/static/sdk/index.js';
 
 const { el, toast, confirm, prompt, deepClone } = ui;
@@ -79,6 +79,8 @@ function normalizeToolItem(tool, flags = {}) {
   const source = tool.source === 'mcp' ? 'mcp' : 'local';
   const description = tool.description || '';
   const parameters = tool.parameters && typeof tool.parameters === 'object' ? tool.parameters : null;
+  const sourceDetail = tool.source_detail || tool.sourceDetail || '';
+  const mcpServer = source === 'mcp' ? tool.mcp_server || tool.mcpServer || '' : '';
   let paramsText = '';
   if (parameters) {
     try {
@@ -93,13 +95,21 @@ function normalizeToolItem(tool, flags = {}) {
     name: tool.name,
     description,
     source,
-    mcpServer: source === 'mcp' ? tool.mcp_server || '' : '',
-    chat_scope: ['group', 'private'].includes(tool.chat_scope) ? tool.chat_scope : 'both',
+    sourceDetail,
+    mcpServer,
+    mcp_server: mcpServer,
+    chat_scope: ['group', 'private', 'both'].includes(tool.chat_scope) ? tool.chat_scope : 'both',
     parameters,
-    paramNames: parameters?.properties && typeof parameters.properties === 'object'
-      ? Object.keys(parameters.properties)
-      : [],
+    paramNames:
+      parameters?.properties && typeof parameters.properties === 'object'
+        ? Object.keys(parameters.properties)
+        : [],
     active: tool.active !== false,
+    concurrent: Boolean(tool.concurrent),
+    background: Boolean(tool.background),
+    testable: tool.testable !== false,
+    testable_reason: tool.testable_reason || '',
+    presets: tool.presets && typeof tool.presets === 'object' ? tool.presets : {},
     missing: Boolean(flags.missing),
     search: `${tool.name}\n${description}\n${paramsText}`.toLowerCase(),
   };
@@ -124,7 +134,7 @@ function buildToolCatalog(allTools, knownLocalTools, knownMcpServers, st) {
   }
 
   const loadedMcpServers = new Set(
-    items.filter((item) => item.source === 'mcp' && item.mcpServer).map((item) => item.mcpServer),
+    items.filter((item) => item.source === 'mcp' && item.mcpServer).map((item) => item.mcpServer)
   );
   const serverNames = new Set([
     ...knownMcpServers,
@@ -143,11 +153,17 @@ function buildToolCatalog(allTools, knownLocalTools, knownMcpServers, st) {
       name: server,
       description,
       source: 'mcp',
+      sourceDetail: `MCP 服务: ${server}`,
       mcpServer: server,
       chat_scope: 'both',
       parameters: null,
       paramNames: [],
       active: true,
+      concurrent: false,
+      background: false,
+      testable: false,
+      testable_reason: 'MCP 服务未加载工具',
+      presets: {},
       missing: false,
       search: `${server}\n${description}`.toLowerCase(),
     });
@@ -253,7 +269,7 @@ function collectSelectedItems(st, group, catalog) {
 
   for (const server of st[mcpKey] || []) {
     const serverTools = catalog.filter(
-      (item) => item.kind === 'tool' && item.source === 'mcp' && item.mcpServer === server,
+      (item) => item.kind === 'tool' && item.source === 'mcp' && item.mcpServer === server
     );
     if (serverTools.length) {
       for (const item of serverTools) {
@@ -274,18 +290,26 @@ function collectSelectedItems(st, group, catalog) {
 }
 
 function hasDeferredContent(st) {
-  return (st.deferredTools || []).some((name) => name !== TOOL_SEARCH_NAME)
-    || (st.deferredMcp || []).some(Boolean);
+  return (
+    (st.deferredTools || []).some((name) => name !== TOOL_SEARCH_NAME) ||
+    (st.deferredMcp || []).some(Boolean)
+  );
 }
 
 function groupLabel(group) {
   return group === 'default' ? '常驻工具' : '发现工具';
 }
 
+function scopeLabel(scope) {
+  if (scope === 'group') return '仅群聊';
+  if (scope === 'private') return '仅私聊';
+  return '通用';
+}
+
 function scopeBadge(scope) {
   if (scope === 'group') return el('span', { className: 'ft-badge is-group', textContent: '仅群聊' });
   if (scope === 'private') return el('span', { className: 'ft-badge is-private', textContent: '仅私聊' });
-  return null;
+  return el('span', { className: 'ft-badge is-scope', textContent: '通用' });
 }
 
 export default {
@@ -296,19 +320,64 @@ export default {
     let searchKw = '';
     let sourceFilter = '';
 
+    // -------- 顶部总览 --------
+    const statToolsValue = el('span', { className: 'tp-stat-value', textContent: '—' });
+    const statToolsSub = el('span', { className: 'tp-stat-sub', textContent: '尚未加载' });
+    const statLocalValue = el('span', { className: 'tp-stat-value', textContent: '—' });
+    const statMcpValue = el('span', { className: 'tp-stat-value', textContent: '—' });
+    const statMcpSub = el('span', { className: 'tp-stat-sub', textContent: '—' });
+    const statPresetValue = el('span', { className: 'tp-stat-value', textContent: '—' });
+    const runtimeBadge = el('span', { className: 'tp-runtime-badge', textContent: '加载中…' });
+
+    const makeStatCard = (label, valueEl, subEl, extra = null) =>
+      el(
+        'div',
+        { className: 'tp-stat-card' },
+        el('div', { className: 'tp-stat-label', textContent: label }),
+        el('div', { className: 'tp-stat-value-line' }, valueEl, extra),
+        subEl ? el('div', { className: 'tp-stat-sub-wrap' }, subEl) : null
+      );
+
+    const heroEl = el(
+      'div',
+      { className: 'tp-hero' },
+      el(
+        'div',
+        { className: 'tp-hero-head' },
+        el(
+          'div',
+          {},
+          el('h2', { className: 'tp-hero-title', textContent: '工具管理' }),
+          el('p', {
+            className: 'tp-hero-sub',
+            textContent: '查看模型可用的工具并在线测试；在「场景预设」中决定每类对话可以使用哪些工具。',
+          })
+        ),
+        runtimeBadge
+      ),
+      el(
+        'div',
+        { className: 'tp-stats' },
+        makeStatCard('已注册工具', statToolsValue, statToolsSub),
+        makeStatCard('本地工具', statLocalValue, null),
+        makeStatCard('MCP 工具', statMcpValue, statMcpSub),
+        makeStatCard('场景预设', statPresetValue, null)
+      )
+    );
+
     // -------- Tab 1: 工具清单与测试调用 --------
     const searchInput = el('atri-input', {
-      attrs: { placeholder: '搜索工具名称或描述…' },
-      style: 'min-width:240px;',
+      attrs: { placeholder: '搜索工具名、描述或参数…' },
+      style: 'min-width:240px;flex:1;max-width:360px;',
     });
     const sourceSelect = el('atri-select', {
       options: [
         { value: '', label: '全部来源' },
-        { value: 'local', label: '本地工具 (Local)' },
+        { value: 'local', label: '本地工具' },
         { value: 'mcp', label: 'MCP 远程工具' },
       ],
       value: '',
-      style: 'min-width:160px;',
+      style: 'min-width:150px;',
     });
     const reloadToolsBtn = el('atri-button', {
       textContent: '热重载本地工具',
@@ -319,13 +388,15 @@ export default {
       attrs: { size: 'sm', variant: 'primary' },
     });
 
-    const summaryBar = el('div', { style: 'font-size:12px;color:var(--muted);' });
+    const summaryBar = el('div', { className: 'tp-summary' });
+    const unavailableHint = el('div', { className: 'tp-unavailable', hidden: true });
 
     // 测试抽屉
     const testDrawer = el('atri-drawer', {
-      attrs: { title: '工具测试调用', width: '560px' },
+      className: 'tp-test-drawer',
+      attrs: { title: '工具测试调用' },
     });
-    const testBody = el('div', { style: 'display:flex;flex-direction:column;gap:14px;' });
+    const testBody = el('div', { className: 'tp-test-body' });
     const runTestBtn = el('atri-button', {
       textContent: '执行调用',
       attrs: { variant: 'primary' },
@@ -336,28 +407,58 @@ export default {
     });
     testDrawer.append(
       testBody,
-      el('div', { slot: 'footer', style: 'display:flex;justify-content:flex-end;gap:8px;' }, closeTestBtn, runTestBtn),
+      el('div', { slot: 'footer', className: 'tp-drawer-footer' }, closeTestBtn, runTestBtn)
     );
 
     let activeTestTool = null;
     let activeTestForm = null;
     let activeTestJsonEditor = null;
     let testResultPre = null;
+    let testResultStatusEl = null;
+    const testCopyResultBtn = el('atri-button', {
+      textContent: '复制结果',
+      attrs: { size: 'sm' },
+    });
+    testCopyResultBtn.addEventListener('click', async () => {
+      const text = testResultPre?.textContent || '';
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        toast('已复制执行结果', { type: 'success' });
+      } catch {
+        toast('复制失败', { type: 'error' });
+      }
+    });
+
+    const addBadge = (parent, text, cls = '') => {
+      if (text) parent.append(el('span', { className: `ft-badge${cls ? ` ${cls}` : ''}`, textContent: text }));
+    };
 
     const openTestDrawer = (tool) => {
       activeTestTool = tool;
       testDrawer.title = `测试调用：${tool.name}`;
       testBody.replaceChildren();
 
-      const descEl = el('div', {
-        style: 'font-size:12px;color:var(--muted);line-height:1.5;white-space:pre-wrap;',
-        textContent: tool.description || '无工具描述',
-      });
-      testBody.append(descEl);
+      const badges = el('div', { className: 'ft-badges' });
+      addBadge(badges, tool.source === 'mcp' ? `MCP${tool.mcpServer ? ` · ${tool.mcpServer}` : ''}` : '本地工具', tool.source === 'mcp' ? 'is-mcp' : 'is-local');
+      addBadge(badges, scopeLabel(tool.chat_scope), tool.chat_scope === 'group' ? 'is-group' : tool.chat_scope === 'private' ? 'is-private' : 'is-scope');
+      if (tool.concurrent) addBadge(badges, '支持并发');
+      if (tool.background) addBadge(badges, '后台执行');
+      if (!tool.active) addBadge(badges, '未启用', 'is-inactive');
 
-      const schema = tool.parameters && typeof tool.parameters === 'object'
-        ? tool.parameters
-        : { type: 'object', properties: {} };
+      testBody.append(
+        el(
+          'div',
+          { className: 'tp-test-head' },
+          el('div', { className: 'tp-test-title-line' }, el('code', { className: 'tp-tool-code', textContent: tool.name }), badges),
+          el('p', {
+            className: 'tp-test-desc',
+            textContent: tool.description || '该工具暂无描述信息',
+          })
+        )
+      );
+
+      const schema = tool.parameters && typeof tool.parameters === 'object' ? tool.parameters : { type: 'object', properties: {} };
       const hasProps = schema.properties && Object.keys(schema.properties).length > 0;
 
       activeTestForm = null;
@@ -366,23 +467,35 @@ export default {
       if (hasProps) {
         activeTestForm = el('atri-form', { schema });
         testBody.append(
-          el('div', { style: 'font-weight:600;font-size:13px;', textContent: '参数表单（由工具 JSON Schema 自动生成）' }),
-          activeTestForm,
+          el('div', { className: 'tp-section-title', textContent: '调用参数' }),
+          el('div', { className: 'tp-form-hint', textContent: '根据工具参数定义自动生成；带 * 的为必填项。' }),
+          activeTestForm
         );
       } else {
         activeTestJsonEditor = el('atri-json-editor', {
           value: '{}',
           attrs: { rows: 6, label: '调用参数 (JSON)' },
         });
-        testBody.append(activeTestJsonEditor);
+        testBody.append(
+          el('div', { className: 'tp-section-title', textContent: '调用参数' }),
+          activeTestJsonEditor
+        );
       }
 
+      testResultStatusEl = el('span', { className: 'tp-result-status', textContent: '尚未执行' });
       testResultPre = el('pre', {
-        style:
-          'margin:0;padding:10px;border-radius:var(--radius);border:1px solid var(--border);background:var(--surface-2);font-size:12px;max-height:280px;overflow:auto;white-space:pre-wrap;word-break:break-word;',
-        textContent: '点击下方「执行调用」查看返回结果…',
+        className: 'tp-result-pre',
+        textContent: '点击右上角「执行调用」后，返回结果会显示在这里。',
       });
-      testBody.append(el('div', { style: 'font-weight:600;font-size:13px;', textContent: '执行输出' }), testResultPre);
+      testBody.append(
+        el(
+          'div',
+          { className: 'tp-result-head' },
+          el('div', { className: 'tp-section-title', textContent: '执行输出' }),
+          el('div', { className: 'tp-result-tools' }, testResultStatusEl, testCopyResultBtn)
+        ),
+        testResultPre
+      );
       testDrawer.show();
     };
 
@@ -411,17 +524,31 @@ export default {
       }
 
       runTestBtn.loading = true;
+      if (testResultStatusEl) {
+        testResultStatusEl.className = 'tp-result-status is-running';
+        testResultStatusEl.textContent = '执行中…';
+      }
       testResultPre.textContent = '正在执行（最长等待 60s）…';
       try {
         const res = await ctx.api.post('/test', { name: activeTestTool.name, arguments: args });
-        const header = res.ok ? `✓ 成功 (${res.duration_ms} ms)` : `✗ 失败 (${res.duration_ms} ms)`;
+        const header = res.ok ? `成功 · ${res.duration_ms} ms` : `失败 · ${res.duration_ms} ms`;
+        if (testResultStatusEl) {
+          testResultStatusEl.className = `tp-result-status ${res.ok ? 'is-ok' : 'is-err'}`;
+          testResultStatusEl.textContent = header;
+        }
         const payload = res.ok
           ? typeof res.result === 'string'
             ? res.result
             : JSON.stringify(res.result, null, 2)
           : res.error;
-        testResultPre.textContent = `${header}\n\n${payload ?? 'null'}`;
+        testResultPre.className = `tp-result-pre${res.ok ? '' : ' is-err'}`;
+        testResultPre.textContent = payload ?? 'null';
       } catch (err) {
+        if (testResultStatusEl) {
+          testResultStatusEl.className = 'tp-result-status is-err';
+          testResultStatusEl.textContent = '请求错误';
+        }
+        testResultPre.className = 'tp-result-pre is-err';
         testResultPre.textContent = `请求错误：${err.message || err}`;
       } finally {
         runTestBtn.loading = false;
@@ -433,80 +560,84 @@ export default {
       columns: [
         {
           key: 'name',
-          title: '工具名',
-          width: '200px',
+          label: '工具与说明',
           sortable: true,
           render: (v, row) =>
             el(
               'div',
-              { style: 'display:flex;flex-direction:column;gap:2px;' },
-              el('code', { style: 'font-weight:600;', textContent: String(v || '') }),
-              row.chat_scope
-                ? el('span', { style: 'font-size:11px;color:var(--muted);', textContent: `仅限: ${row.chat_scope}` })
-                : null,
+              { className: 'tp-tool-cell' },
+              el(
+                'div',
+                { className: 'tp-tool-name-line' },
+                el('code', { className: 'tp-tool-code', textContent: String(v || '') }),
+                row.missing ? el('span', { className: 'ft-badge is-inactive', textContent: '未加载' }) : null,
+                row.active === false ? el('span', { className: 'ft-badge is-inactive', textContent: '未启用' }) : null
+              ),
+              el('div', {
+                className: 'tp-tool-desc',
+                title: row.description || '',
+                textContent: String(row.description || '').trim() || '—',
+              })
             ),
         },
         {
           key: 'source',
-          title: '来源',
-          width: '140px',
-          render: (v, row) =>
+          label: '来源',
+          width: '160px',
+          render: (_v, row) =>
             el('span', {
-              className: 'ext-badge',
-              attrs: { 'data-status': v === 'mcp' ? 'unavailable' : 'loaded' },
-              textContent: v === 'mcp' ? `MCP · ${row.mcp_server || ''}` : '本地工具',
+              className: `ft-badge ${row.source === 'mcp' ? 'is-mcp' : 'is-local'}`,
+              attrs: { title: row.sourceDetail || '' },
+              textContent: row.source === 'mcp' ? `MCP${row.mcpServer ? ` · ${row.mcpServer}` : ''}` : '本地工具',
             }),
         },
         {
-          key: 'active',
-          title: '状态与特性',
-          width: '150px',
-          render: (v, row) => {
-            const wrap = el('div', { style: 'display:flex;flex-wrap:wrap;gap:4px;' });
-            wrap.append(
-              el('span', {
-                className: 'ext-badge',
-                attrs: { 'data-status': v ? 'loaded' : 'disabled' },
-                textContent: v ? '启用' : '未启用',
-              }),
-            );
-            if (row.concurrent) wrap.append(el('span', { className: 'atri-tag-chip', textContent: '并发' }));
-            if (row.background) wrap.append(el('span', { className: 'atri-tag-chip', textContent: '后台' }));
+          key: 'chat_scope',
+          label: '适用范围',
+          width: '180px',
+          render: (_v, row) => {
+            const wrap = el('div', { className: 'tp-badge-wrap' }, scopeBadge(row.chat_scope));
+            if (row.concurrent) wrap.append(el('span', { className: 'ft-badge is-plain', textContent: '并发' }));
+            if (row.background) wrap.append(el('span', { className: 'ft-badge is-plain', textContent: '后台' }));
             return wrap;
           },
         },
         {
-          key: 'description',
-          title: '功能说明',
+          key: 'active',
+          label: '状态',
+          width: '92px',
           render: (v) =>
-            el('div', {
-              style: 'font-size:12px;max-width:480px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;',
-              textContent: String(v || '').trim() || '—',
+            el('span', {
+              className: 'ft-badge',
+              attrs: { 'data-status': v ? 'loaded' : 'disabled' },
+              textContent: v ? '已启用' : '已停用',
             }),
         },
         {
           key: 'presets',
-          title: '所属预设',
-          width: '180px',
+          label: '使用于预设',
+          width: '190px',
           render: (v) => {
             const entries = Object.entries(v || {});
-            if (!entries.length) return el('span', { style: 'color:var(--muted);font-size:12px;', textContent: '—' });
+            if (!entries.length) {
+              return el('span', { className: 'tp-muted-dash', textContent: '未在预设中使用' });
+            }
             return el(
               'div',
-              { style: 'display:flex;flex-wrap:wrap;gap:4px;' },
+              { className: 'tp-badge-wrap' },
               ...entries.map(([pName, grp]) =>
                 el('span', {
-                  className: 'atri-tag-chip',
-                  textContent: grp === 'deferred' ? `${pName} (待发现)` : pName,
-                }),
-              ),
+                  className: `ft-badge ${grp === 'deferred' ? 'is-other' : 'is-current'}`,
+                  textContent: grp === 'deferred' ? `${pName} · 发现` : `${pName} · 常驻`,
+                })
+              )
             );
           },
         },
         {
           key: 'actions',
-          title: '操作',
-          width: '100px',
+          label: '操作',
+          width: '106px',
           align: 'right',
           render: (_v, row) =>
             el('atri-button', {
@@ -527,15 +658,36 @@ export default {
       const kw = searchKw.trim().toLowerCase();
       const filtered = allTools.filter((t) => {
         if (sourceFilter && t.source !== sourceFilter) return false;
-        if (kw && !t.name.toLowerCase().includes(kw) && !String(t.description || '').toLowerCase().includes(kw)) {
+        if (
+          kw &&
+          !t.name.toLowerCase().includes(kw) &&
+          !String(t.description || '').toLowerCase().includes(kw) &&
+          !t.search.includes(kw)
+        ) {
           return false;
         }
         return true;
       });
       table.rows = filtered;
       summaryBar.textContent = runtimeAvailable
-        ? `共 ${allTools.length} 个已注册工具，当前筛选显示 ${filtered.length} 个`
-        : 'ToolCalls 服务未在当前进程启动（独立开发模式），以下列表为空；仍可在「工具预设」页编辑配置文件预设。';
+        ? `共 ${allTools.length} 个已注册工具，当前显示 ${filtered.length} 个`
+        : '当前运行环境未启动 ToolCalls 服务，工具列表为空。仍可前往「场景预设」编辑预设配置。';
+      renderStats();
+    };
+
+    const renderStats = () => {
+      const localCount = allTools.filter((t) => t.source !== 'mcp').length;
+      const mcpTools = allTools.filter((t) => t.source === 'mcp');
+      const mcpServerNames = new Set(mcpTools.map((t) => t.mcpServer || t.mcp_server).filter(Boolean));
+      statToolsValue.textContent = String(allTools.length);
+      statToolsSub.textContent = runtimeAvailable ? `已注册 · 当前筛选 ${table.rows?.length ?? 0}` : 'ToolCalls 未启动';
+      statLocalValue.textContent = String(localCount);
+      statMcpValue.textContent = String(mcpTools.length);
+      statMcpSub.textContent = `${mcpServerNames.size} 个 MCP 服务`;
+      statPresetValue.textContent = String(Object.keys(presetsObj).length);
+      runtimeBadge.textContent = runtimeAvailable ? '运行时可用' : '独立开发模式';
+      runtimeBadge.className = `tp-runtime-badge ${runtimeAvailable ? 'is-ok' : 'is-warn'}`;
+      unavailableHint.hidden = runtimeAvailable;
     };
 
     const loadTools = async () => {
@@ -544,7 +696,7 @@ export default {
       try {
         const resp = await ctx.api.get('/');
         runtimeAvailable = Boolean(resp?.available);
-        allTools = Array.isArray(resp?.tools) ? resp.tools : [];
+        allTools = Array.isArray(resp?.tools) ? resp.tools.map((t) => normalizeToolItem(t)) : [];
         applyFilter();
         if (Object.keys(presetsObj).length) {
           renderPresetSidebar();
@@ -581,20 +733,30 @@ export default {
       }
     });
 
+    unavailableHint.append(
+      el('strong', { textContent: '提示：' }),
+      el('span', {
+        textContent:
+          '独立开发模式下没有运行完整的机器人服务，因此看不到工具清单。部署运行后即可查看、测试并热重载本地工具；工具预设编辑仍然可用。',
+      })
+    );
+
     const listPane = el(
       'div',
-      { dataset: { tab: 'list' }, style: 'display:flex;flex-direction:column;gap:var(--space);margin-top:var(--space);' },
+      { dataset: { tab: 'list' }, className: 'tp-pane' },
+      unavailableHint,
       el(
         'atri-card',
         {},
         el(
           'atri-toolbar',
-          {},
-          el('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;' }, searchInput, sourceSelect, summaryBar),
-          el('div', { slot: 'end', style: 'display:flex;gap:8px;' }, reloadToolsBtn, refreshListBtn),
+          { className: 'tp-toolbar' },
+          el('div', { className: 'tp-toolbar-left' }, searchInput, sourceSelect),
+          el('div', { slot: 'end', className: 'tp-toolbar-right' }, reloadToolsBtn, refreshListBtn)
         ),
-        el('div', { style: 'margin-top:var(--space);' }, table),
-      ),
+        el('div', { className: 'tp-summary-row' }, summaryBar),
+        el('div', { className: 'tp-table-wrap' }, table)
+      )
     );
 
     // -------- Tab 2: 工具预设可视化编辑 --------
@@ -604,8 +766,8 @@ export default {
     let knownMcpServers = [];
     let selectedPresetName = '';
 
-    const presetListEl = el('div', { style: 'display:flex;flex-direction:column;gap:6px;' });
-    const presetDetailEl = el('div', {});
+    const presetListEl = el('div', { className: 'tp-preset-list' });
+    const presetDetailEl = el('div', { className: 'tp-preset-detail' });
     const addPresetBtn = el('atri-button', { textContent: '新建预设', attrs: { size: 'sm' } });
     const savePresetsBtn = el('atri-button', {
       textContent: '保存全部预设',
@@ -613,19 +775,23 @@ export default {
       disabled: true,
     });
     const reloadPresetsBtn = el('atri-button', { textContent: '重新读取', attrs: { size: 'sm' } });
+    const presetDirtyBadge = el('span', { className: 'tp-dirty-badge', textContent: '有未保存更改', hidden: true });
 
     const getCatalogFor = (st) => buildToolCatalog(allTools, knownLocalTools, knownMcpServers, st);
 
     const updatePresetsDirty = () => {
       const dirty = JSON.stringify(presetsObj) !== JSON.stringify(baselinePresets);
       savePresetsBtn.disabled = !dirty;
+      presetDirtyBadge.hidden = !dirty;
     };
 
     const renderPresetSidebar = () => {
       presetListEl.replaceChildren();
       const names = Object.keys(presetsObj);
       if (!names.length) {
-        presetListEl.append(el('atri-empty', { attrs: { title: '暂无预设' } }));
+        presetListEl.append(
+          el('div', { className: 'tp-preset-empty', textContent: '还没有场景预设，点击右上角「新建预设」创建。' })
+        );
         return;
       }
       if (!selectedPresetName || !(selectedPresetName in presetsObj)) {
@@ -634,22 +800,20 @@ export default {
       for (const name of names) {
         const active = name === selectedPresetName;
         const st = normalizePresetEntry(presetsObj[name]);
-        let subText = '不限制（全部工具）';
+        let subText = '不限制（使用全部工具）';
         if (!st.unlimited) {
           const catalog = getCatalogFor(st);
-          const defCount = selectedKeysForGroup(st, 'default', catalog).size
-            + (hasDeferredContent(st) ? 1 : 0);
+          const defCount =
+            selectedKeysForGroup(st, 'default', catalog).size + (hasDeferredContent(st) ? 1 : 0);
           const deferredCount = selectedKeysForGroup(st, 'deferred', catalog).size;
-          subText = `常驻 ${defCount} · 发现 ${deferredCount}`;
+          subText = `常驻 ${defCount} 个 · 发现 ${deferredCount} 个`;
         }
         presetListEl.append(
           el(
             'button',
             {
               type: 'button',
-              style: `display:flex;flex-direction:column;gap:2px;text-align:left;padding:8px 10px;border-radius:var(--radius);border:1px solid ${
-                active ? 'var(--primary)' : 'var(--border)'
-              };background:${active ? 'var(--surface-2)' : 'var(--surface)'};color:var(--text);cursor:pointer;font:inherit;`,
+              className: `tp-preset-item${active ? ' is-active' : ''}`,
               on: {
                 click: () => {
                   selectedPresetName = name;
@@ -658,9 +822,14 @@ export default {
                 },
               },
             },
-            el('span', { style: 'font-weight:600;', textContent: name }),
-            el('span', { style: 'font-size:12px;color:var(--muted);', textContent: subText }),
-          ),
+            el(
+              'span',
+              { className: 'tp-preset-item-main' },
+              el('span', { className: 'tp-preset-name', textContent: name }),
+              el('span', { className: 'tp-preset-meta', textContent: subText })
+            ),
+            el('span', { className: 'tp-preset-arrow', textContent: '›' })
+          )
         );
       }
     };
@@ -668,7 +837,14 @@ export default {
     const renderPresetDetail = () => {
       presetDetailEl.replaceChildren();
       if (!selectedPresetName || !(selectedPresetName in presetsObj)) {
-        presetDetailEl.append(el('atri-card', {}, el('atri-empty', { attrs: { title: '请选择一个预设' } })));
+        presetDetailEl.append(
+          el(
+            'div',
+            { className: 'tp-detail-empty' },
+            el('div', { className: 'tp-detail-empty-title', textContent: '请选择一个场景预设' }),
+            el('div', { className: 'tp-detail-empty-sub', textContent: '左侧选择一个预设查看并编辑其可用工具。' })
+          )
+        );
         return;
       }
 
@@ -683,7 +859,7 @@ export default {
 
       const unlimitedSwitch = el('atri-switch', {
         checked: st.unlimited,
-        attrs: { label: '不限制工具（null = 允许使用全部已激活工具）' },
+        attrs: { label: '', 'aria-label': '不限制工具（使用全部已启用工具）' },
       });
       unlimitedSwitch.addEventListener('change', (ev) => {
         st.unlimited = Boolean(ev.detail?.checked ?? unlimitedSwitch.checked);
@@ -691,13 +867,13 @@ export default {
       });
 
       const delPresetBtn = el('atri-button', {
-        textContent: '删除该预设',
+        textContent: '删除预设',
         attrs: { size: 'sm', variant: 'danger' },
         on: {
           click: async () => {
             const okDel = await confirm({
               title: '删除工具预设',
-              message: `确定删除预设「${selectedPresetName}」吗？`,
+              message: `确定删除预设「${selectedPresetName}」吗？此操作在保存前不会写入配置文件。`,
               confirmText: '删除',
               danger: true,
             });
@@ -711,183 +887,214 @@ export default {
         },
       });
 
-      const bodyItems = [unlimitedSwitch];
+      const catalog = getCatalogFor(st);
+      const defCount = selectedKeysForGroup(st, 'default', catalog).size + (hasDeferredContent(st) ? 1 : 0);
+      const deferredCount = selectedKeysForGroup(st, 'deferred', catalog).size;
+
+      const head = el(
+        'div',
+        { className: 'tp-detail-head' },
+        el(
+          'div',
+          { className: 'tp-detail-headmain' },
+          el(
+            'div',
+            { className: 'tp-detail-title-line' },
+            el('span', { className: 'tp-detail-title', textContent: selectedPresetName }),
+            el('span', {
+              className: 'ft-badge is-local',
+              textContent: st.unlimited ? '不限制工具' : `${defCount} 常驻 · ${deferredCount} 发现`,
+            })
+          ),
+          el('div', {
+            className: 'tp-detail-sub',
+            textContent: '对应 config.json 的 tool_presets；保存后会自动通知 ToolCalls 热刷新。',
+          })
+        ),
+        delPresetBtn
+      );
+
+      const modeCard = el(
+        'div',
+        { className: `tp-mode-card${st.unlimited ? ' is-on' : ''}` },
+        el(
+          'div',
+          { className: 'tp-mode-text' },
+          el('div', { className: 'tp-mode-title', textContent: '不限制工具' }),
+          el('div', {
+            className: 'tp-mode-desc',
+            textContent: '开启后该场景可以使用全部已启用的工具；关闭后可在下方按「常驻 / 发现」精确配置。',
+          })
+        ),
+        unlimitedSwitch
+      );
+
+      const bodyItems = [head, modeCard];
 
       if (!st.unlimited) {
-        const hint = el('div', {
-          style: 'font-size:12px;color:var(--muted);line-height:1.6;',
-          textContent:
-            '点击下方卡片在弹窗中选择工具。发现工具非空时，常驻工具会自动包含不可移除的「给模型用来发现的工具」(tool_search)；发现工具为空时自动移除。',
-        });
-        bodyItems.push(hint);
-
-        const catalog = getCatalogFor(st);
-
-        const removeSelected = (group, item) => {
+        const makeSelectedRow = (group, item) => {
+          const badges = el('div', { className: 'ft-badges' });
           if (item.kind === 'mcpServer') {
-            const mcpKey = group === 'default' ? 'defaultMcp' : 'deferredMcp';
-            st[mcpKey] = (st[mcpKey] || []).filter((server) => server !== item.mcpServer);
+            badges.append(el('span', { className: 'ft-badge is-mcp', textContent: 'MCP 服务' }));
           } else {
-            removeToolFromGroup(st, group, item.name, item.mcpServer, getCatalogFor(st));
+            badges.append(
+              el('span', {
+                className: `ft-badge ${item.source === 'mcp' ? 'is-mcp' : 'is-local'}`,
+                textContent: item.source === 'mcp' ? `MCP${item.mcpServer ? ` · ${item.mcpServer}` : ''}` : '本地',
+              })
+            );
           }
-          commitState();
-        };
+          badges.append(scopeBadge(item.chat_scope));
+          if (item.missing) badges.append(el('span', { className: 'ft-badge is-inactive', textContent: '未加载' }));
+          if (item.kind === 'tool' && !item.active) {
+            badges.append(el('span', { className: 'ft-badge is-inactive', textContent: '未启用' }));
+          }
+          if (item.concurrent) badges.append(el('span', { className: 'ft-badge is-plain', textContent: '并发' }));
+          if (item.background) badges.append(el('span', { className: 'ft-badge is-plain', textContent: '后台' }));
 
-        const buildSelectedRow = (group, item, label) => {
-          const badges = el(
-            'div',
-            { className: 'ft-badges' },
-            item.kind === 'mcpServer'
-              ? el('span', { className: 'ft-badge is-mcp', textContent: 'MCP 服务' })
-              : el('span', {
-                  className: `ft-badge ${item.source === 'mcp' ? 'is-mcp' : 'is-local'}`,
-                  textContent: item.source === 'mcp' ? `MCP${item.mcpServer ? ` · ${item.mcpServer}` : ''}` : '本地',
-                }),
-            scopeBadge(item.chat_scope),
-            item.missing ? el('span', { className: 'ft-badge is-inactive', textContent: '未加载' }) : null,
-            item.kind === 'tool' && !item.active
-              ? el('span', { className: 'ft-badge is-inactive', textContent: '未启用' })
-              : null,
-          );
-          const removeBtn = el('button', {
-            type: 'button',
-            className: 'ft-remove-btn',
-            textContent: '×',
-            attrs: { title: `从${label}移除`, 'aria-label': `移除 ${item.name}` },
-            on: {
-              click: (ev) => {
-                ev.stopPropagation();
-                removeSelected(group, item);
+          const removeBtn = el(
+            'button',
+            {
+              type: 'button',
+              className: 'ft-remove-btn',
+              attrs: { title: `从${groupLabel(group)}移除`, 'aria-label': `移除 ${item.name}` },
+              on: {
+                click: (ev) => {
+                  ev.stopPropagation();
+                  if (item.kind === 'mcpServer') {
+                    const mcpKey = group === 'default' ? 'defaultMcp' : 'deferredMcp';
+                    st[mcpKey] = (st[mcpKey] || []).filter((server) => server !== item.mcpServer);
+                  } else {
+                    removeToolFromGroup(st, group, item.name, item.mcpServer, catalog);
+                  }
+                  commitState();
+                },
               },
             },
-          });
+            '×'
+          );
+
           return el(
             'div',
-            { className: 'ft-selected-row' },
+            { className: 'tp-selected-row' },
             el(
               'div',
-              { className: 'ft-selected-main' },
+              { className: 'tp-selected-main' },
               el(
                 'div',
-                { className: 'ft-selected-line' },
+                { className: 'tp-selected-line' },
                 el('code', { className: 'ft-tool-name', textContent: item.name }),
-                badges,
+                badges
               ),
               el('div', {
-                className: 'ft-selected-desc',
+                className: 'tp-selected-desc',
                 textContent: item.description || (item.missing ? '当前未加载或不在工具列表中' : '（无描述）'),
-              }),
+              })
             ),
-            removeBtn,
+            removeBtn
           );
         };
 
         const buildGroupCard = (group, title, subtitle) => {
           const items = collectSelectedItems(st, group, catalog);
           const lockedToolSearch = group === 'default' && hasDeferredContent(st);
-          const listEl = el('div', { className: 'ft-group-list' });
+          const listEl = el('div', { className: 'tp-group-list' });
 
           if (lockedToolSearch) {
             listEl.append(
               el(
                 'div',
-                { className: 'ft-selected-row is-locked' },
+                { className: 'tp-selected-row is-locked' },
                 el(
                   'div',
-                  { className: 'ft-selected-main' },
+                  { className: 'tp-selected-main' },
                   el(
                     'div',
-                    { className: 'ft-selected-line' },
+                    { className: 'tp-selected-line' },
+                    el('span', { className: 'tp-lock-icon', textContent: '🔒' }),
                     el('strong', { className: 'ft-tool-display', textContent: '给模型用来发现的工具' }),
                     el('code', { className: 'ft-tool-name', textContent: TOOL_SEARCH_NAME }),
-                    el('span', { className: 'ft-badge is-auto', textContent: '自动 · 不可更改' }),
+                    el('span', { className: 'ft-badge is-auto', textContent: '自动管理' })
                   ),
                   el('div', {
-                    className: 'ft-selected-desc',
-                    textContent: '发现工具非空时自动加入常驻工具，供模型检索并启用发现工具；发现工具为空时会自动移除。',
-                  }),
-                ),
-              ),
+                    className: 'tp-selected-desc',
+                    textContent: '发现工具非空时自动加入常驻工具，模型可借此检索并临时启用发现工具；发现工具清空后自动移除。',
+                  })
+                )
+              )
             );
           }
 
-          for (const item of items) {
-            listEl.append(buildSelectedRow(group, item, title));
-          }
+          for (const item of items) listEl.append(makeSelectedRow(group, item));
 
           if (!lockedToolSearch && !items.length) {
             listEl.append(
               el('div', {
-                className: 'ft-group-empty',
-                textContent: group === 'default' ? '暂无常驻工具，点击添加' : '暂无发现工具，点击添加',
-              }),
+                className: 'tp-group-empty',
+                textContent: `还没有${title}，点击右上角「添加工具」开始选择。`,
+              })
             );
           }
 
           const count = items.length + (lockedToolSearch ? 1 : 0);
-          const card = el(
-            'div',
+          const addBtn = el(
+            'button',
             {
-              className: 'ft-group-card',
-              attrs: { role: 'button', tabindex: '0' },
-              dataset: { group },
-              on: {
-                click: () => openToolGroupPicker(st, group, commitState),
-                keydown: (ev) => {
-                  if (ev.target.closest?.('.ft-remove-btn')) return;
-                  if (ev.key === 'Enter' || ev.key === ' ') {
-                    ev.preventDefault();
-                    openToolGroupPicker(st, group, commitState);
-                  }
-                },
-              },
+              type: 'button',
+              className: 'tp-add-btn',
+              on: { click: () => openToolGroupPicker(st, group, commitState) },
             },
+            '+ 添加工具'
+          );
+
+          return el(
+            'section',
+            { className: 'tp-group-card', dataset: { group } },
             el(
               'div',
-              { className: 'ft-group-head' },
+              { className: 'tp-group-head' },
               el(
                 'div',
-                { className: 'ft-group-headtext' },
+                { className: 'tp-group-headtext' },
                 el(
                   'div',
-                  { className: 'ft-group-title-line' },
-                  el('span', { className: 'ft-group-title', textContent: title }),
-                  el('span', { className: 'ft-group-count', textContent: String(count) }),
+                  { className: 'tp-group-title-line' },
+                  el('span', { className: 'tp-group-title', textContent: title }),
+                  el('span', { className: 'tp-group-count', textContent: String(count) })
                 ),
-                el('div', { className: 'ft-group-sub', textContent: subtitle }),
+                el('div', { className: 'tp-group-sub', textContent: subtitle })
               ),
-              el('span', { className: 'ft-group-edit', textContent: '点击编辑 ›' }),
+              addBtn
             ),
-            listEl,
+            listEl
           );
-          return card;
         };
 
         const groups = el(
           'div',
-          { className: 'ft-groups' },
+          { className: 'tp-groups' },
           buildGroupCard(
             'default',
             '常驻工具',
-            '默认直接暴露给模型，可随时调用；点击卡片添加或取消',
+            '直接提供给模型，随时可以调用。适合高频、基础能力。'
           ),
           buildGroupCard(
             'deferred',
             '发现工具',
-            '不直接暴露，模型通过「给模型用来发现的工具」按需检索并临时启用；点击卡片添加或取消',
-          ),
+            '不直接提供给模型，由模型通过「给模型用来发现的工具」按需检索启用。适合低频或数量很多的工具。'
+          )
         );
         bodyItems.push(groups);
+      } else {
+        bodyItems.push(
+          el('div', {
+            className: 'tp-unlimited-note',
+            textContent: '当前预设为「不限制」：模型可以使用全部已启用工具，无需逐个添加。',
+          })
+        );
       }
 
-      presetDetailEl.append(
-        el(
-          'atri-card',
-          { attrs: { title: `预设详情：${selectedPresetName}` } },
-          el('div', { slot: 'actions' }, delPresetBtn),
-          el('div', { style: 'display:flex;flex-direction:column;gap:12px;' }, ...bodyItems),
-        ),
-      );
+      presetDetailEl.append(el('div', { className: 'tp-detail-body' }, ...bodyItems));
     };
 
     const loadPresets = async () => {
@@ -901,8 +1108,13 @@ export default {
         renderPresetSidebar();
         renderPresetDetail();
         updatePresetsDirty();
+        renderStats();
       } catch (err) {
         toast(err.message || '加载工具预设失败', { type: 'error' });
+        renderPresetSidebar();
+        renderPresetDetail();
+        updatePresetsDirty();
+        renderStats();
       } finally {
         reloadPresetsBtn.loading = false;
       }
@@ -934,7 +1146,7 @@ export default {
         const res = await ctx.api.put('/presets', { presets: presetsObj });
         toast(
           res?.hot_reloaded ? '工具预设已保存并实时热重载生效' : '工具预设已写入 config.json 并备份 .bak',
-          { type: 'success' },
+          { type: 'success' }
         );
         await Promise.all([loadPresets(), loadTools()]);
       } catch (err) {
@@ -949,8 +1161,8 @@ export default {
     let pickerSearchKw = '';
 
     const pickerSearchInput = el('atri-input', {
-      placeholder: '按名称 / 介绍 / 参数搜索工具…',
-      style: 'flex:1;min-width:240px;',
+      placeholder: '按名称 / 说明 / 参数搜索工具…',
+      style: 'flex:1;min-width:220px;',
     });
     const pickerSummary = el('span', { className: 'ft-pick-summary' });
     const pickerHint = el('div', { className: 'ft-pick-hint' });
@@ -962,15 +1174,15 @@ export default {
     });
     const pickerDialog = el(
       'atri-dialog',
-      { attrs: { title: '选择工具' }, width: '920px' },
+      { className: 'tp-picker-dialog', attrs: { title: '选择工具' } },
       el(
         'div',
-        { style: 'display:flex;flex-direction:column;gap:10px;' },
+        { className: 'ft-pick-wrap' },
         el('div', { className: 'ft-pick-toolbar' }, pickerSearchInput, pickerSummary),
         pickerHint,
-        pickerSections,
+        pickerSections
       ),
-      el('div', { slot: 'footer', style: 'display:flex;justify-content:flex-end;gap:8px;' }, pickerCloseBtn),
+      el('div', { slot: 'footer', className: 'tp-drawer-footer' }, pickerCloseBtn)
     );
     pickerDialog.addEventListener('close', () => {
       pickerState = null;
@@ -1009,7 +1221,7 @@ export default {
           (a, b) =>
             rankOf(a) - rankOf(b) ||
             String(a.mcpServer || '').localeCompare(String(b.mcpServer || ''), 'zh-CN', { numeric: true }) ||
-            compareByName(a, b),
+            compareByName(a, b)
         );
 
       pickerSummary.textContent = `${groupLabel(group)}已选 ${currentSelected.size} 个 · 匹配 ${localItems.length + mcpItems.length} 个`;
@@ -1024,7 +1236,7 @@ export default {
             el('span', {
               className: 'ft-badge is-other',
               textContent: `已在${groupLabel(otherGroup)} · 点击移入${groupLabel(group)}`,
-            }),
+            })
           );
         }
         if (item.kind === 'mcpServer') {
@@ -1034,7 +1246,7 @@ export default {
             el('span', {
               className: 'ft-badge is-mcp',
               textContent: `MCP${item.mcpServer ? ` · ${item.mcpServer}` : ''}`,
-            }),
+            })
           );
         }
         if (item.missing) tags.push(el('span', { className: 'ft-badge is-inactive', textContent: '未加载' }));
@@ -1061,7 +1273,7 @@ export default {
               'div',
               { className: 'ft-pick-line' },
               el('code', { className: 'ft-tool-name', textContent: item.name }),
-              el('div', { className: 'ft-badges' }, scopeBadge(item.chat_scope), ...tags),
+              el('div', { className: 'ft-badges' }, scopeBadge(item.chat_scope), ...tags)
             ),
             el('div', {
               className: 'ft-pick-desc',
@@ -1069,8 +1281,8 @@ export default {
             }),
             item.paramNames?.length
               ? el('div', { className: 'ft-pick-params', textContent: `参数：${item.paramNames.join('、')}` })
-              : null,
-          ),
+              : null
+          )
         );
       };
 
@@ -1082,19 +1294,19 @@ export default {
             'div',
             { className: 'ft-pick-section-head' },
             el('span', { className: 'ft-pick-section-title', textContent: title }),
-            el('span', { className: 'ft-pick-section-count', textContent: `${items.length}` }),
+            el('span', { className: 'ft-pick-section-count', textContent: `${items.length}` })
           ),
           items.length
             ? el('div', { className: 'ft-pick-list' }, ...items.map(buildRow))
             : el('div', {
                 className: 'ft-pick-empty',
                 textContent: query ? '没有匹配的工具' : '暂无可选工具',
-              }),
+              })
         );
 
       pickerSections.replaceChildren(
         buildSection('本地工具', localItems),
-        buildSection('MCP 工具', mcpItems),
+        buildSection('MCP 工具', mcpItems)
       );
     };
 
@@ -1105,51 +1317,68 @@ export default {
       pickerDialog.title = `选择${groupLabel(group)} · ${selectedPresetName}`;
       pickerHint.textContent =
         group === 'default'
-          ? '点击工具加入或取消常驻工具。已在发现工具中的工具排在最后，点击可移入常驻工具；tool_search 由系统自动管理。'
-          : '点击工具加入或取消发现工具。已在常驻工具中的工具排在最后，点击可移入发现工具；发现工具非空时会在常驻工具中自动加入不可更改的 tool_search。';
+          ? '点击工具即可加入或取消「常驻工具」。已在发现工具中的工具排在最后，点击可将其移入常驻工具；tool_search 由系统自动管理。'
+          : '点击工具即可加入或取消「发现工具」。已在常驻工具中的工具排在最后，点击可将其移入发现工具；发现工具非空时会自动在常驻工具中加入 tool_search。';
       renderPickerSections();
       pickerDialog.show();
     };
 
     const presetsPane = el(
       'div',
-      {
-        dataset: { tab: 'presets' },
-        hidden: true,
-        style: 'display:flex;flex-direction:column;gap:var(--space);margin-top:var(--space);',
-      },
+      { dataset: { tab: 'presets' }, hidden: true, className: 'tp-pane' },
       el(
-        'atri-card',
-        {},
+        'div',
+        { className: 'tp-preset-topbar' },
         el(
-          'atri-toolbar',
-          {},
-          el('span', { style: 'font-size:13px;color:var(--muted);', textContent: '配置 config.json 中的 tool_presets（保存后自动通知 ToolCalls 热刷新）' }),
-          el('div', { slot: 'end', style: 'display:flex;gap:8px;' }, addPresetBtn, reloadPresetsBtn, savePresetsBtn),
+          'div',
+          { className: 'tp-preset-intro' },
+          el('div', { className: 'tp-preset-intro-title', textContent: '场景预设' }),
+          el('div', {
+            className: 'tp-preset-intro-sub',
+            textContent: '每个预设对应一类对话场景。编辑左侧预设，在右侧配置该场景可用的工具，最后点击「保存全部预设」生效。',
+          })
         ),
+        el(
+          'div',
+          { className: 'tp-preset-actions' },
+          presetDirtyBadge,
+          reloadPresetsBtn,
+          addPresetBtn,
+          savePresetsBtn
+        )
       ),
       el(
         'div',
-        { style: 'display:grid;grid-template-columns:240px minmax(0, 1fr);gap:var(--space);align-items:start;' },
-        el('atri-card', { attrs: { title: '预设场景' } }, presetListEl),
-        presetDetailEl,
-      ),
+        { className: 'tp-preset-layout' },
+        el(
+          'atri-card',
+          { attrs: { title: '预设列表' }, className: 'tp-preset-sidecard' },
+          presetListEl
+        ),
+        el(
+          'div',
+          { className: 'tp-preset-detailcard' },
+          presetDetailEl
+        )
+      )
     );
 
     const tabs = el(
       'atri-tabs',
       {
         tabs: [
-          { value: 'list', label: '已注册工具与测试' },
-          { value: 'presets', label: '工具预设编辑 (tool_presets)' },
+          { value: 'list', label: '工具列表' },
+          { value: 'presets', label: '场景预设' },
         ],
         value: 'list',
+        className: 'tp-tabs',
       },
       listPane,
-      presetsPane,
+      presetsPane
     );
 
-    container.append(tabs, testDrawer, pickerDialog);
+    container.append(heroEl, tabs, testDrawer, pickerDialog);
     await Promise.all([loadTools(), loadPresets()]);
+    renderStats();
   },
 };

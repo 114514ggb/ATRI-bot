@@ -11,7 +11,6 @@ import {
   toggleTheme,
   ui,
 } from '/static/sdk/index.js';
-import { galleryView } from '/static/shell/gallery.js';
 
 const $ = (id) => document.getElementById(id);
 const LOGO_URL = '/api/v1/panel/logo';
@@ -37,7 +36,6 @@ const NAV_ICONS = {
   '/personas': '<circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" x2="9.01" y1="9" y2="9"/><line x1="15" x2="15.01" y1="9" y2="9"/>',
   '/extensions': '<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/>',
   '/system': '<path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>',
-  '/ui-gallery': '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
   default: '<circle cx="12" cy="12" r="4"/>',
 };
 
@@ -193,7 +191,6 @@ const logsView = {
 const CORE_ROUTES = [
   { path: '/', title: '概览', group: '', order: 0, view: homeView },
   { path: '/logs', title: '日志', group: '', order: 50, view: logsView },
-  { path: '/ui-gallery', title: '组件', group: '开发', order: 900, view: galleryView },
 ];
 
 const STREAM_LABELS = {
