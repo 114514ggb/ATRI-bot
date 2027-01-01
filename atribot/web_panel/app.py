@@ -10,6 +10,7 @@ from typing import AsyncIterator, List, Optional
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
 
 from atribot.core.service_container import container
 
@@ -29,6 +30,15 @@ STATIC_DIR = PACKAGE_DIR / "static"
 INDEX_HTML = PACKAGE_DIR / "templates" / "index.html"
 
 API_PREFIX = "/api/v1"
+
+class _RevalidatingStaticFiles(StaticFiles):
+    """静态资源要求浏览器每次校验（ETag/Last-Modified），避免更新后仍用旧缓存。"""
+
+    async def get_response(self, path: str, scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
 
 _LOGO_CANDIDATES = ("ATRI-bot.png", "ATRI-bot.jpg", "ATRI-bot.jpeg", "ATRI-bot.webp", "ATRI-bot.gif")
 _LOGO_MEDIA = {
@@ -145,7 +155,11 @@ def create_app(state: Optional[PanelState] = None) -> FastAPI:
 
     # 登录前就要用到的外壳与 SDK，属于公开资源
     for name in ("shell", "sdk"):
-        app.mount(f"/static/{name}", StaticFiles(directory=STATIC_DIR / name), name=f"static_{name}")
+        app.mount(
+            f"/static/{name}",
+            _RevalidatingStaticFiles(directory=STATIC_DIR / name),
+            name=f"static_{name}",
+        )
 
     @app.get("/", include_in_schema=False)
     @public

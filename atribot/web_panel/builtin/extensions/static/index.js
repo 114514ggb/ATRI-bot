@@ -57,7 +57,7 @@ export default {
     );
 
     const table = el('atri-table', {
-      attrs: { 'row-key': 'id', 'empty-text': '暂无扩展' },
+      attrs: { 'row-key': 'id', 'empty-text': '暂无扩展', 'client-pager': '', 'page-size': '20' },
     });
 
     // 设置抽屉

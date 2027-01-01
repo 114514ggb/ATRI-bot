@@ -180,7 +180,7 @@ export const galleryView = {
         const start = cursor ? Number(cursor) : 0;
         const slice = sorted.slice(start, start + limit);
         const next = start + limit < sorted.length ? String(start + limit) : null;
-        return { data: slice, meta: { page: { next_cursor: next, limit } } };
+        return { data: slice, meta: { page: { next_cursor: next, limit, total: sorted.length } } };
       },
     });
     demoTable.addEventListener('select', (ev) => {

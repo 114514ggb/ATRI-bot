@@ -31,6 +31,20 @@ def _get_config() -> Optional[Any]:
         return None
 
 
+def _extract_total(raw_rows: List[Any], cursor_present: bool) -> Optional[int]:
+    """从查询行的 ``__total`` 列提取过滤后的总条数；无数据且为首页时总数为 0。"""
+    for row in raw_rows:
+        try:
+            value = row.get("__total")
+        except AttributeError:
+            value = None
+        if value is not None:
+            return int(value)
+    if cursor_present:
+        return None
+    return 0 if not raw_rows else None
+
+
 def _parse_int_cursor(cursor: Optional[str]) -> Optional[int]:
     if not cursor:
         return None
@@ -52,20 +66,24 @@ async def list_groups_page(
     cursor_id = _parse_int_cursor(cursor)
 
     conds: List[str] = []
+    filter_conds: List[str] = []
     vals: List[Any] = []
     if cursor_id is not None:
         vals.append(cursor_id)
         conds.append(f"group_id > ${len(vals)}")
     if search and search.strip():
         vals.append(f"%{search.strip()}%")
-        conds.append(f"(CAST(group_id AS TEXT) ILIKE ${len(vals)} OR group_name ILIKE ${len(vals)})")
+        filter_conds.append(f"(CAST(group_id AS TEXT) ILIKE ${len(vals)} OR group_name ILIKE ${len(vals)})")
 
+    conds.extend(filter_conds)
+    filter_where = f"WHERE {' AND '.join(filter_conds)}" if filter_conds else ""
     where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
     vals.append(page_limit + 1)
 
     rows = await db.execute_SQL(
         f"""
-        SELECT group_id, group_name
+        SELECT group_id, group_name,
+               (SELECT COUNT(*) FROM user_group {filter_where}) AS __total
         FROM user_group
         {where_sql}
         ORDER BY group_id ASC
@@ -76,9 +94,14 @@ async def list_groups_page(
 
     raw_rows = list(rows or [])
     has_more = len(raw_rows) > page_limit
-    items = [dict(r) for r in raw_rows[:page_limit]]
+    total = _extract_total(raw_rows, cursor_id is not None)
+    items: List[Dict[str, Any]] = []
+    for r in raw_rows[:page_limit]:
+        d = dict(r)
+        d.pop("__total", None)
+        items.append(d)
     next_cursor = str(items[-1]["group_id"]) if has_more and items else None
-    return Page(items=items, next_cursor=next_cursor, limit=page_limit)
+    return Page(items=items, next_cursor=next_cursor, limit=page_limit, total=total)
 
 
 async def list_users_page(
@@ -93,14 +116,17 @@ async def list_users_page(
     cursor_id = _parse_int_cursor(cursor)
 
     conds: List[str] = []
+    filter_conds: List[str] = []
     vals: List[Any] = []
     if cursor_id is not None:
         vals.append(cursor_id)
         conds.append(f"u.user_id > ${len(vals)}")
     if search and search.strip():
         vals.append(f"%{search.strip()}%")
-        conds.append(f"(CAST(u.user_id AS TEXT) ILIKE ${len(vals)} OR u.nickname ILIKE ${len(vals)})")
+        filter_conds.append(f"(CAST(u.user_id AS TEXT) ILIKE ${len(vals)} OR u.nickname ILIKE ${len(vals)})")
 
+    conds.extend(filter_conds)
+    filter_where = f"WHERE {' AND '.join(filter_conds)}" if filter_conds else ""
     where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
     vals.append(page_limit + 1)
 
@@ -108,7 +134,8 @@ async def list_users_page(
         f"""
         SELECT u.user_id, u.nickname,
                to_char(u.last_updated, 'YYYY-MM-DD HH24:MI:SS') AS last_updated,
-               p.permission_type
+               p.permission_type,
+               (SELECT COUNT(*) FROM users u {filter_where}) AS __total
         FROM users u
         LEFT JOIN permissions p ON u.user_id = p.user_id
         {where_sql}
@@ -129,15 +156,17 @@ async def list_users_page(
 
     raw_rows = list(rows or [])
     has_more = len(raw_rows) > page_limit
+    total = _extract_total(raw_rows, cursor_id is not None)
     items: List[Dict[str, Any]] = []
     for r in raw_rows[:page_limit]:
         d = dict(r)
+        d.pop("__total", None)
         d["permission_type"] = str(d["permission_type"]) if d.get("permission_type") else "member"
         d["is_root"] = bool(root_id is not None and d.get("user_id") == root_id)
         items.append(d)
 
     next_cursor = str(items[-1]["user_id"]) if has_more and items else None
-    return Page(items=items, next_cursor=next_cursor, limit=page_limit)
+    return Page(items=items, next_cursor=next_cursor, limit=page_limit, total=total)
 
 
 async def update_user_permission(user_id: int, action: str) -> Dict[str, Any]:
@@ -185,27 +214,31 @@ async def list_messages_page(
     cursor_id = _parse_int_cursor(cursor)
 
     conds: List[str] = []
+    filter_conds: List[str] = []
     vals: List[Any] = []
     if cursor_id is not None:
         vals.append(cursor_id)
         conds.append(f"m.sole_id < ${len(vals)}")
     if group_id is not None:
         vals.append(int(group_id))
-        conds.append(f"m.group_id = ${len(vals)}")
+        filter_conds.append(f"m.group_id = ${len(vals)}")
     if user_id is not None:
         vals.append(int(user_id))
-        conds.append(f"m.user_id = ${len(vals)}")
+        filter_conds.append(f"m.user_id = ${len(vals)}")
     if search and search.strip():
         vals.append(f"%{search.strip()}%")
-        conds.append(f"m.message_content ILIKE ${len(vals)}")
+        filter_conds.append(f"m.message_content ILIKE ${len(vals)}")
 
+    conds.extend(filter_conds)
+    filter_where = f"WHERE {' AND '.join(filter_conds)}" if filter_conds else ""
     where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
     vals.append(page_limit + 1)
 
     rows = await db.execute_SQL(
         f"""
         SELECT m.sole_id, m.message_id, m.user_id, m.group_id,
-               m.time, m.message_content, u.nickname
+               m.time, m.message_content, u.nickname,
+               (SELECT COUNT(*) FROM message m {filter_where}) AS __total
         FROM message m
         LEFT JOIN users u ON m.user_id = u.user_id
         {where_sql}
@@ -217,9 +250,11 @@ async def list_messages_page(
 
     raw_rows = list(rows or [])
     has_more = len(raw_rows) > page_limit
+    total = _extract_total(raw_rows, cursor_id is not None)
     items: List[Dict[str, Any]] = []
     for r in raw_rows[:page_limit]:
         d = dict(r)
+        d.pop("__total", None)
         ts = d.get("time")
         if isinstance(ts, (int, float)) and ts > 0:
             try:
@@ -231,7 +266,7 @@ async def list_messages_page(
         items.append(d)
 
     next_cursor = str(items[-1]["sole_id"]) if has_more and items else None
-    return Page(items=items, next_cursor=next_cursor, limit=page_limit)
+    return Page(items=items, next_cursor=next_cursor, limit=page_limit, total=total)
 
 
 def list_commands_page(
@@ -265,23 +300,40 @@ def list_commands_page(
         aliases = list(getattr(cmd, "aliases", []) or [])
         desc = str(getattr(cmd, "description", "") or "")
         usage = cmd.get_usage_string() if hasattr(cmd, "get_usage_string") else f"/{name}"
-        if kw:
-            hay = " ".join([name, desc, usage, *aliases]).casefold()
-            if kw not in hay:
-                continue
 
         params_list: List[Dict[str, Any]] = []
         for p in (getattr(cmd, "params", {}) or {}).values():
+            param_type = getattr(p, "type", str)
             params_list.append(
                 {
                     "name": p.name,
                     "kind": p.param_type.value if hasattr(p.param_type, "value") else str(p.param_type),
+                    "data_type": getattr(param_type, "__name__", str(param_type)),
                     "required": bool(p.required),
                     "description": str(p.description or ""),
                     "long_option": p.long_option,
                     "short_option": p.short_option,
+                    "default": str(p.default) if getattr(p, "default", None) is not None else None,
+                    "choices": list(getattr(p, "choices", None) or []),
+                    "metavar": getattr(p, "metavar", None),
+                    "multiple": bool(getattr(p, "multiple", False)),
                 }
             )
+
+        if kw:
+            param_hay = " ".join(
+                " ".join(
+                    [
+                        str(p.get("name") or ""),
+                        str(p.get("description") or ""),
+                        *[str(c) for c in (p.get("choices") or [])],
+                    ]
+                )
+                for p in params_list
+            )
+            hay = " ".join([name, desc, usage, *aliases, param_hay]).casefold()
+            if kw not in hay:
+                continue
 
         all_items.append(
             {
@@ -289,13 +341,15 @@ def list_commands_page(
                 "aliases": aliases,
                 "description": desc,
                 "authority_level": level,
+                "cooldown": int(getattr(cmd, "cooldown", 0) or 0),
                 "usage": usage,
-                "examples": list(getattr(cmd, "examples", []) or []),
+                "examples": [str(ex) for ex in (getattr(cmd, "examples", []) or [])],
                 "params": params_list,
             }
         )
 
-    has_more = len(all_items) > page_limit
+    total = len(all_items)
+    has_more = total > page_limit
     sliced = all_items[:page_limit]
     next_cursor = sliced[-1]["name"] if has_more and sliced else None
-    return Page(items=sliced, next_cursor=next_cursor, limit=page_limit)
+    return Page(items=sliced, next_cursor=next_cursor, limit=page_limit, total=total)

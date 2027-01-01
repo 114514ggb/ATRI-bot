@@ -4,10 +4,11 @@
 // rows:    Array<object>
 // selectable: '' | 'single' | 'multiple'
 // row-key: 默认 'id'（也可用 rowKeyFn 自定义）
-// 游标分页：
+// 分页：
 //   1) 受控模式：设置 nextCursor / hasPrev，监听 page 事件 { action: 'next'|'prev'|'reset', cursor }
 //   2) 数据源模式：设置 loader = async ({ cursor, limit, sortBy, sortDir }) => ({ data, meta } | { items, next_cursor })
-//      调用 table.reload() 即可自动管理游标栈与 loading 状态。
+//      调用 table.reload() 即可自动管理游标栈与 loading 状态；接口返回 meta.page.total 时显示总条数/总页数。
+//   3) 本地分页模式：给 rows 赋值并设置 client-pager 属性（可配 page-size），自动按本地行数分页并显示总页数。
 import { AtriElement, define, el } from './base.js';
 
 function parseArrayProp(raw) {
@@ -47,6 +48,8 @@ export class AtriTable extends AtriElement {
     nextCursor: { type: String, default: '' },
     hasPrev: { type: Boolean, default: false },
     pageSize: { type: Number, default: 50 },
+    total: { reflect: false, default: null },
+    clientPager: { type: Boolean, default: false },
     loader: { reflect: false, default: null },
   };
 
@@ -54,6 +57,18 @@ export class AtriTable extends AtriElement {
     super();
     this._cursorStack = [];
     this._currentCursor = null;
+    this._clientPage = 0;
+    this._clientRowsRef = null;
+  }
+
+  _isClientPaged() {
+    return typeof this.loader !== 'function' && Boolean(this.clientPager);
+  }
+
+  _clientTotalPages() {
+    const count = parseArrayProp(this.rows).length;
+    const size = Number(this.pageSize) || 50;
+    return Math.max(1, Math.ceil(count / size));
   }
 
   build(root) {
@@ -100,6 +115,7 @@ export class AtriTable extends AtriElement {
       attrs: { size: 'sm', variant: 'ghost' },
       on: { click: () => this._jumpToPage(Number(this._jumpInput.value)) },
     });
+    this._jumpUnit = el('span', { textContent: '页' });
     this._pageSizeSelect = el('select', {
       className: 'atri-table-page-size',
       attrs: { form: '', 'aria-label': '每页条数' },
@@ -111,6 +127,9 @@ export class AtriTable extends AtriElement {
           this.emit('page-size-change', { pageSize: nextSize });
           if (typeof this.loader === 'function') {
             this.reload();
+          } else if (this.clientPager) {
+            this._clientPage = 0;
+            this.update();
           } else {
             this.emit('page', { action: 'reset', cursor: '', pageSize: nextSize });
           }
@@ -124,7 +143,7 @@ export class AtriTable extends AtriElement {
         this._nextBtn,
         el('span', { textContent: '跳至' }),
         this._jumpInput,
-        el('span', { textContent: '页' }),
+        this._jumpUnit,
         this._jumpBtn,
         this._pageSizeSelect,
       ),
@@ -197,9 +216,27 @@ export class AtriTable extends AtriElement {
     this._setSelection(set);
   }
 
+  _totalPages() {
+    if (this._isClientPaged()) return this._clientTotalPages();
+    const raw = this.total;
+    if (raw === null || raw === undefined || raw === '') return null;
+    const total = Number(raw);
+    if (!Number.isFinite(total) || total < 0) return null;
+    const size = Number(this.pageSize) || 50;
+    return Math.max(1, Math.ceil(total / size));
+  }
+
+  _syncTotal(res) {
+    const rawTotal = res?.meta?.page?.total ?? res?.total;
+    if (rawTotal === null || rawTotal === undefined || rawTotal === '') return;
+    const total = Number(rawTotal);
+    if (Number.isFinite(total) && total >= 0) this.total = total;
+  }
+
   async reload() {
     this._cursorStack = [];
     this._currentCursor = null;
+    this.total = null;
     return this._runLoader(null);
   }
 
@@ -215,6 +252,7 @@ export class AtriTable extends AtriElement {
       });
       const items = Array.isArray(res?.data) ? res.data : Array.isArray(res?.items) ? res.items : [];
       const next = res?.meta?.page?.next_cursor ?? res?.next_cursor ?? '';
+      this._syncTotal(res);
       this._currentCursor = cursor;
       this.rows = items;
       this.nextCursor = next || '';
@@ -226,6 +264,17 @@ export class AtriTable extends AtriElement {
 
   _onPageAction(action) {
     if (this.loading) return;
+    if (this._isClientPaged()) {
+      const totalPages = this._clientTotalPages();
+      if (action === 'next' && this._clientPage < totalPages - 1) {
+        this._clientPage += 1;
+        this.update();
+      } else if (action === 'prev' && this._clientPage > 0) {
+        this._clientPage -= 1;
+        this.update();
+      }
+      return;
+    }
     if (typeof this.loader === 'function') {
       if (action === 'next' && this.nextCursor) {
         this._cursorStack.push(this._currentCursor);
@@ -242,13 +291,23 @@ export class AtriTable extends AtriElement {
 
   async _jumpToPage(targetPage) {
     if (this.loading) return;
-    const page = Math.max(1, Math.floor(Number(targetPage) || 1));
+    const rawPage = Math.max(1, Math.floor(Number(targetPage) || 1));
+    const totalPages = this._totalPages();
+    const page = totalPages !== null ? Math.min(rawPage, totalPages) : rawPage;
+    if (this._isClientPaged()) {
+      this._clientPage = page - 1;
+      this.update();
+      return;
+    }
     if (typeof this.loader !== 'function') {
       this.emit('page', { action: 'jump', page, pageSize: this.pageSize || 50 });
       return;
     }
     const currentPage = this._cursorStack.length + 1;
-    if (page === currentPage) return;
+    if (page === currentPage) {
+      this.update();
+      return;
+    }
 
     // 往回跳：直接利用游标栈，零额外请求开销
     if (page < currentPage) {
@@ -276,6 +335,7 @@ export class AtriTable extends AtriElement {
         const items = Array.isArray(res?.data) ? res.data : Array.isArray(res?.items) ? res.items : [];
         curCursor = next;
         next = res?.meta?.page?.next_cursor ?? res?.next_cursor ?? '';
+        this._syncTotal(res);
         this._currentCursor = curCursor;
         this.rows = items;
         this.nextCursor = next || '';
@@ -289,10 +349,24 @@ export class AtriTable extends AtriElement {
 
   update() {
     const cols = parseArrayProp(this.columns);
-    const rows = this._displayRows();
+    const clientPaged = this._isClientPaged();
+    const allRows = this._displayRows();
+    let rows = allRows;
+    let rowOffset = 0;
+    if (clientPaged) {
+      if (this._clientRowsRef !== this.rows) {
+        this._clientRowsRef = this.rows;
+        this._clientPage = 0;
+      }
+      const size = Number(this.pageSize) || 50;
+      const totalPages = Math.max(1, Math.ceil(allRows.length / size));
+      this._clientPage = Math.min(Math.max(0, this._clientPage), totalPages - 1);
+      rowOffset = this._clientPage * size;
+      rows = allRows.slice(rowOffset, rowOffset + size);
+    }
     const selMode = this.selectable;
     const selected = this._getSelectedSet();
-    const visibleKeys = rows.map((r, i) => this._getKey(r, i));
+    const visibleKeys = rows.map((r, i) => this._getKey(r, rowOffset + i));
 
     this._loadingMask.hidden = !this.loading;
     this._table.setAttribute('aria-busy', this.loading ? 'true' : 'false');
@@ -384,15 +458,33 @@ export class AtriTable extends AtriElement {
       });
     }
 
-    // 游标分页栏
-    const showPager = Boolean(this.hasPrev || this.nextCursor || typeof this.loader === 'function');
+    // 分页栏（数据源游标分页 / 本地直接分页 / 受控分页）
+    const showPager = Boolean(
+      clientPaged || this.hasPrev || this.nextCursor || typeof this.loader === 'function',
+    );
     this._pager.hidden = !showPager;
     if (showPager) {
-      const pageNum = this._cursorStack.length + 1;
+      const pageNum = clientPaged ? this._clientPage + 1 : this._cursorStack.length + 1;
       const selInfo = selected.size > 0 ? ` · 已选 ${selected.size} 项` : '';
-      this._pageInfo.textContent = `当前 ${rows.length} 条${typeof this.loader === 'function' ? `（第 ${pageNum} 页）` : ''}${selInfo}`;
-      this._prevBtn.disabled = this.loading || !this.hasPrev;
-      this._nextBtn.disabled = this.loading || !this.nextCursor;
+      const totalPages = this._totalPages();
+      const totalCount = clientPaged
+        ? allRows.length
+        : totalPages !== null
+          ? Math.max(0, Number(this.total))
+          : null;
+      const pageLabel = totalPages !== null ? `第 ${pageNum} / ${totalPages} 页` : `第 ${pageNum} 页`;
+      this._pageInfo.textContent = totalCount !== null
+        ? `共 ${totalCount} 条 · ${pageLabel}${selInfo}`
+        : `当前 ${rows.length} 条${typeof this.loader === 'function' ? `（${pageLabel}）` : ''}${selInfo}`;
+      const hasPrev = clientPaged ? this._clientPage > 0 : this.hasPrev;
+      const hasNext = clientPaged
+        ? this._clientPage < (totalPages || 1) - 1
+        : Boolean(this.nextCursor);
+      this._prevBtn.disabled = this.loading || !hasPrev;
+      this._nextBtn.disabled = this.loading || !hasNext;
+      if (totalPages !== null) this._jumpInput.max = String(totalPages);
+      else this._jumpInput.removeAttribute('max');
+      this._jumpUnit.textContent = totalPages !== null ? `页（共 ${totalPages} 页）` : '页';
       this._jumpInput.value = String(pageNum);
       this._jumpInput.disabled = this.loading;
       this._jumpBtn.disabled = this.loading;

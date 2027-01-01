@@ -53,6 +53,7 @@ export class AtriLogView extends AtriElement {
     this._activeTopic = '';
     this._raf = 0;
     this._width = 0;
+    this._height = 0;
     this._resizeObserver = null;
   }
 
@@ -159,11 +160,14 @@ export class AtriLogView extends AtriElement {
     if (typeof ResizeObserver !== 'undefined') {
       this._resizeObserver = new ResizeObserver(() => {
         const width = this._viewport?.clientWidth || 0;
-        if (width && width !== this._width) {
-          this._width = width;
-          this._invalidateHeights();
-          this._renderVirtual();
-        }
+        const height = this._viewport?.clientHeight || 0;
+        const widthChanged = width && width !== this._width;
+        const heightChanged = height && height !== this._height;
+        if (!widthChanged && !heightChanged) return;
+        this._width = width;
+        this._height = height;
+        if (widthChanged) this._invalidateHeights();
+        this._renderVirtual();
       });
       this._resizeObserver.observe(this._viewport);
     }
@@ -176,6 +180,7 @@ export class AtriLogView extends AtriElement {
     if (this._built) {
       this._resizeObserver?.observe(this._viewport);
       this._width = 0;
+      this._height = 0;
       this._invalidateHeights();
       this._bindStreamIfNeeded();
       this._renderVirtual();
@@ -321,6 +326,7 @@ export class AtriLogView extends AtriElement {
     this._spacer.style.height = `${totalHeight}px`;
 
     const viewH = this._viewport.clientHeight || 360;
+    this._height = this._viewport.clientHeight || 0;
     const stick = allowAutoScroll && this._stickBottom && !this.paused;
     if (stick) {
       this._viewport.scrollTop = Math.max(0, totalHeight - viewH);

@@ -1,10 +1,25 @@
-// M7.9b 函数工具页：工具清单表格 + atri-form 自动生成测试调用抽屉 + 工具预设（default / deferred / MCP 服务引用）可视化编辑器
+// M7.9b 函数工具页：工具清单表格 + atri-form 自动生成测试调用抽屉 + 工具预设（常驻 / 发现 / MCP 引用）可视化编辑器
 import { ui } from '/static/sdk/index.js';
 
 const { el, toast, confirm, prompt, deepClone } = ui;
 
+const TOOL_SEARCH_NAME = 'tool_search';
+const MCP_SERVER_KEY_PREFIX = '__mcp_server__:';
+
+function ensureStylesheet(ctx) {
+  const id = 'atri-ext-tools-style';
+  if (document.getElementById(id)) return;
+  const ver = encodeURIComponent(ctx?.assetVersion || ctx?.version || '1.0.0');
+  const link = document.createElement('link');
+  link.id = id;
+  link.rel = 'stylesheet';
+  link.href = `/static/ext/tools/${ver}/style.css`;
+  document.head.append(link);
+}
+
 function normalizePresetEntry(raw) {
   // 返回 { unlimited: bool, defaultTools: string[], defaultMcp: string[], deferredTools: string[], deferredMcp: string[], listOnly: bool }
+  // tool_search 由「发现工具是否非空」自动派生，不保存在可见工具列表里
   if (raw === null) {
     return { unlimited: true, listOnly: false, defaultTools: [], defaultMcp: [], deferredTools: [], deferredMcp: [] };
   }
@@ -12,8 +27,9 @@ function normalizePresetEntry(raw) {
     const tools = [];
     const mcp = [];
     for (const item of Array.isArray(arr) ? arr : []) {
-      if (typeof item === 'string') tools.push(item);
-      else if (item && typeof item === 'object' && Array.isArray(item.mcp)) {
+      if (typeof item === 'string') {
+        if (item !== TOOL_SEARCH_NAME) tools.push(item);
+      } else if (item && typeof item === 'object' && Array.isArray(item.mcp)) {
         for (const s of item.mcp) if (typeof s === 'string' && s.trim()) mcp.push(s.trim());
       }
     }
@@ -32,24 +48,249 @@ function normalizePresetEntry(raw) {
 
 function serializePresetEntry(state) {
   if (state.unlimited) return null;
+  const cleanTools = (tools) => [...new Set(tools)].filter((name) => name && name !== TOOL_SEARCH_NAME);
+  const cleanMcp = (mcp) => [...new Set(mcp)].filter((name) => name);
+  const defaultTools = cleanTools(state.defaultTools);
+  const deferredTools = cleanTools(state.deferredTools);
+  const defaultMcp = cleanMcp(state.defaultMcp);
+  const deferredMcp = cleanMcp(state.deferredMcp);
+  const hasDeferred = deferredTools.length > 0 || deferredMcp.length > 0;
+  // 发现工具非空时必须保留 tool_search；为空时移除，保持配置校验可通过
+  if (hasDeferred && !defaultTools.includes(TOOL_SEARCH_NAME)) defaultTools.push(TOOL_SEARCH_NAME);
+
   const buildArr = (tools, mcp) => {
-    const out = [...new Set(tools)];
-    out.push({ mcp: [...new Set(mcp)] });
+    const out = [...tools];
+    out.push({ mcp: [...mcp] });
     return out;
   };
-  const defArr = buildArr(state.defaultTools, state.defaultMcp);
-  const hasDef = state.deferredTools.length > 0 || state.deferredMcp.length > 0;
-  if (state.listOnly && !hasDef) {
-    return defArr;
-  }
+  const defArr = buildArr(defaultTools, defaultMcp);
+  if (state.listOnly && !hasDeferred) return defArr;
   return {
     default: defArr,
-    deferred: buildArr(state.deferredTools, state.deferredMcp),
+    deferred: buildArr(deferredTools, deferredMcp),
   };
+}
+
+function mcpServerItemKey(server) {
+  return `${MCP_SERVER_KEY_PREFIX}${server}`;
+}
+
+function normalizeToolItem(tool, flags = {}) {
+  const source = tool.source === 'mcp' ? 'mcp' : 'local';
+  const description = tool.description || '';
+  const parameters = tool.parameters && typeof tool.parameters === 'object' ? tool.parameters : null;
+  let paramsText = '';
+  if (parameters) {
+    try {
+      paramsText = JSON.stringify(parameters);
+    } catch {
+      paramsText = '';
+    }
+  }
+  return {
+    kind: 'tool',
+    key: tool.name,
+    name: tool.name,
+    description,
+    source,
+    mcpServer: source === 'mcp' ? tool.mcp_server || '' : '',
+    chat_scope: ['group', 'private'].includes(tool.chat_scope) ? tool.chat_scope : 'both',
+    parameters,
+    paramNames: parameters?.properties && typeof parameters.properties === 'object'
+      ? Object.keys(parameters.properties)
+      : [],
+    active: tool.active !== false,
+    missing: Boolean(flags.missing),
+    search: `${tool.name}\n${description}\n${paramsText}`.toLowerCase(),
+  };
+}
+
+function buildToolCatalog(allTools, knownLocalTools, knownMcpServers, st) {
+  const items = [];
+  const seen = new Set();
+  const addTool = (tool, flags) => {
+    if (!tool?.name || tool.name === TOOL_SEARCH_NAME || seen.has(tool.name)) return;
+    seen.add(tool.name);
+    items.push(normalizeToolItem(tool, flags));
+  };
+
+  for (const tool of allTools) addTool(tool);
+  for (const name of knownLocalTools) {
+    addTool({ name, description: '', source: 'local', active: true }, { missing: true });
+  }
+  for (const name of [...(st?.defaultTools || []), ...(st?.deferredTools || [])]) {
+    if (name === TOOL_SEARCH_NAME) continue;
+    addTool({ name, description: '', source: 'local', active: true }, { missing: true });
+  }
+
+  const loadedMcpServers = new Set(
+    items.filter((item) => item.source === 'mcp' && item.mcpServer).map((item) => item.mcpServer),
+  );
+  const serverNames = new Set([
+    ...knownMcpServers,
+    ...(st?.defaultMcp || []),
+    ...(st?.deferredMcp || []),
+  ]);
+  for (const server of serverNames) {
+    if (!server || loadedMcpServers.has(server)) continue;
+    const key = mcpServerItemKey(server);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const description = 'MCP 服务（当前未加载其工具，勾选后按服务名整批引用）';
+    items.push({
+      kind: 'mcpServer',
+      key,
+      name: server,
+      description,
+      source: 'mcp',
+      mcpServer: server,
+      chat_scope: 'both',
+      parameters: null,
+      paramNames: [],
+      active: true,
+      missing: false,
+      search: `${server}\n${description}`.toLowerCase(),
+    });
+  }
+  return items;
+}
+
+function selectedKeysForGroup(st, group, catalog) {
+  const toolsKey = group === 'default' ? 'defaultTools' : 'deferredTools';
+  const mcpKey = group === 'default' ? 'defaultMcp' : 'deferredMcp';
+  const selected = new Set();
+  for (const name of st[toolsKey] || []) {
+    if (name !== TOOL_SEARCH_NAME) selected.add(name);
+  }
+  const loadedByServer = new Map();
+  for (const item of catalog) {
+    if (item.kind !== 'tool' || item.source !== 'mcp' || !item.mcpServer) continue;
+    if (!loadedByServer.has(item.mcpServer)) loadedByServer.set(item.mcpServer, []);
+    loadedByServer.get(item.mcpServer).push(item.name);
+  }
+  for (const server of st[mcpKey] || []) {
+    const names = loadedByServer.get(server);
+    if (names && names.length) {
+      for (const name of names) selected.add(name);
+    } else {
+      selected.add(mcpServerItemKey(server));
+    }
+  }
+  return selected;
+}
+
+function expandServerRefToTools(st, group, server, catalog) {
+  const toolsKey = group === 'default' ? 'defaultTools' : 'deferredTools';
+  const mcpKey = group === 'default' ? 'defaultMcp' : 'deferredMcp';
+  if (!(st[mcpKey] || []).includes(server)) return;
+  st[mcpKey] = st[mcpKey].filter((name) => name !== server);
+  const names = catalog
+    .filter((item) => item.kind === 'tool' && item.source === 'mcp' && item.mcpServer === server)
+    .map((item) => item.name);
+  for (const name of names) {
+    if (name !== TOOL_SEARCH_NAME && !st[toolsKey].includes(name)) st[toolsKey].push(name);
+  }
+}
+
+function removeToolFromGroup(st, group, name, mcpServer, catalog) {
+  const toolsKey = group === 'default' ? 'defaultTools' : 'deferredTools';
+  const mcpKey = group === 'default' ? 'defaultMcp' : 'deferredMcp';
+  st[toolsKey] = st[toolsKey].filter((toolName) => toolName !== name);
+  if (mcpServer && (st[mcpKey] || []).includes(mcpServer)) {
+    expandServerRefToTools(st, group, mcpServer, catalog);
+    st[toolsKey] = st[toolsKey].filter((toolName) => toolName !== name);
+  }
+}
+
+function addToolToGroup(st, group, name) {
+  if (!name || name === TOOL_SEARCH_NAME) return;
+  const toolsKey = group === 'default' ? 'defaultTools' : 'deferredTools';
+  if (!st[toolsKey].includes(name)) st[toolsKey].push(name);
+}
+
+function toggleCatalogItem(st, group, item, catalog) {
+  const otherGroup = group === 'default' ? 'deferred' : 'default';
+  if (item.kind === 'mcpServer') {
+    const server = item.mcpServer;
+    const mcpKey = group === 'default' ? 'defaultMcp' : 'deferredMcp';
+    const otherMcpKey = otherGroup === 'default' ? 'defaultMcp' : 'deferredMcp';
+    if ((st[mcpKey] || []).includes(server)) {
+      st[mcpKey] = st[mcpKey].filter((name) => name !== server);
+      return;
+    }
+    st[otherMcpKey] = (st[otherMcpKey] || []).filter((name) => name !== server);
+    st[mcpKey] = [...new Set([...(st[mcpKey] || []), server])];
+    return;
+  }
+
+  const currentSelected = selectedKeysForGroup(st, group, catalog);
+  const otherSelected = selectedKeysForGroup(st, otherGroup, catalog);
+  if (currentSelected.has(item.name)) {
+    removeToolFromGroup(st, group, item.name, item.mcpServer, catalog);
+    return;
+  }
+  if (otherSelected.has(item.name)) {
+    removeToolFromGroup(st, otherGroup, item.name, item.mcpServer, catalog);
+  }
+  addToolToGroup(st, group, item.name);
+  if (group === 'deferred') st.listOnly = false;
+}
+
+function collectSelectedItems(st, group, catalog) {
+  const toolsKey = group === 'default' ? 'defaultTools' : 'deferredTools';
+  const mcpKey = group === 'default' ? 'defaultMcp' : 'deferredMcp';
+  const byKey = new Map(catalog.map((item) => [item.key, item]));
+  const result = [];
+  const seen = new Set();
+
+  for (const name of st[toolsKey] || []) {
+    if (name === TOOL_SEARCH_NAME) continue;
+    const item = byKey.get(name) || normalizeToolItem({ name, description: '', source: 'local' }, { missing: true });
+    if (seen.has(item.key)) continue;
+    seen.add(item.key);
+    result.push(item);
+  }
+
+  for (const server of st[mcpKey] || []) {
+    const serverTools = catalog.filter(
+      (item) => item.kind === 'tool' && item.source === 'mcp' && item.mcpServer === server,
+    );
+    if (serverTools.length) {
+      for (const item of serverTools) {
+        if (seen.has(item.key)) continue;
+        seen.add(item.key);
+        result.push(item);
+      }
+    } else {
+      const key = mcpServerItemKey(server);
+      const item = byKey.get(key);
+      if (item && !seen.has(key)) {
+        seen.add(key);
+        result.push(item);
+      }
+    }
+  }
+  return result;
+}
+
+function hasDeferredContent(st) {
+  return (st.deferredTools || []).some((name) => name !== TOOL_SEARCH_NAME)
+    || (st.deferredMcp || []).some(Boolean);
+}
+
+function groupLabel(group) {
+  return group === 'default' ? '常驻工具' : '发现工具';
+}
+
+function scopeBadge(scope) {
+  if (scope === 'group') return el('span', { className: 'ft-badge is-group', textContent: '仅群聊' });
+  if (scope === 'private') return el('span', { className: 'ft-badge is-private', textContent: '仅私聊' });
+  return null;
 }
 
 export default {
   async mount(container, ctx) {
+    ensureStylesheet(ctx);
     let allTools = [];
     let runtimeAvailable = false;
     let searchKw = '';
@@ -188,6 +429,7 @@ export default {
     });
 
     const table = el('atri-table', {
+      attrs: { 'row-key': 'name', 'client-pager': '', 'page-size': '20', 'empty-text': '暂无工具' },
       columns: [
         {
           key: 'name',
@@ -304,6 +546,10 @@ export default {
         runtimeAvailable = Boolean(resp?.available);
         allTools = Array.isArray(resp?.tools) ? resp.tools : [];
         applyFilter();
+        if (Object.keys(presetsObj).length) {
+          renderPresetSidebar();
+          renderPresetDetail();
+        }
       } catch (err) {
         toast(err.message || '加载工具列表失败', { type: 'error' });
       } finally {
@@ -368,6 +614,8 @@ export default {
     });
     const reloadPresetsBtn = el('atri-button', { textContent: '重新读取', attrs: { size: 'sm' } });
 
+    const getCatalogFor = (st) => buildToolCatalog(allTools, knownLocalTools, knownMcpServers, st);
+
     const updatePresetsDirty = () => {
       const dirty = JSON.stringify(presetsObj) !== JSON.stringify(baselinePresets);
       savePresetsBtn.disabled = !dirty;
@@ -386,9 +634,14 @@ export default {
       for (const name of names) {
         const active = name === selectedPresetName;
         const st = normalizePresetEntry(presetsObj[name]);
-        const subText = st.unlimited
-          ? '不限制（全部工具）'
-          : `默认 ${st.defaultTools.length} · 待发现 ${st.deferredTools.length}`;
+        let subText = '不限制（全部工具）';
+        if (!st.unlimited) {
+          const catalog = getCatalogFor(st);
+          const defCount = selectedKeysForGroup(st, 'default', catalog).size
+            + (hasDeferredContent(st) ? 1 : 0);
+          const deferredCount = selectedKeysForGroup(st, 'deferred', catalog).size;
+          subText = `常驻 ${defCount} · 发现 ${deferredCount}`;
+        }
         presetListEl.append(
           el(
             'button',
@@ -420,24 +673,8 @@ export default {
       }
 
       const st = normalizePresetEntry(presetsObj[selectedPresetName]);
-      const allKnownTools = [
-        ...new Set([
-          ...knownLocalTools,
-          ...allTools.filter((t) => t.source === 'local').map((t) => t.name),
-          ...st.defaultTools,
-          ...st.deferredTools,
-        ]),
-      ].sort();
-      const allMcp = [...new Set([...knownMcpServers, ...st.defaultMcp, ...st.deferredMcp])].sort();
 
       const commitState = () => {
-        // 自动配对 tool_search：有 deferred 内容时自动把 tool_search 放入 default；无 deferred 时移除多余的 tool_search
-        const hasDeferred = st.deferredTools.length > 0 || st.deferredMcp.length > 0;
-        if (hasDeferred && !st.defaultTools.includes('tool_search')) {
-          st.defaultTools.push('tool_search');
-        } else if (!hasDeferred && st.defaultTools.includes('tool_search')) {
-          st.defaultTools = st.defaultTools.filter((x) => x !== 'tool_search');
-        }
         presetsObj[selectedPresetName] = serializePresetEntry(st);
         renderPresetSidebar();
         renderPresetDetail();
@@ -478,87 +715,169 @@ export default {
 
       if (!st.unlimited) {
         const hint = el('div', {
-          style: 'font-size:12px;color:var(--muted);',
+          style: 'font-size:12px;color:var(--muted);line-height:1.6;',
           textContent:
-            '为每个工具选择分组：「禁用」、「默认启用 (default)」或「待发现 (deferred，由模型按需通过 tool_search 动态启用；系统会自动同步 tool_search 开关)」。',
+            '点击下方卡片在弹窗中选择工具。发现工具非空时，常驻工具会自动包含不可移除的「给模型用来发现的工具」(tool_search)；发现工具为空时自动移除。',
         });
         bodyItems.push(hint);
 
-        const grid = el('div', {
-          style: 'display:grid;grid-template-columns:repeat(auto-fill, minmax(260px, 1fr));gap:8px;',
-        });
+        const catalog = getCatalogFor(st);
 
-        for (const tName of allKnownTools) {
-          if (tName === 'tool_search') continue; // 自动管理
-          const curGroup = st.defaultTools.includes(tName)
-            ? 'default'
-            : st.deferredTools.includes(tName)
-              ? 'deferred'
-              : 'off';
+        const removeSelected = (group, item) => {
+          if (item.kind === 'mcpServer') {
+            const mcpKey = group === 'default' ? 'defaultMcp' : 'deferredMcp';
+            st[mcpKey] = (st[mcpKey] || []).filter((server) => server !== item.mcpServer);
+          } else {
+            removeToolFromGroup(st, group, item.name, item.mcpServer, getCatalogFor(st));
+          }
+          commitState();
+        };
 
-          const sel = el('atri-select', {
-            options: [
-              { value: 'off', label: '禁用' },
-              { value: 'default', label: '默认 (default)' },
-              { value: 'deferred', label: '待发现 (deferred)' },
-            ],
-            value: curGroup,
-            style: 'width:135px;',
+        const buildSelectedRow = (group, item, label) => {
+          const badges = el(
+            'div',
+            { className: 'ft-badges' },
+            item.kind === 'mcpServer'
+              ? el('span', { className: 'ft-badge is-mcp', textContent: 'MCP 服务' })
+              : el('span', {
+                  className: `ft-badge ${item.source === 'mcp' ? 'is-mcp' : 'is-local'}`,
+                  textContent: item.source === 'mcp' ? `MCP${item.mcpServer ? ` · ${item.mcpServer}` : ''}` : '本地',
+                }),
+            scopeBadge(item.chat_scope),
+            item.missing ? el('span', { className: 'ft-badge is-inactive', textContent: '未加载' }) : null,
+            item.kind === 'tool' && !item.active
+              ? el('span', { className: 'ft-badge is-inactive', textContent: '未启用' })
+              : null,
+          );
+          const removeBtn = el('button', {
+            type: 'button',
+            className: 'ft-remove-btn',
+            textContent: '×',
+            attrs: { title: `从${label}移除`, 'aria-label': `移除 ${item.name}` },
+            on: {
+              click: (ev) => {
+                ev.stopPropagation();
+                removeSelected(group, item);
+              },
+            },
           });
-          sel.addEventListener('change', (ev) => {
-            const val = ev.detail?.value || sel.value;
-            st.defaultTools = st.defaultTools.filter((x) => x !== tName);
-            st.deferredTools = st.deferredTools.filter((x) => x !== tName);
-            if (val === 'default') st.defaultTools.push(tName);
-            else if (val === 'deferred') {
-              st.listOnly = false;
-              st.deferredTools.push(tName);
-            }
-            commitState();
-          });
-
-          grid.append(
+          return el(
+            'div',
+            { className: 'ft-selected-row' },
             el(
               'div',
-              {
-                style: `display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border:1px solid ${
-                  curGroup !== 'off' ? 'var(--primary)' : 'var(--border)'
-                };border-radius:var(--radius);`,
-              },
-              el('code', { style: 'font-size:12px;overflow:hidden;text-overflow:ellipsis;', textContent: tName }),
-              sel,
+              { className: 'ft-selected-main' },
+              el(
+                'div',
+                { className: 'ft-selected-line' },
+                el('code', { className: 'ft-tool-name', textContent: item.name }),
+                badges,
+              ),
+              el('div', {
+                className: 'ft-selected-desc',
+                textContent: item.description || (item.missing ? '当前未加载或不在工具列表中' : '（无描述）'),
+              }),
             ),
+            removeBtn,
           );
-        }
-        bodyItems.push(el('div', { style: 'font-weight:600;margin-top:6px;', textContent: '本地内置工具' }), grid);
+        };
 
-        // MCP 服务分组（支持标签输入 + 已知服务选择）
-        const defMcpTags = el('atri-tags-input', {
-          value: [...st.defaultMcp],
-          attrs: {
-            label: `默认启用的 MCP 服务名${allMcp.length ? `（已知：${allMcp.join(', ')}）` : ''}`,
-          },
-        });
-        defMcpTags.addEventListener('change', () => {
-          st.defaultMcp = Array.isArray(defMcpTags.value) ? [...defMcpTags.value] : [];
-          st.deferredMcp = st.deferredMcp.filter((s) => !st.defaultMcp.includes(s));
-          commitState();
-        });
+        const buildGroupCard = (group, title, subtitle) => {
+          const items = collectSelectedItems(st, group, catalog);
+          const lockedToolSearch = group === 'default' && hasDeferredContent(st);
+          const listEl = el('div', { className: 'ft-group-list' });
 
-        const deferMcpTags = el('atri-tags-input', {
-          value: [...st.deferredMcp],
-          attrs: {
-            label: '待发现 (deferred) 的 MCP 服务名',
-          },
-        });
-        deferMcpTags.addEventListener('change', () => {
-          st.deferredMcp = Array.isArray(deferMcpTags.value) ? [...deferMcpTags.value] : [];
-          if (st.deferredMcp.length > 0) st.listOnly = false;
-          st.defaultMcp = st.defaultMcp.filter((s) => !st.deferredMcp.includes(s));
-          commitState();
-        });
+          if (lockedToolSearch) {
+            listEl.append(
+              el(
+                'div',
+                { className: 'ft-selected-row is-locked' },
+                el(
+                  'div',
+                  { className: 'ft-selected-main' },
+                  el(
+                    'div',
+                    { className: 'ft-selected-line' },
+                    el('strong', { className: 'ft-tool-display', textContent: '给模型用来发现的工具' }),
+                    el('code', { className: 'ft-tool-name', textContent: TOOL_SEARCH_NAME }),
+                    el('span', { className: 'ft-badge is-auto', textContent: '自动 · 不可更改' }),
+                  ),
+                  el('div', {
+                    className: 'ft-selected-desc',
+                    textContent: '发现工具非空时自动加入常驻工具，供模型检索并启用发现工具；发现工具为空时会自动移除。',
+                  }),
+                ),
+              ),
+            );
+          }
 
-        bodyItems.push(defMcpTags, deferMcpTags);
+          for (const item of items) {
+            listEl.append(buildSelectedRow(group, item, title));
+          }
+
+          if (!lockedToolSearch && !items.length) {
+            listEl.append(
+              el('div', {
+                className: 'ft-group-empty',
+                textContent: group === 'default' ? '暂无常驻工具，点击添加' : '暂无发现工具，点击添加',
+              }),
+            );
+          }
+
+          const count = items.length + (lockedToolSearch ? 1 : 0);
+          const card = el(
+            'div',
+            {
+              className: 'ft-group-card',
+              attrs: { role: 'button', tabindex: '0' },
+              dataset: { group },
+              on: {
+                click: () => openToolGroupPicker(st, group, commitState),
+                keydown: (ev) => {
+                  if (ev.target.closest?.('.ft-remove-btn')) return;
+                  if (ev.key === 'Enter' || ev.key === ' ') {
+                    ev.preventDefault();
+                    openToolGroupPicker(st, group, commitState);
+                  }
+                },
+              },
+            },
+            el(
+              'div',
+              { className: 'ft-group-head' },
+              el(
+                'div',
+                { className: 'ft-group-headtext' },
+                el(
+                  'div',
+                  { className: 'ft-group-title-line' },
+                  el('span', { className: 'ft-group-title', textContent: title }),
+                  el('span', { className: 'ft-group-count', textContent: String(count) }),
+                ),
+                el('div', { className: 'ft-group-sub', textContent: subtitle }),
+              ),
+              el('span', { className: 'ft-group-edit', textContent: '点击编辑 ›' }),
+            ),
+            listEl,
+          );
+          return card;
+        };
+
+        const groups = el(
+          'div',
+          { className: 'ft-groups' },
+          buildGroupCard(
+            'default',
+            '常驻工具',
+            '默认直接暴露给模型，可随时调用；点击卡片添加或取消',
+          ),
+          buildGroupCard(
+            'deferred',
+            '发现工具',
+            '不直接暴露，模型通过「给模型用来发现的工具」按需检索并临时启用；点击卡片添加或取消',
+          ),
+        );
+        bodyItems.push(groups);
       }
 
       presetDetailEl.append(
@@ -625,6 +944,173 @@ export default {
       }
     });
 
+    // -------- 工具选择弹窗（本地 / MCP 分组，点击勾选） --------
+    let pickerState = null;
+    let pickerSearchKw = '';
+
+    const pickerSearchInput = el('atri-input', {
+      placeholder: '按名称 / 介绍 / 参数搜索工具…',
+      style: 'flex:1;min-width:240px;',
+    });
+    const pickerSummary = el('span', { className: 'ft-pick-summary' });
+    const pickerHint = el('div', { className: 'ft-pick-hint' });
+    const pickerSections = el('div', { className: 'ft-pick-sections' });
+    const pickerCloseBtn = el('atri-button', {
+      textContent: '完成',
+      attrs: { variant: 'primary' },
+      on: { click: () => pickerDialog.close() },
+    });
+    const pickerDialog = el(
+      'atri-dialog',
+      { attrs: { title: '选择工具' }, width: '920px' },
+      el(
+        'div',
+        { style: 'display:flex;flex-direction:column;gap:10px;' },
+        el('div', { className: 'ft-pick-toolbar' }, pickerSearchInput, pickerSummary),
+        pickerHint,
+        pickerSections,
+      ),
+      el('div', { slot: 'footer', style: 'display:flex;justify-content:flex-end;gap:8px;' }, pickerCloseBtn),
+    );
+    pickerDialog.addEventListener('close', () => {
+      pickerState = null;
+    });
+    pickerSearchInput.addEventListener('input', (ev) => {
+      pickerSearchKw = ev.detail?.value ?? pickerSearchInput.value ?? '';
+      renderPickerSections();
+    });
+
+    const handlePickerToggle = (item) => {
+      if (!pickerState) return;
+      const { st, group } = pickerState;
+      toggleCatalogItem(st, group, item, pickerState.catalog);
+      pickerState.catalog = getCatalogFor(st);
+      if (pickerState.commit) pickerState.commit();
+      renderPickerSections();
+    };
+
+    const renderPickerSections = () => {
+      if (!pickerState) return;
+      const { st, group, catalog } = pickerState;
+      const otherGroup = group === 'default' ? 'deferred' : 'default';
+      const currentSelected = selectedKeysForGroup(st, group, catalog);
+      const otherSelected = selectedKeysForGroup(st, otherGroup, catalog);
+      const query = pickerSearchKw.trim().toLowerCase();
+      const matches = (item) => !query || item.search.includes(query);
+      const rankOf = (item) => (currentSelected.has(item.key) ? 0 : otherSelected.has(item.key) ? 2 : 1);
+      const compareByName = (a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true });
+
+      const localItems = catalog
+        .filter((item) => item.source === 'local' && matches(item))
+        .sort((a, b) => rankOf(a) - rankOf(b) || compareByName(a, b));
+      const mcpItems = catalog
+        .filter((item) => item.source === 'mcp' && matches(item))
+        .sort(
+          (a, b) =>
+            rankOf(a) - rankOf(b) ||
+            String(a.mcpServer || '').localeCompare(String(b.mcpServer || ''), 'zh-CN', { numeric: true }) ||
+            compareByName(a, b),
+        );
+
+      pickerSummary.textContent = `${groupLabel(group)}已选 ${currentSelected.size} 个 · 匹配 ${localItems.length + mcpItems.length} 个`;
+
+      const buildRow = (item) => {
+        const isCurrent = currentSelected.has(item.key);
+        const isOther = !isCurrent && otherSelected.has(item.key);
+        const tags = [];
+        if (isCurrent) tags.push(el('span', { className: 'ft-badge is-current', textContent: `已在${groupLabel(group)}` }));
+        if (isOther) {
+          tags.push(
+            el('span', {
+              className: 'ft-badge is-other',
+              textContent: `已在${groupLabel(otherGroup)} · 点击移入${groupLabel(group)}`,
+            }),
+          );
+        }
+        if (item.kind === 'mcpServer') {
+          tags.push(el('span', { className: 'ft-badge is-mcp', textContent: 'MCP 服务' }));
+        } else if (item.source === 'mcp') {
+          tags.push(
+            el('span', {
+              className: 'ft-badge is-mcp',
+              textContent: `MCP${item.mcpServer ? ` · ${item.mcpServer}` : ''}`,
+            }),
+          );
+        }
+        if (item.missing) tags.push(el('span', { className: 'ft-badge is-inactive', textContent: '未加载' }));
+        if (item.kind === 'tool' && !item.active) {
+          tags.push(el('span', { className: 'ft-badge is-inactive', textContent: '未启用' }));
+        }
+        return el(
+          'button',
+          {
+            type: 'button',
+            className: `ft-pick-row${isCurrent ? ' is-current' : ''}${isOther ? ' is-other' : ''}`,
+            dataset: { toolKey: item.key },
+            on: { click: () => handlePickerToggle(item) },
+          },
+          el('span', {
+            className: 'ft-pick-check',
+            attrs: { 'aria-hidden': 'true' },
+            textContent: isCurrent ? '✓' : isOther ? '↔' : '',
+          }),
+          el(
+            'div',
+            { className: 'ft-pick-main' },
+            el(
+              'div',
+              { className: 'ft-pick-line' },
+              el('code', { className: 'ft-tool-name', textContent: item.name }),
+              el('div', { className: 'ft-badges' }, scopeBadge(item.chat_scope), ...tags),
+            ),
+            el('div', {
+              className: 'ft-pick-desc',
+              textContent: item.description || (item.missing ? '当前未加载或不在工具列表中' : '（无描述）'),
+            }),
+            item.paramNames?.length
+              ? el('div', { className: 'ft-pick-params', textContent: `参数：${item.paramNames.join('、')}` })
+              : null,
+          ),
+        );
+      };
+
+      const buildSection = (title, items) =>
+        el(
+          'section',
+          { className: 'ft-pick-section' },
+          el(
+            'div',
+            { className: 'ft-pick-section-head' },
+            el('span', { className: 'ft-pick-section-title', textContent: title }),
+            el('span', { className: 'ft-pick-section-count', textContent: `${items.length}` }),
+          ),
+          items.length
+            ? el('div', { className: 'ft-pick-list' }, ...items.map(buildRow))
+            : el('div', {
+                className: 'ft-pick-empty',
+                textContent: query ? '没有匹配的工具' : '暂无可选工具',
+              }),
+        );
+
+      pickerSections.replaceChildren(
+        buildSection('本地工具', localItems),
+        buildSection('MCP 工具', mcpItems),
+      );
+    };
+
+    const openToolGroupPicker = (st, group, commit) => {
+      pickerSearchKw = '';
+      pickerSearchInput.value = '';
+      pickerState = { st, group, catalog: getCatalogFor(st), commit };
+      pickerDialog.title = `选择${groupLabel(group)} · ${selectedPresetName}`;
+      pickerHint.textContent =
+        group === 'default'
+          ? '点击工具加入或取消常驻工具。已在发现工具中的工具排在最后，点击可移入常驻工具；tool_search 由系统自动管理。'
+          : '点击工具加入或取消发现工具。已在常驻工具中的工具排在最后，点击可移入发现工具；发现工具非空时会在常驻工具中自动加入不可更改的 tool_search。';
+      renderPickerSections();
+      pickerDialog.show();
+    };
+
     const presetsPane = el(
       'div',
       {
@@ -663,7 +1149,7 @@ export default {
       presetsPane,
     );
 
-    container.append(tabs, testDrawer);
+    container.append(tabs, testDrawer, pickerDialog);
     await Promise.all([loadTools(), loadPresets()]);
   },
 };

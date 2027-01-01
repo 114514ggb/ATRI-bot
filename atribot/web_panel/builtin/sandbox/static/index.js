@@ -251,6 +251,7 @@ export default {
 
     // 后台 Shell 任务表
     const jobsTable = el('atri-table', {
+      attrs: { 'row-key': 'shell_id', 'client-pager': '', 'page-size': '20', 'empty-text': '暂无后台任务' },
       columns: [
         { key: 'shell_id', title: '任务 ID', width: '130px', render: (v) => el('code', { textContent: String(v || '') }) },
         { key: 'env_id', title: '环境', width: '100px' },

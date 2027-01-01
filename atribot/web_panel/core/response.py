@@ -16,11 +16,12 @@ MAX_PAGE_LIMIT = 200
 
 
 class Page(BaseModel, Generic[T]):
-    """游标分页结果：``next_cursor`` 为 None 表示没有下一页"""
+    """游标分页结果：``next_cursor`` 为 None 表示没有下一页，``total`` 为满足条件的总条数（未知时为 None）"""
 
     items: List[T]
     next_cursor: Optional[str] = None
     limit: int
+    total: Optional[int] = None
 
 
 def clamp_limit(limit: int, default: int = 50) -> int:
@@ -40,5 +41,7 @@ def ok(data: Any = None, meta: Optional[dict] = None) -> dict:
     """成功响应体；传入 Page 时自动把分页信息放进 ``meta.page``"""
     if isinstance(data, Page):
         page_meta = {"next_cursor": data.next_cursor, "limit": data.limit}
+        if data.total is not None:
+            page_meta["total"] = data.total
         return {"data": data.items, "meta": build_meta({**(meta or {}), "page": page_meta})}
     return {"data": data, "meta": build_meta(meta)}

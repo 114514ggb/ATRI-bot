@@ -68,7 +68,7 @@ curl -s -X POST http://127.0.0.1:5125/api/v1/auth/logout \
   }
   ```
 - 每个响应均带 `X-Request-ID`（客户端传入合法 `X-Request-ID` 时原样回显）。
-- 游标分页：`?cursor=<上一页 next_cursor>&limit=<1..200>`，下一页游标位于 `meta.page.next_cursor`（无更多时为 `null`）。
+- 游标分页：`?cursor=<上一页 next_cursor>&limit=<1..200>`，下一页游标位于 `meta.page.next_cursor`（无更多时为 `null`）；若接口返回 `meta.page.total`，表示过滤条件下的总条数，可用于计算总页数。
 
 ---
 

@@ -488,6 +488,17 @@ atri-table { display: flex; flex-direction: column; gap: 8px; }
 .atri-editor-status.is-err { color: var(--danger); }
 .atri-editor-status.is-muted { color: var(--muted); }
 
+/* 日志页：占满内容区剩余高度并随窗口缩放 */
+atri-tabs.atri-logs-page { height: 100%; min-height: 0; }
+.atri-logs-page .atri-tabs-panels {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+}
+.atri-logs-page .atri-tabs-panels > [role="tabpanel"] {
+  flex: 1; min-height: 0;
+}
+.atri-logs-page atri-log-view { flex: 1; min-height: 0; }
+.atri-logs-page .atri-log-viewport { flex: 1; height: auto; min-height: 180px; }
+
 /* M5.10 atri-log-view */
 atri-log-view {
   display: flex; flex-direction: column; gap: 8px;

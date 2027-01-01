@@ -79,6 +79,7 @@ async def query_memories_page(
         )
 
     conds: List[str] = []
+    filter_conds: List[str] = []
     vals: List[Any] = []
 
     if cursor_id is not None:
@@ -86,17 +87,19 @@ async def query_memories_page(
         conds.append(f"memory_id < ${len(vals)}")
     if category:
         vals.append(category)
-        conds.append(f"category = ${len(vals)}::memory_category")
+        filter_conds.append(f"category = ${len(vals)}::memory_category")
     if user_id is not None:
         vals.append(int(user_id))
-        conds.append(f"user_id = ${len(vals)}")
+        filter_conds.append(f"user_id = ${len(vals)}")
     if group_id is not None:
         vals.append(int(group_id))
-        conds.append(f"group_id = ${len(vals)}")
+        filter_conds.append(f"group_id = ${len(vals)}")
     if search and search.strip():
         vals.append(f"%{search.strip()}%")
-        conds.append(f"event ILIKE ${len(vals)}")
+        filter_conds.append(f"event ILIKE ${len(vals)}")
 
+    conds.extend(filter_conds)
+    filter_where = f"WHERE {' AND '.join(filter_conds)}" if filter_conds else ""
     where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
     fetch_count = page_limit + 1
     vals.append(fetch_count)
@@ -104,7 +107,8 @@ async def query_memories_page(
     rows = await db.execute_SQL(
         f"""
         SELECT memory_id, user_id, group_id, event_time, event,
-               category, importance, credibility, access_count
+               category, importance, credibility, access_count,
+               (SELECT COUNT(*) FROM atri_memory {filter_where}) AS __total
         FROM atri_memory
         {where_sql}
         ORDER BY memory_id DESC
@@ -116,10 +120,22 @@ async def query_memories_page(
     raw_rows = list(rows or [])
     has_more = len(raw_rows) > page_limit
     sliced = raw_rows[:page_limit]
+    total: Optional[int] = None
+    for r in raw_rows:
+        try:
+            raw_total = r.get("__total")
+        except AttributeError:
+            raw_total = None
+        if raw_total is not None:
+            total = int(raw_total)
+            break
+    if total is None and cursor_id is None and not raw_rows:
+        total = 0
 
     items: List[Dict[str, Any]] = []
     for r in sliced:
         d = dict(r)
+        d.pop("__total", None)
         ts = d.get("event_time")
         if isinstance(ts, (int, float)) and ts > 0:
             try:
@@ -132,7 +148,7 @@ async def query_memories_page(
         items.append(d)
 
     next_cursor = str(items[-1]["memory_id"]) if has_more and items else None
-    return Page(items=items, next_cursor=next_cursor, limit=page_limit)
+    return Page(items=items, next_cursor=next_cursor, limit=page_limit, total=total)
 
 
 async def update_memory_item(

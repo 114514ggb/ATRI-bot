@@ -19,7 +19,14 @@ export default {
     const liveLogView = el('atri-log-view', {
       attrs: { topic: 'logs', 'max-lines': '5000' },
     });
-    const livePane = el('div', { dataset: { tab: 'live', label: '实时日志流' } }, liveLogView);
+    const livePane = el(
+      'div',
+      {
+        dataset: { tab: 'live', label: '实时日志流' },
+        style: 'display:flex;flex-direction:column;min-height:0;',
+      },
+      liveLogView,
+    );
 
     // Tab 2: 历史文件检索
     const fileSelect = el('atri-select', {
@@ -79,13 +86,18 @@ export default {
       {
         dataset: { tab: 'history', label: '历史日志查询' },
         hidden: true,
-        style: 'display:grid;gap:var(--space);',
+        style: 'display:flex;flex-direction:column;gap:var(--space);min-height:0;',
       },
       historyToolbar,
       historyLogView,
     );
 
-    const tabs = el('atri-tabs', { attrs: { value: 'live' } }, livePane, historyPane);
+    const tabs = el(
+      'atri-tabs',
+      { className: 'atri-logs-page', attrs: { value: 'live' } },
+      livePane,
+      historyPane,
+    );
 
     const loadFiles = async () => {
       refreshFilesBtn.loading = true;

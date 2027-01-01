@@ -84,6 +84,7 @@ export default {
         }
 
         const tbl = el('atri-table', {
+          attrs: { 'client-pager': '', 'page-size': '50' },
           columns: cols.map((c) => ({
             key: c,
             title: c,
@@ -115,6 +116,7 @@ export default {
 
     const renderTableSchema = (name, detail) => {
       const colTable = el('atri-table', {
+        attrs: { 'row-key': 'column_name', 'client-pager': '', 'page-size': '50', 'empty-text': '暂无字段' },
         columns: [
           { key: 'column_name', label: '字段名', render: (v) => el('code', { style: 'font-weight:600;', textContent: String(v || '') }) },
           { key: 'udt_name', label: '类型' },
