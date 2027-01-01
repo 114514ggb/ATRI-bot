@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, List, Optional
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+
+from atribot.core.service_container import container
 
 from .core import auth_routes, jobs, openapi_routes, ws
 from .core.deps import PanelState, public, require_session
@@ -26,6 +29,66 @@ STATIC_DIR = PACKAGE_DIR / "static"
 INDEX_HTML = PACKAGE_DIR / "templates" / "index.html"
 
 API_PREFIX = "/api/v1"
+
+_LOGO_CANDIDATES = ("ATRI-bot.png", "ATRI-bot.jpg", "ATRI-bot.jpeg", "ATRI-bot.webp", "ATRI-bot.gif")
+_LOGO_MEDIA = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _find_panel_logo() -> Optional[Path]:
+    """查找品牌图（ATRI-bot.*），固定候选文件名，无路径穿越风险。"""
+    dirs: List[Path] = []
+
+    def _add(p: Optional[Path]) -> None:
+        if p is None:
+            return
+        try:
+            resolved = p.resolve()
+        except OSError:
+            return
+        if resolved not in dirs:
+            dirs.append(resolved)
+
+    try:
+        cfg = container.get("config") if container.exists("config") else None
+    except Exception:
+        cfg = None
+
+    if cfg is not None:
+        try:
+            _add(Path(cfg.config_file_path).parent)
+        except Exception:
+            pass
+        try:
+            project_root = Path(cfg.file_path.project_root)
+            _add(project_root / "assets")
+            _add(project_root)
+        except Exception:
+            pass
+
+    source = os.environ.get("ATRI_SOURCE_CONFIG_PATH")
+    if source:
+        try:
+            _add(Path(source).parent)
+        except (TypeError, ValueError):
+            pass
+
+    # 独立开发模式或未注册 config 时回退到仓库根目录
+    repo_root = PACKAGE_DIR.parent.parent
+    _add(repo_root / "assets")
+    _add(repo_root)
+
+    for directory in dirs:
+        for name in _LOGO_CANDIDATES:
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
+    return None
 
 
 @asynccontextmanager
@@ -71,6 +134,14 @@ def create_app(state: Optional[PanelState] = None) -> FastAPI:
     @public
     async def ping() -> dict:
         return ok("pong")
+
+    @app.get(f"{API_PREFIX}/panel/logo", include_in_schema=False)
+    @public
+    async def panel_logo() -> FileResponse:
+        path = _find_panel_logo()
+        if path is None:
+            raise HTTPException(status_code=404, detail="未找到品牌图片（在配置目录或 assets 下放置 ATRI-bot.png）")
+        return FileResponse(path, media_type=_LOGO_MEDIA[path.suffix.lower()])
 
     # 登录前就要用到的外壳与 SDK，属于公开资源
     for name in ("shell", "sdk"):

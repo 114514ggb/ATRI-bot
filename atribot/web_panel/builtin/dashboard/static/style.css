@@ -1,0 +1,237 @@
+/* 仪表盘视图专属样式：7 卡统计网格 + 双栏布局（垂直弹簧柱状图 + 运行状态卡片） */
+
+.dash-root {
+  max-width: 1180px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.dash-stat-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 16px;
+}
+
+.dash-stat-card {
+  padding: 18px 20px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+  transition: transform 0.25s var(--ease-out), box-shadow 0.25s;
+  animation: fade-slide-in 0.5s var(--ease-out) backwards;
+}
+
+.dash-stat-card:hover {
+  transform: translateY(-3px);
+  box-shadow: var(--shadow-float);
+}
+
+.dash-stat-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 12px;
+}
+
+.dash-stat-icon svg {
+  width: 17px;
+  height: 17px;
+}
+
+.dash-tint-blue { background: var(--primary-soft); color: var(--primary); }
+.dash-tint-green { background: var(--success-soft); color: var(--success); }
+.dash-tint-purple { background: var(--purple-soft); color: var(--purple); }
+.dash-tint-orange { background: var(--warning-soft); color: var(--warning); }
+.dash-tint-teal { background: var(--teal-soft); color: var(--teal); }
+
+.dash-stat-value {
+  font-size: 27px;
+  font-weight: 800;
+  letter-spacing: -0.8px;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.dash-stat-label {
+  font-size: 12.5px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+
+.dash-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+
+@media (max-width: 900px) {
+  .dash-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.dash-panel-card {
+  padding: 20px 22px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+  transition: transform 0.25s var(--ease-out), box-shadow 0.25s;
+  animation: fade-slide-in 0.45s var(--ease-out) backwards;
+}
+
+.dash-panel-card.hoverable:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-float);
+}
+
+.dash-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.dash-card-title {
+  margin: 0 0 2px;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+}
+
+.dash-card-sub {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* 垂直 Token 柱状图 */
+.dash-bar-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  height: 170px;
+  padding: 24px 4px 0;
+}
+
+@media (max-width: 680px) {
+  .dash-bar-chart { gap: 5px; }
+}
+
+.dash-bar-col {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.dash-bar {
+  width: 100%;
+  max-width: 46px;
+  min-height: 3px;
+  border-radius: 7px 7px 3px 3px;
+  background: linear-gradient(180deg, var(--primary), color-mix(in srgb, var(--primary) 42%, transparent));
+  transform-origin: bottom;
+  animation: bar-grow 0.7s var(--ease-spring) backwards;
+  position: relative;
+  transition: filter 0.2s;
+}
+
+.dash-bar:hover { filter: brightness(1.14); }
+.dash-bar.zero { background: var(--bg-hover); }
+
+.dash-bar-tip {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%) scale(0.92);
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-float);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 20;
+  transition: opacity 0.18s, transform 0.18s;
+  font-variant-numeric: tabular-nums;
+}
+
+.dash-bar:hover .dash-bar-tip {
+  opacity: 1;
+  transform: translateX(-50%) scale(1);
+}
+
+.dash-bar-date {
+  font-size: 11px;
+  color: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.dash-chart-empty {
+  height: 150px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* 运行状态键值行 */
+.dash-status-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dash-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 4px;
+  border-bottom: 1px dashed var(--border);
+  font-size: 13.5px;
+}
+
+.dash-status-row:last-child { border-bottom: none; }
+
+.dash-status-k {
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dash-status-v {
+  font-weight: 600;
+  text-align: right;
+  word-break: break-all;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.dash-card-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 16px;
+}

@@ -106,6 +106,9 @@ class OverlayBase extends AtriElement {
   }
 
   show() {
+    clearTimeout(this._closeTimer);
+    this._closeTimer = null;
+    this._dialog?.classList.remove('is-closing');
     this._closedEmitted = false;
     this.open = true;
     if (this._dialog && !this._dialog.open) {
@@ -118,15 +121,28 @@ class OverlayBase extends AtriElement {
   close(returnValue = '') {
     this.returnValue = returnValue;
     const wasOpen = Boolean(this._dialog?.open || this.open);
+    if (!wasOpen) return;
+
     if (this._dialog?.open) {
-      this._dialog.close(returnValue);
+      if (this._dialog.classList.contains('is-closing')) return;
+      this._dialog.classList.add('is-closing');
+      clearTimeout(this._closeTimer);
+      this._closeTimer = setTimeout(() => {
+        this._closeTimer = null;
+        this._dialog?.classList.remove('is-closing');
+        if (this._dialog?.open) {
+          this._dialog.close(returnValue);
+        }
+        if (this.open) this.open = false;
+        this._emitClosed();
+      }, 180);
+      return;
     }
+
     if (this.open) {
       this.open = false;
     }
-    if (wasOpen) {
-      this._emitClosed();
-    }
+    this._emitClosed();
   }
 
   _emitClosed() {

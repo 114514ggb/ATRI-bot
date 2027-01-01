@@ -82,9 +82,52 @@ export class AtriTable extends AtriElement {
       attrs: { size: 'sm' },
       on: { click: () => this._onPageAction('next') },
     });
+    this._jumpInput = el('input', {
+      type: 'number',
+      className: 'atri-table-page-jump',
+      attrs: { min: '1', form: '', 'aria-label': '跳转页码' },
+      on: {
+        keydown: (ev) => {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            this._jumpToPage(Number(this._jumpInput.value));
+          }
+        },
+      },
+    });
+    this._jumpBtn = el('atri-button', {
+      textContent: '跳转',
+      attrs: { size: 'sm', variant: 'ghost' },
+      on: { click: () => this._jumpToPage(Number(this._jumpInput.value)) },
+    });
+    this._pageSizeSelect = el('select', {
+      className: 'atri-table-page-size',
+      attrs: { form: '', 'aria-label': '每页条数' },
+      on: {
+        change: () => {
+          const nextSize = Number(this._pageSizeSelect.value);
+          if (!Number.isFinite(nextSize) || nextSize <= 0 || nextSize === this.pageSize) return;
+          this.pageSize = nextSize;
+          this.emit('page-size-change', { pageSize: nextSize });
+          if (typeof this.loader === 'function') {
+            this.reload();
+          } else {
+            this.emit('page', { action: 'reset', cursor: '', pageSize: nextSize });
+          }
+        },
+      },
+    });
     this._pager = el('div', { className: 'atri-table-pager', hidden: true, attrs: { part: 'pager' } },
       this._pageInfo,
-      el('div', { className: 'atri-table-pager-btns' }, this._prevBtn, this._nextBtn),
+      el('div', { className: 'atri-table-pager-btns' },
+        this._prevBtn,
+        this._nextBtn,
+        el('span', { textContent: '跳至' }),
+        this._jumpInput,
+        el('span', { textContent: '页' }),
+        this._jumpBtn,
+        this._pageSizeSelect,
+      ),
     );
     root.append(this._wrap, this._pager);
   }
@@ -194,7 +237,54 @@ export class AtriTable extends AtriElement {
       return;
     }
     const cursor = action === 'next' ? this.nextCursor : '';
-    this.emit('page', { action, cursor });
+    this.emit('page', { action, cursor, pageSize: this.pageSize || 50 });
+  }
+
+  async _jumpToPage(targetPage) {
+    if (this.loading) return;
+    const page = Math.max(1, Math.floor(Number(targetPage) || 1));
+    if (typeof this.loader !== 'function') {
+      this.emit('page', { action: 'jump', page, pageSize: this.pageSize || 50 });
+      return;
+    }
+    const currentPage = this._cursorStack.length + 1;
+    if (page === currentPage) return;
+
+    // 往回跳：直接利用游标栈，零额外请求开销
+    if (page < currentPage) {
+      const targetIdx = page - 1;
+      const targetCursor = this._cursorStack[targetIdx] ?? null;
+      this._cursorStack = this._cursorStack.slice(0, targetIdx);
+      await this._runLoader(targetCursor);
+      return;
+    }
+
+    // 往前跳：沿游标链顺序推进至目标页或末页
+    this.loading = true;
+    try {
+      let curPage = currentPage;
+      let next = this.nextCursor;
+      let curCursor = this._currentCursor;
+      while (curPage < page && next) {
+        this._cursorStack.push(curCursor);
+        const res = await this.loader({
+          cursor: next,
+          limit: this.pageSize || 50,
+          sortBy: this.sortBy || '',
+          sortDir: this.sortDir || 'asc',
+        });
+        const items = Array.isArray(res?.data) ? res.data : Array.isArray(res?.items) ? res.items : [];
+        curCursor = next;
+        next = res?.meta?.page?.next_cursor ?? res?.next_cursor ?? '';
+        this._currentCursor = curCursor;
+        this.rows = items;
+        this.nextCursor = next || '';
+        this.hasPrev = this._cursorStack.length > 0;
+        curPage += 1;
+      }
+    } finally {
+      this.loading = false;
+    }
   }
 
   update() {
@@ -303,6 +393,25 @@ export class AtriTable extends AtriElement {
       this._pageInfo.textContent = `当前 ${rows.length} 条${typeof this.loader === 'function' ? `（第 ${pageNum} 页）` : ''}${selInfo}`;
       this._prevBtn.disabled = this.loading || !this.hasPrev;
       this._nextBtn.disabled = this.loading || !this.nextCursor;
+      this._jumpInput.value = String(pageNum);
+      this._jumpInput.disabled = this.loading;
+      this._jumpBtn.disabled = this.loading;
+
+      // 同步每页条数下拉选项（若当前 pageSize 不在默认档位里，也一并纳入）
+      const baseSizes = [10, 20, 50, 100];
+      const curSize = Number(this.pageSize) || 50;
+      const sizes = baseSizes.includes(curSize)
+        ? baseSizes
+        : [...baseSizes, curSize].sort((a, b) => a - b);
+      const sig = sizes.join(',');
+      if (this._pageSizeSelect.dataset.sig !== sig) {
+        this._pageSizeSelect.dataset.sig = sig;
+        this._pageSizeSelect.replaceChildren(
+          ...sizes.map((n) => el('option', { value: String(n), textContent: `${n} 条/页` })),
+        );
+      }
+      this._pageSizeSelect.value = String(curSize);
+      this._pageSizeSelect.disabled = this.loading;
     }
   }
 }

@@ -3,14 +3,24 @@ atri-button {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   padding: 6px 14px; border: 1px solid var(--border); border-radius: var(--radius);
   background: var(--surface); color: var(--text); cursor: pointer; user-select: none;
-  font: var(--font); line-height: 1.4;
+  font: var(--font); font-weight: 500; line-height: 1.4;
+  transition: background-color 0.18s, border-color 0.18s, transform 0.14s var(--ease-spring), box-shadow 0.18s;
 }
-atri-button:hover { border-color: var(--primary); }
+atri-button:hover { border-color: var(--primary); background: var(--bg-hover); }
+atri-button:active:not([disabled]):not([loading]) { transform: scale(0.96); }
 atri-button:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
-atri-button[variant="primary"] { background: var(--primary); border-color: var(--primary); color: var(--primary-text); }
-atri-button[variant="danger"] { background: var(--danger); border-color: var(--danger); color: #fff; }
+atri-button[variant="primary"] {
+  background: var(--primary); border-color: var(--primary); color: var(--primary-text);
+  box-shadow: 0 2px 10px var(--primary-soft);
+}
+atri-button[variant="primary"]:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+atri-button[variant="danger"] {
+  background: var(--danger); border-color: var(--danger); color: #fff;
+  box-shadow: 0 2px 10px var(--danger-soft);
+}
+atri-button[variant="danger"]:hover { filter: brightness(1.06); }
 atri-button[variant="ghost"] { background: transparent; border-color: transparent; }
-atri-button[variant="ghost"]:hover { background: var(--surface-2); }
+atri-button[variant="ghost"]:hover { background: var(--bg-hover); }
 atri-button[size="sm"] { padding: 2px 8px; font-size: 12px; }
 atri-button[disabled], atri-button[loading], atri-button[aria-disabled] { opacity: .6; cursor: not-allowed; }
 atri-button[loading]::before {
@@ -54,7 +64,86 @@ textarea.atri-field-control { resize: vertical; min-height: 2.5em; }
 .atri-radio-item { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .atri-radio-item input { accent-color: var(--primary); margin: 0; }
 
-select.atri-field-control { cursor: pointer; }
+select.atri-field-control {
+  cursor: pointer;
+  appearance: none;
+  padding-right: 32px;
+  background-color: var(--bg-input);
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2386868b' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  transition: border-color 0.2s, box-shadow 0.2s, background-color 0.2s;
+}
+select.atri-field-control.dd-open,
+select.atri-table-page-size.dd-open {
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2386868b' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m18 15-6-6-6 6'/%3E%3C/svg%3E");
+}
+
+/* 自定义下拉菜单（select-menu.js 接管原生 select 弹层） */
+.dd-menu {
+  position: fixed;
+  z-index: 460;
+  min-width: 120px;
+  max-width: min(420px, calc(100vw - 16px));
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-glass);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  box-shadow: var(--shadow-float);
+  animation: dd-in 0.2s var(--ease-out);
+}
+.dd-menu.closing {
+  opacity: 0;
+  transform: translateY(-4px) scale(0.98);
+  transition: opacity 0.14s, transform 0.14s;
+  pointer-events: none;
+}
+.dd-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s, color 0.12s;
+}
+.dd-item .dd-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dd-item svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--primary);
+  opacity: 0;
+}
+.dd-item:hover,
+.dd-item.active {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.dd-item.selected {
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 600;
+}
+.dd-item.selected svg { opacity: 1; }
+.dd-item.disabled { opacity: 0.4; cursor: default; }
+.dd-item.disabled:hover { background: transparent; color: var(--text-2); }
 .atri-slider-row { display: flex; align-items: center; gap: 10px; }
 .atri-slider-row input[type="range"] { flex: 1; padding: 0; border: none; background: none; box-shadow: none; accent-color: var(--primary); }
 .atri-slider-value { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
@@ -117,7 +206,16 @@ atri-dialog, atri-drawer { display: contents; }
   border: none; padding: 0; background: transparent; color: var(--text); font: var(--font);
   max-width: none; max-height: none;
 }
-.atri-overlay-native::backdrop { background: color-mix(in srgb, #000 45%, transparent); }
+.atri-overlay-native::backdrop {
+  background: color-mix(in srgb, #000 42%, transparent);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  animation: fade-in 0.2s var(--ease-out);
+}
+.atri-overlay-native.is-closing::backdrop {
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
 .atri-dialog-native[open] {
   display: flex; align-items: center; justify-content: center;
   inset: 0; width: 100vw; height: 100vh; margin: 0;
@@ -125,8 +223,14 @@ atri-dialog, atri-drawer { display: contents; }
 .atri-dialog-native .atri-overlay-panel {
   width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 48px);
   display: flex; flex-direction: column;
-  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-  box-shadow: 0 12px 32px color-mix(in srgb, #000 28%, transparent);
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
+  animation: pop-in 0.28s var(--ease-spring);
+}
+.atri-dialog-native.is-closing .atri-overlay-panel {
+  opacity: 0;
+  transform: scale(0.95) translateY(8px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
 }
 .atri-drawer-native[open] {
   display: flex; inset: 0; width: 100vw; height: 100vh; margin: 0;
@@ -137,11 +241,23 @@ atri-dialog, atri-drawer { display: contents; }
   width: min(380px, 90vw); height: 100vh;
   display: flex; flex-direction: column;
   background: var(--surface); border-left: 1px solid var(--border);
-  box-shadow: -8px 0 24px color-mix(in srgb, #000 22%, transparent);
+  box-shadow: -8px 0 28px color-mix(in srgb, #000 24%, transparent);
+  animation: drawer-in-right 0.26s var(--ease-out);
+}
+.atri-drawer-native.is-closing .atri-overlay-panel {
+  opacity: 0;
+  transform: translateX(24px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
 }
 .atri-drawer-native[data-placement="left"] .atri-overlay-panel {
   border-left: none; border-right: 1px solid var(--border);
-  box-shadow: 8px 0 24px color-mix(in srgb, #000 22%, transparent);
+  box-shadow: 8px 0 28px color-mix(in srgb, #000 24%, transparent);
+  animation: drawer-in-left 0.26s var(--ease-out);
+}
+.atri-drawer-native[data-placement="left"].is-closing .atri-overlay-panel {
+  opacity: 0;
+  transform: translateX(-24px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
 }
 .atri-overlay-header {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -172,11 +288,13 @@ atri-dialog, atri-drawer { display: contents; }
 .atri-toast {
   pointer-events: auto;
   display: flex; align-items: flex-start; gap: 10px;
-  padding: 10px 12px; border-radius: var(--radius);
-  background: var(--surface); color: var(--text);
+  padding: 10px 14px; border-radius: var(--radius-md);
+  background: var(--bg-glass); color: var(--text);
+  backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
   border: 1px solid var(--border); border-left: 4px solid var(--primary);
-  box-shadow: 0 6px 18px color-mix(in srgb, #000 18%, transparent);
+  box-shadow: var(--shadow-float);
   font: var(--font);
+  animation: toast-in 0.28s var(--ease-spring);
 }
 .atri-toast[data-type="success"] { border-left-color: var(--success); }
 .atri-toast[data-type="warning"] { border-left-color: var(--warning); }
@@ -190,7 +308,9 @@ atri-dialog, atri-drawer { display: contents; }
 
 atri-card {
   display: flex; flex-direction: column;
-  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
 }
 .atri-card-header {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -288,10 +408,44 @@ atri-table { display: flex; flex-direction: column; gap: 8px; }
   background: color-mix(in srgb, var(--surface) 75%, transparent);
 }
 .atri-table-pager {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  font-size: 12px; color: var(--muted);
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 12px;
+  padding: 6px 2px;
+  font-size: 12.5px; color: var(--muted);
 }
-.atri-table-pager-btns { display: flex; gap: 6px; }
+.atri-table-pager-btns { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.atri-table-page-jump {
+  width: 56px;
+  height: 28px;
+  padding: 0 6px;
+  text-align: center;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+.atri-table-page-jump:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2.5px var(--primary-soft);
+}
+.atri-table-page-size {
+  height: 28px;
+  padding: 0 26px 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background-color: var(--bg-input);
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='%2386868b' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  appearance: none;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+  outline: none;
+}
+.atri-table-page-size:focus { border-color: var(--primary); }
 
 /* M5.9 atri-code-editor & atri-json-editor */
 .atri-editor-box {
@@ -345,7 +499,7 @@ atri-log-view {
 .atri-log-filter { flex: 1; min-width: 160px; max-width: 320px; }
 .atri-log-count { font-size: 12px; color: var(--muted); margin-left: auto; font-variant-numeric: tabular-nums; }
 .atri-log-viewport {
-  position: relative; height: 320px; overflow: auto;
+  position: relative; height: 320px; overflow-y: auto; overflow-x: hidden;
   border: 1px solid var(--border); border-radius: var(--radius);
   background: var(--surface); font: var(--font-mono);
 }
@@ -356,7 +510,8 @@ atri-log-view {
   will-change: transform;
 }
 .atri-log-row {
-  padding: 0 10px; white-space: pre; overflow: hidden; text-overflow: ellipsis;
+  box-sizing: border-box; padding: 0 10px;
+  white-space: pre-wrap; overflow-wrap: anywhere;
   color: var(--text);
 }
 .atri-log-row:hover { background: var(--surface-2); }
@@ -383,3 +538,74 @@ atri-form { display: block; }
 }
 .atri-form-dirty-text { font-weight: 500; color: var(--text); }
 .atri-form-actions { display: flex; align-items: center; gap: 8px; padding-top: 4px; }
+
+/* 通用骨架屏与脉冲状态点（供壳层与各扩展视图复用） */
+.atri-skeleton {
+  background: linear-gradient(90deg, var(--skeleton) 25%, var(--skeleton-hi) 50%, var(--skeleton) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.6s linear infinite;
+  border-radius: var(--radius-md);
+}
+
+.atri-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+.atri-dot.green { background: var(--success); animation: pulse-dot 2s infinite; }
+.atri-dot.yellow { background: var(--warning); }
+.atri-dot.red { background: var(--danger); }
+
+/* 全局顶部加载进度条与慢加载浮动胶囊 */
+.atri-loadbar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  height: 2.5px;
+  width: 0;
+  z-index: 9998;
+  pointer-events: none;
+  background: linear-gradient(90deg, var(--primary), var(--teal));
+  box-shadow: 0 0 10px var(--primary-soft);
+  opacity: 0;
+  transition: width 0.24s var(--ease-out), opacity 0.28s ease;
+}
+
+.atri-loading-pill {
+  position: fixed;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9997;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 980px;
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-float);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  pointer-events: none;
+  animation: pill-in 0.24s var(--ease-spring);
+}
+
+.atri-loading-pill.out {
+  animation: pill-out 0.2s ease forwards;
+}
+
+.atri-loading-pill-spin {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--primary);
+  animation: atri-spin 0.75s linear infinite;
+}

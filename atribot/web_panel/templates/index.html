@@ -2,9 +2,10 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ATRI 管理面板</title>
-  <link rel="icon" href="data:,">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>ATRI 控制台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='24' fill='%230071e3'/%3E%3Ctext x='50' y='68' font-size='52' font-weight='bold' text-anchor='middle' fill='white' font-family='Arial'%3EA%3C/text%3E%3C/svg%3E">
   <script src="/static/sdk/theme-init.js"></script>
   <link rel="stylesheet" href="/static/sdk/styles/tokens.css">
   <link rel="stylesheet" href="/static/sdk/styles/components.css">
@@ -14,29 +15,50 @@
 <body>
   <div id="login" class="login" hidden>
     <form id="login-form" class="login-card" autocomplete="off">
-      <h1>ATRI 管理面板</h1>
-      <label for="login-token">访问口令</label>
-      <input id="login-token" type="password" required autofocus>
-      <button id="login-submit" type="submit">登录</button>
+      <div class="login-logo">A</div>
+      <h1 class="login-title">ATRI 控制台</h1>
+      <p class="login-sub">Web 管理面板 · 输入访问口令登录</p>
+      <input id="login-token" class="login-input" type="password" placeholder="访问口令（Access Token）" required autofocus autocomplete="current-password">
+      <button id="login-submit" class="login-submit" type="submit">登 录</button>
       <p id="login-error" class="login-error" role="alert"></p>
+      <p class="login-hint">
+        忘记密码：去改配置文件
+      </p>
     </form>
   </div>
 
   <div id="app" class="layout" hidden>
-    <aside class="sidebar">
-      <div class="brand">ATRI</div>
-      <nav id="nav"></nav>
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-badge">A</div>
+        <div class="brand-text">ATRI<small>管理控制台</small></div>
+      </div>
+      <nav id="nav" class="sidebar-nav"></nav>
+      <div class="sidebar-footer">
+        <span class="bot-status"><span class="atri-dot green"></span>ATRI</span>
+        <span class="sidebar-footer-tag">Console</span>
+      </div>
     </aside>
-    <header class="topbar">
-      <span id="page-title"></span>
-      <span class="spacer"></span>
-      <span id="stream-status" class="stream-status"></span>
-      <a href="/api/v1/docs" target="_blank" rel="noopener noreferrer" style="font-size:12px;color:var(--muted);text-decoration:none;">API</a>
-      <button id="theme-toggle" type="button">主题</button>
-      <span id="session-left" class="session-left"></span>
-      <button id="logout" type="button">退出</button>
-    </header>
-    <main id="content" class="content"></main>
+
+    <div class="main-col">
+      <header class="topbar">
+        <button id="btn-sidebar-toggle" class="icon-btn" type="button" title="收起/展开侧栏" aria-label="收起/展开侧栏">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/></svg>
+        </button>
+        <h1 id="page-title" class="page-title">概览</h1>
+        <span id="stream-status" class="stream-status"></span>
+        <a href="/api/v1/docs" target="_blank" rel="noopener noreferrer" class="topbar-link" title="OpenAPI 文档">API</a>
+        <button id="theme-toggle" class="icon-btn" type="button" title="切换浅色/暗色主题" aria-label="切换浅色/暗色主题">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+        </button>
+        <button id="logout" class="icon-btn" type="button" title="退出登录" aria-label="退出登录">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
+      </header>
+      <main id="content" class="content"></main>
+    </div>
+
+    <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
   </div>
 </body>
 </html>

@@ -7,6 +7,7 @@ export default {
   async mount(container, ctx) {
     let tables = [];
     let selectedTable = '';
+    const schemaCache = new Map();
 
     const statusBadge = el('span', {
       className: 'ext-badge',
@@ -112,60 +113,77 @@ export default {
       }
     });
 
-    const loadTableSchema = async (name) => {
+    const renderTableSchema = (name, detail) => {
+      const colTable = el('atri-table', {
+        columns: [
+          { key: 'column_name', label: '字段名', render: (v) => el('code', { style: 'font-weight:600;', textContent: String(v || '') }) },
+          { key: 'udt_name', label: '类型' },
+          { key: 'is_nullable', label: '可空', width: '80px' },
+          { key: 'column_default', label: '默认值', render: (v) => el('code', { style: 'font-size:12px;', textContent: v == null ? '—' : String(v) }) },
+        ],
+        rows: detail?.columns || [],
+      });
+
+      const previewBtn = el('atri-button', {
+        textContent: '在控制台查询前 50 行',
+        attrs: { size: 'sm', variant: 'primary' },
+        on: {
+          click: () => {
+            const q = `SELECT * FROM "${name}" LIMIT 50;`;
+            sqlEditor.value = q;
+            tabs.value = 'console';
+            runQuery(q);
+          },
+        },
+      });
+
+      const idxItems = (detail?.indexes || []).map((idx) =>
+        el('pre', {
+          style: 'margin:0;padding:6px 8px;border:1px solid var(--border);border-radius:var(--radius);font-size:11px;white-space:pre-wrap;',
+          textContent: `${idx.indexname}: ${idx.indexdef}`,
+        }),
+      );
+
+      const countLabel = detail?.row_count_exact === false
+        ? `约 ${Number(detail.row_count || 0).toLocaleString('zh-CN')} 行`
+        : `精确行数 ${Number(detail.row_count || 0).toLocaleString('zh-CN')}`;
+
+      schemaMount.replaceChildren(
+        el(
+          'div',
+          { style: 'display:flex;flex-direction:column;gap:12px;' },
+          el(
+            'div',
+            { style: 'display:flex;justify-content:space-between;align-items:center;' },
+            el('span', { style: 'font-weight:600;', textContent: `表 "${detail.name}" · ${countLabel}` }),
+            previewBtn,
+          ),
+          colTable,
+          idxItems.length
+            ? el('div', { style: 'display:flex;flex-direction:column;gap:6px;' }, el('div', { style: 'font-weight:600;font-size:13px;', textContent: '索引定义' }), ...idxItems)
+            : null,
+        ),
+      );
+    };
+
+    const loadTableSchema = async (name, { force = false } = {}) => {
       selectedTable = name;
       renderTableList();
+      if (!force && schemaCache.has(name)) {
+        renderTableSchema(name, schemaCache.get(name));
+        return;
+      }
       schemaMount.replaceChildren(el('atri-spinner', { attrs: { label: '加载表结构…' } }));
       try {
         const detail = await ctx.api.get(`/tables/${encodeURIComponent(name)}`);
-        const colTable = el('atri-table', {
-          columns: [
-            { key: 'column_name', title: '字段名', render: (v) => el('code', { style: 'font-weight:600;', textContent: String(v || '') }) },
-            { key: 'udt_name', title: '类型' },
-            { key: 'is_nullable', title: '可空', width: '80px' },
-            { key: 'column_default', title: '默认值', render: (v) => el('code', { style: 'font-size:12px;', textContent: v == null ? '—' : String(v) }) },
-          ],
-          rows: detail?.columns || [],
-        });
-
-        const previewBtn = el('atri-button', {
-          textContent: '在控制台查询前 50 行',
-          attrs: { size: 'sm', variant: 'primary' },
-          on: {
-            click: () => {
-              const q = `SELECT * FROM "${name}" LIMIT 50;`;
-              sqlEditor.value = q;
-              tabs.value = 'console';
-              runQuery(q);
-            },
-          },
-        });
-
-        const idxItems = (detail?.indexes || []).map((idx) =>
-          el('pre', {
-            style: 'margin:0;padding:6px 8px;border:1px solid var(--border);border-radius:var(--radius);font-size:11px;white-space:pre-wrap;',
-            textContent: `${idx.indexname}: ${idx.indexdef}`,
-          }),
-        );
-
-        schemaMount.replaceChildren(
-          el(
-            'div',
-            { style: 'display:flex;flex-direction:column;gap:12px;' },
-            el(
-              'div',
-              { style: 'display:flex;justify-content:space-between;align-items:center;' },
-              el('span', { style: 'font-weight:600;', textContent: `表 "${detail.name}" · 精确行数 ${detail.row_count}` }),
-              previewBtn,
-            ),
-            colTable,
-            idxItems.length
-              ? el('div', { style: 'display:flex;flex-direction:column;gap:6px;' }, el('div', { style: 'font-weight:600;font-size:13px;', textContent: '索引定义' }), ...idxItems)
-              : null,
-          ),
-        );
+        schemaCache.set(name, detail);
+        if (selectedTable === name) {
+          renderTableSchema(name, detail);
+        }
       } catch (err) {
-        schemaMount.replaceChildren(el('atri-empty', { attrs: { title: err.message || '读取表结构失败' } }));
+        if (selectedTable === name) {
+          schemaMount.replaceChildren(el('atri-empty', { attrs: { title: err.message || '读取表结构失败' } }));
+        }
       }
     };
 
@@ -181,22 +199,22 @@ export default {
           el(
             'div',
             {
-              style: `display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:var(--radius);border:1px solid ${
+              style: `display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:var(--radius);cursor:pointer;transition:border-color 0.15s,background-color 0.15s;border:1px solid ${
                 active ? 'var(--primary)' : 'var(--border)'
               };background:${active ? 'var(--surface-2)' : 'var(--surface)'};`,
+              on: {
+                click: () => {
+                  tabs.value = 'schema';
+                  loadTableSchema(t.table_name);
+                },
+              },
             },
             el(
               'div',
               { style: 'display:flex;justify-content:space-between;align-items:center;gap:6px;' },
               el('code', {
-                style: 'font-weight:600;cursor:pointer;',
+                style: 'font-weight:600;',
                 textContent: t.table_name,
-                on: {
-                  click: () => {
-                    tabs.value = 'schema';
-                    loadTableSchema(t.table_name);
-                  },
-                },
               }),
               el('span', { style: 'font-size:11px;color:var(--muted);', textContent: t.size_pretty || '' }),
             ),
@@ -208,7 +226,8 @@ export default {
                 textContent: '抽样',
                 attrs: { size: 'sm', variant: 'ghost' },
                 on: {
-                  click: () => {
+                  click: (ev) => {
+                    ev.stopPropagation();
                     const q = `SELECT * FROM "${t.table_name}" LIMIT 50;`;
                     sqlEditor.value = q;
                     tabs.value = 'console';
@@ -224,15 +243,26 @@ export default {
 
     const loadAll = async () => {
       refreshBtn.loading = true;
+      schemaCache.clear();
+      if (tables.length === 0) {
+        tableListEl.replaceChildren(
+          ...Array.from({ length: 5 }, () =>
+            el('div', { className: 'atri-skeleton', style: 'height:54px;border-radius:var(--radius);' }),
+          ),
+        );
+      }
       try {
-        const st = await ctx.api.get('/status');
+        // 并行请求状态与表列表，避免先等 pg_database_size 再拉表列表造成左侧延迟
+        const [st, tResp] = await Promise.all([
+          ctx.api.get('/status'),
+          ctx.api.get('/tables').catch(() => null),
+        ]);
         readonlyBadge.hidden = !st?.readonly;
         if (st?.available) {
           statusBadge.setAttribute('data-status', 'loaded');
           statusBadge.textContent = '已连接';
           const poolStr = st.pool ? ` · 连接池 ${st.pool.in_use}/${st.pool.size} (max ${st.pool.max})` : '';
           connMetaEl.textContent = `${st.db_name || ''} @ ${st.host || ''}:${st.port || ''} · 体积 ${st.db_size || '—'}${poolStr}`;
-          const tResp = await ctx.api.get('/tables');
           tables = Array.isArray(tResp?.tables) ? tResp.tables : [];
           renderTableList();
           if (tables.length && !selectedTable) {

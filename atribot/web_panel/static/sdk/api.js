@@ -1,4 +1,5 @@
 // 面板 API 客户端：带会话密钥与 request_id，统一解析 {data, meta} / {error, meta}
+import { loadbarBegin, loadbarEnd } from './loadbar.js';
 
 const TOKEN_KEY = 'atri.panel.token';
 const EXPIRES_KEY = 'atri.panel.expires_at';
@@ -23,16 +24,21 @@ export class ApiError extends Error {
 
 export const auth = {
   get token() {
-    return sessionStorage.getItem(TOKEN_KEY) || '';
+    return localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY) || '';
   },
   get expiresAt() {
-    return Number(sessionStorage.getItem(EXPIRES_KEY) || 0);
+    return Number(localStorage.getItem(EXPIRES_KEY) || sessionStorage.getItem(EXPIRES_KEY) || 0);
   },
   save(token, expiresIn) {
-    sessionStorage.setItem(TOKEN_KEY, token);
-    sessionStorage.setItem(EXPIRES_KEY, String(Date.now() + expiresIn * 1000));
+    const exp = String(Date.now() + expiresIn * 1000);
+    localStorage.setItem(TOKEN_KEY, token);
+    localStorage.setItem(EXPIRES_KEY, exp);
+    sessionStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(EXPIRES_KEY);
   },
   clear() {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(EXPIRES_KEY);
     sessionStorage.removeItem(TOKEN_KEY);
     sessionStorage.removeItem(EXPIRES_KEY);
   },
@@ -47,6 +53,9 @@ export async function request(method, path, body, options = {}) {
   if (auth.token) headers.Authorization = `Bearer ${auth.token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
+  const trackBar = options?.silent !== true;
+  if (trackBar) loadbarBegin();
+
   let resp;
   try {
     resp = await fetch(API_BASE + path, {
@@ -55,10 +64,16 @@ export async function request(method, path, body, options = {}) {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch (err) {
+    if (trackBar) loadbarEnd();
     throw new ApiError(0, 'network', '无法连接到面板服务', null, headers['X-Request-ID']);
   }
 
-  const payload = await resp.json().catch(() => null);
+  let payload;
+  try {
+    payload = await resp.json().catch(() => null);
+  } finally {
+    if (trackBar) loadbarEnd();
+  }
   const requestId = payload?.meta?.request_id || resp.headers.get('X-Request-ID');
   if (resp.ok) {
     if (options?.raw) {

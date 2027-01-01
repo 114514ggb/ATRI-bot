@@ -75,6 +75,14 @@ def auth_header(client: TestClient) -> dict:
     return {"Authorization": f"Bearer {login(client).json()['data']['token']}"}
 
 
+def test_panel_logo_is_public(client: TestClient) -> None:
+    """品牌图端点免鉴权，存在资产时返回图片，不存在时 404（绝不 401）。"""
+    resp = client.get("/api/v1/panel/logo")
+    assert resp.status_code in (200, 404)
+    if resp.status_code == 200:
+        assert resp.headers["content-type"].startswith("image/")
+
+
 # --- 响应与错误 ---------------------------------------------------------
 
 

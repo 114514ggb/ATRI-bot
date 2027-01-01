@@ -52,6 +52,43 @@ export class AtriLogView extends AtriElement {
     this._unsub = null;
     this._activeTopic = '';
     this._raf = 0;
+    this._width = 0;
+    this._resizeObserver = null;
+  }
+
+  _baseHeight() {
+    return Math.max(16, this.rowHeight || 22);
+  }
+
+  _invalidateHeights() {
+    for (const entry of this._all) entry._h = 0;
+  }
+
+  _buildOffsets() {
+    const total = this._filtered.length;
+    const baseH = this._baseHeight();
+    const offsets = new Array(total + 1);
+    offsets[0] = 0;
+    for (let i = 0; i < total; i++) {
+      const h = this._filtered[i]._h || baseH;
+      offsets[i + 1] = offsets[i] + h;
+    }
+    return offsets;
+  }
+
+  _findRowAt(offsets, y) {
+    const total = offsets.length - 1;
+    if (total <= 0) return 0;
+    if (y <= 0) return 0;
+    if (y >= offsets[total]) return total - 1;
+    let lo = 0;
+    let hi = total - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid + 1] <= y) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 
   build(root) {
@@ -118,10 +155,36 @@ export class AtriLogView extends AtriElement {
     }, this._spacer, this._slice);
 
     root.append(this._bar, this._viewport);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this._resizeObserver = new ResizeObserver(() => {
+        const width = this._viewport?.clientWidth || 0;
+        if (width && width !== this._width) {
+          this._width = width;
+          this._invalidateHeights();
+          this._renderVirtual();
+        }
+      });
+      this._resizeObserver.observe(this._viewport);
+    }
+  }
+
+  connectedCallback() {
+    super.connectedCallback();
+    // 组件被 DOM 移动（如 atri-tabs 收集子面板）时会经历断连再重连，
+    // 首次初始化由基类完成，重连时需恢复被断开时取消的流订阅。
+    if (this._built) {
+      this._resizeObserver?.observe(this._viewport);
+      this._width = 0;
+      this._invalidateHeights();
+      this._bindStreamIfNeeded();
+      this._renderVirtual();
+    }
   }
 
   disconnectedCallback() {
     this._teardownStream();
+    this._resizeObserver?.unobserve(this._viewport);
     if (this._raf) {
       cancelAnimationFrame(this._raf);
       this._raf = 0;
@@ -243,27 +306,41 @@ export class AtriLogView extends AtriElement {
 
   _renderVirtual(allowAutoScroll = true) {
     if (!this._viewport) return;
-    const rowH = Math.max(16, this.rowHeight || 22);
+    const baseH = this._baseHeight();
+    const width = this._viewport.clientWidth;
+    if (width && this._width && width !== this._width) {
+      this._width = width;
+      this._invalidateHeights();
+    } else if (width && !this._width) {
+      this._width = width;
+    }
+
     const total = this._filtered.length;
-    const totalHeight = total * rowH;
+    let offsets = this._buildOffsets();
+    let totalHeight = offsets[total];
     this._spacer.style.height = `${totalHeight}px`;
 
-    if (allowAutoScroll && this._stickBottom && !this.paused) {
-      this._viewport.scrollTop = totalHeight;
+    const viewH = this._viewport.clientHeight || 360;
+    const stick = allowAutoScroll && this._stickBottom && !this.paused;
+    if (stick) {
+      this._viewport.scrollTop = Math.max(0, totalHeight - viewH);
     }
 
-    const viewH = this._viewport.clientHeight || 360;
     const maxScrollTop = Math.max(0, totalHeight - viewH);
-    if (this._viewport.scrollTop > maxScrollTop) {
-      this._viewport.scrollTop = maxScrollTop;
-    }
     const scrollTop = Math.max(0, Math.min(this._viewport.scrollTop, maxScrollTop));
     const overscan = 10;
-    const start = Math.max(0, Math.floor(scrollTop / rowH) - overscan);
-    const visibleCount = Math.ceil(viewH / rowH) + overscan * 2;
-    const end = Math.min(total, start + visibleCount);
+    const firstVisible = total ? this._findRowAt(offsets, scrollTop) : 0;
+    const start = Math.max(0, firstVisible - overscan);
+    let end = start;
+    if (total) {
+      const limit = scrollTop + viewH;
+      let i = firstVisible;
+      while (i < total && offsets[i] < limit) i++;
+      end = Math.min(total, Math.max(i, start + 1) + overscan);
+      if (stick) end = total;
+    }
 
-    this._slice.style.transform = `translateY(${start * rowH}px)`;
+    this._slice.style.transform = `translateY(${offsets[start]}px)`;
     this._slice.replaceChildren();
 
     const frag = document.createDocumentFragment();
@@ -271,14 +348,35 @@ export class AtriLogView extends AtriElement {
       const entry = this._filtered[i];
       const row = el('div', {
         className: 'atri-log-row',
-        dataset: { level: entry.level },
+        dataset: { level: entry.level, index: String(i) },
         textContent: entry.text,
       });
-      row.style.height = `${rowH}px`;
-      row.style.lineHeight = `${rowH}px`;
+      row.style.lineHeight = `${baseH}px`;
       frag.append(row);
     }
     this._slice.append(frag);
+
+    // 行高随换行数变化：用真实渲染高度回填缓存并校正总高度与滚动位置
+    let measured = false;
+    for (const row of this._slice.children) {
+      const idx = Number(row.dataset.index);
+      const entry = this._filtered[idx];
+      if (!entry) continue;
+      const h = row.offsetHeight || baseH;
+      if (entry._h !== h) {
+        entry._h = h;
+        measured = true;
+      }
+    }
+    if (measured) {
+      offsets = this._buildOffsets();
+      totalHeight = offsets[total];
+      this._spacer.style.height = `${totalHeight}px`;
+      this._slice.style.transform = `translateY(${offsets[start]}px)`;
+    }
+    if (stick) {
+      this._viewport.scrollTop = Math.max(0, totalHeight - viewH);
+    }
 
     if (this._countLabel) {
       this._countLabel.textContent =
