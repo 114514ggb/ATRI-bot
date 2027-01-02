@@ -132,6 +132,7 @@ class PluginLoader:
             raise
 
         self._log.info("插件已加载: %s v%s", metadata.name, metadata.version)
+        await self._sync_panel_load(instance)
         return instance
 
     async def load_all(self, enabled_only: bool = True) -> list[Plugin]:
@@ -168,6 +169,8 @@ class PluginLoader:
 
         instance, runtime = self._loaded_runtimes[module_path]
 
+        await self._sync_panel_unload(instance)
+
         try:
             await instance.cleanup()
         except Exception:
@@ -194,21 +197,45 @@ class PluginLoader:
         """
         await self.unload_plugin(module_path)
 
-        module_path.split(".")[0]
-        keys_to_del = [
-            key for key in sys.modules if key.startswith(module_path)
-        ]
+        if module_path.startswith(self._PLUGIN_PREFIX):
+            parts = module_path.split(".")
+            plugin_root = ".".join(parts[:3]) if len(parts) >= 3 else module_path
+        else:
+            plugin_root = module_path
 
-        parent_parts = module_path.split(".")
-        for i in range(1, len(parent_parts)):
-            parent = ".".join(parent_parts[:i])
-            if parent in sys.modules:
-                keys_to_del.append(parent)
+        plugin_dir: Path | None = None
+        root_mod = sys.modules.get(plugin_root) or sys.modules.get(module_path)
+        if root_mod is not None:
+            mod_file = getattr(root_mod, "__file__", None)
+            if mod_file:
+                plugin_dir = Path(mod_file).parent
+        if plugin_dir is None and module_path.startswith(self._PLUGIN_PREFIX):
+            parts = module_path.split(".")
+            if len(parts) >= 3:
+                plugin_dir = self._plugins_dir / parts[2]
+
+        keys_to_del = [
+            key
+            for key in sys.modules
+            if key == plugin_root
+            or key.startswith(f"{plugin_root}.")
+            or key == module_path
+            or key.startswith(f"{module_path}.")
+        ]
 
         for key in sorted(set(keys_to_del), reverse=True):
             sys.modules.pop(key, None)
 
         unregister(module_path)
+
+        if plugin_dir is not None and plugin_dir.is_dir():
+            for cache_dir in plugin_dir.rglob("__pycache__"):
+                for pyc in cache_dir.glob("*.pyc"):
+                    try:
+                        pyc.unlink()
+                    except OSError:
+                        pass
+        importlib.invalidate_caches()
 
         try:
             importlib.import_module(module_path)
@@ -233,3 +260,23 @@ class PluginLoader:
     def plugin_count(self) -> int:
         """已注册的插件总数"""
         return len(get_all())
+
+    async def _sync_panel_load(self, instance: "Plugin") -> None:
+        if getattr(instance, "panel", None) is None:
+            return
+        try:
+            from atribot.web_panel.extensions.plugin_bridge import notify_plugin_loaded
+
+            await notify_plugin_loaded(instance)
+        except Exception:
+            self._log.exception("同步插件 '%s' 的面板扩展失败", instance.plugin_name)
+
+    async def _sync_panel_unload(self, instance: "Plugin") -> None:
+        if getattr(instance, "panel", None) is None:
+            return
+        try:
+            from atribot.web_panel.extensions.plugin_bridge import notify_plugin_unloaded
+
+            await notify_plugin_unloaded(instance)
+        except Exception:
+            self._log.exception("卸载插件 '%s' 的面板扩展失败", instance.plugin_name)

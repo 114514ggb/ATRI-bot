@@ -165,9 +165,9 @@ class BackgroundOrigin:
                 webui_gen_id = ""
         if not webui_gen_id and source == "webui" and isinstance(user_id, int) and not isinstance(user_id, bool):
             try:
-                from atribot.web_panel.routes import chat_engine
+                from atribot.web_panel.services import chat_service
 
-                live_sess = chat_engine.registry.get(user_id)
+                live_sess = chat_service.registry.get(user_id)
                 if live_sess is not None:
                     webui_gen_id = getattr(live_sess, "generation_id", "") or ""
             except Exception:
@@ -822,7 +822,7 @@ class BackgroundTaskCoordinator:
 
     async def _pump_webui_session(self, session_id: int) -> None:
         try:
-            from atribot.web_panel.routes import chat_engine
+            from atribot.web_panel.services import chat_service as chat_engine
 
             while items := self._webui_pending.get(session_id):
                 session = chat_engine.registry.get(session_id)

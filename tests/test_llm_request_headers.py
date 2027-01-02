@@ -18,7 +18,8 @@ from atribot.common_utils.llm_request_headers import (
 from atribot.LLMchat.model_api.ai_connection_manager import ai_api_connection
 from atribot.LLMchat.model_api.llm_api_account_pool import ai_api_account_pool
 from atribot.LLMchat.model_api.universal_async_llm_api import universal_ai_api
-from atribot.web_panel.routes.config import _validate_supplier_config
+from atribot.web_panel.builtin.supplier.service import validate_supplier_config as _validate_supplier_config
+from atribot.web_panel.core.errors import ApiError
 
 
 def test_session_uuid_is_stable_uuid4_per_user() -> None:
@@ -152,15 +153,15 @@ def test_supplier_config_validation_accepts_headers_and_rejects_bad_shape() -> N
         }
     )
 
-    with pytest.raises(HTTPException):
+    with pytest.raises(ApiError):
         _validate_supplier_config({"api": [{**base, "headers": ["bad"]}]})
-    with pytest.raises(HTTPException):
+    with pytest.raises(ApiError):
         _validate_supplier_config({"api": [{**base, "headers": {"": "v"}}]})
-    with pytest.raises(HTTPException):
+    with pytest.raises(ApiError):
         _validate_supplier_config({"api": [{**base, "headers": {"X": {"nested": 1}}}]})
-    with pytest.raises(HTTPException):
+    with pytest.raises(ApiError):
         _validate_supplier_config({"api": [{**base, "extra_body": ["bad"]}]})
-    with pytest.raises(HTTPException):
+    with pytest.raises(ApiError):
         _validate_supplier_config({"api": [{**base, "extra_body": {"  ": "v"}}]})
 
 

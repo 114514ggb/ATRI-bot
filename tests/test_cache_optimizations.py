@@ -195,7 +195,7 @@ async def test_round_toolset_cached_and_refreshed_on_callbacks(
 @pytest.mark.asyncio
 async def test_mcp_dict_preset_expands_and_starts_servers(tmp_path) -> None:
     from atribot.LLMchat.MCP.mcp_tool_manager import ToolManager
-    from atribot.web_panel.routes.config import _validate_tool_presets
+    from atribot.web_panel.core.config_io import validate_tool_presets_dict as _validate_tool_presets
 
     tc = _make_stub_tool_calls()
     mcp_cfg_path = tmp_path / "mcp_server.json"

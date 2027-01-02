@@ -1,100 +1,64 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>ATRI 控制台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='24' fill='%230071e3'/%3E%3Ctext x='50' y='68' font-size='52' font-weight='bold' text-anchor='middle' fill='white' font-family='Arial'%3EA%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/admin/static/css/base.css">
-  <link rel="stylesheet" href="/admin/static/css/layout.css">
-  <link rel="stylesheet" href="/admin/static/css/components.css">
-  <link rel="stylesheet" href="/admin/static/css/views.css">
-  <!-- 主题在 CSS 加载前应用，避免闪烁；独立文件以便 CSP 只放行同源脚本 -->
-  <script src="/admin/static/js/theme-init.js"></script>
+  <script src="/static/sdk/theme-init.js"></script>
+  <link rel="stylesheet" href="/static/sdk/styles/tokens.css">
+  <link rel="stylesheet" href="/static/sdk/styles/components.css">
+  <link rel="stylesheet" href="/static/shell/shell.css">
+  <script type="module" src="/static/shell/main.js"></script>
 </head>
 <body>
-
-  <!-- 登录层 -->
-  <div id="login-overlay" class="login-overlay hidden">
-    <div class="login-card">
+  <div id="login" class="login" hidden>
+    <form id="login-form" class="login-card" autocomplete="off">
       <div class="login-logo">A</div>
       <h1 class="login-title">ATRI 控制台</h1>
-      <p class="login-sub">Web 管理面板 · 输入访问令牌登录</p>
-      <input class="input" id="access-token" type="password" placeholder="访问令牌（Access Token）"
-             autocomplete="current-password" style="text-align:center">
-      <button class="btn primary" id="login-btn" style="width:100%;margin-top:16px;padding:11px">登 录</button>
-      <div class="login-error" id="login-error"></div>
-      <p class="small" style="margin-top:22px;color:var(--text-caption)">
-        忘记口令：修改 config.json 的 web_panel.access_token（或环境变量 ATRI_PANEL_TOKEN）后重启，旧会话会全部作废
+      <p class="login-sub">Web 管理面板 · 输入访问口令登录</p>
+      <input id="login-token" class="login-input" type="password" placeholder="访问口令（Access Token）" required autofocus autocomplete="current-password">
+      <button id="login-submit" class="login-submit" type="submit">登 录</button>
+      <p id="login-error" class="login-error" role="alert"></p>
+      <p class="login-hint">
+        忘记密码：去改配置文件
       </p>
-    </div>
+    </form>
   </div>
 
-  <!-- 应用 -->
-  <div id="app" class="app hidden">
+  <div id="app" class="layout" hidden>
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-brand">
         <div class="brand-badge">A</div>
         <div class="brand-text">ATRI<small>管理控制台</small></div>
       </div>
-      <nav class="sidebar-nav">
-        <div class="nav-group-label">总览</div>
-        <a class="nav-item" data-view="dashboard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>仪表盘</a>
-        <a class="nav-item" data-view="chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>AI 聊天</a>
-        <div class="nav-sublist" id="chat-session-nav"></div>
-        <a class="nav-item" data-view="logs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>实时日志</a>
-        <a class="nav-item" data-view="terminal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>终端</a>
-        <a class="nav-item" data-view="sandbox"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M9 2v2"/><path d="M15 20v2"/><path d="M9 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/></svg>容器管理</a>
-
-        <div class="nav-group-label">数据</div>
-        <a class="nav-item" data-view="groups"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>群组列表</a>
-        <a class="nav-item" data-view="users"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>用户管理</a>
-        <a class="nav-item" data-view="messages"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>消息记录</a>
-        <a class="nav-item" data-view="memory"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 0-7 7c0 2.38 1.19 4.47 3 5.74V17a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-2.26c1.81-1.27 3-3.36 3-5.74a7 7 0 0 0-7-7z"/><path d="M9 21h6"/></svg>记忆管理</a>
-        <a class="nav-item" data-view="commands"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="m7 11 2-2-2-2"/><path d="M11 13h4"/></svg>命令列表</a>
-        <a class="nav-item" data-view="tools"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>LLM 工具</a>
-        <a class="nav-item" data-view="database"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>数据库</a>
-
-        <div class="nav-group-label">配置</div>
-        <a class="nav-item" data-view="config"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>主配置</a>
-        <a class="nav-item" data-view="supplier"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9z"/></svg>模型供应商</a>
-        <a class="nav-item" data-view="mcp"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>MCP 配置</a>
-        <a class="nav-item" data-view="personas"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" x2="9.01" y1="9" y2="9"/><line x1="15" x2="15.01" y1="9" y2="9"/></svg>人设管理</a>
-
-        <div class="nav-group-label">操作</div>
-        <a class="nav-item" data-view="api-call"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4z"/><path d="M22 2 11 13"/></svg>调用接口</a>
-      </nav>
+      <nav id="nav" class="sidebar-nav"></nav>
       <div class="sidebar-footer">
-        <span class="bot-status"><span class="dot green"></span>ATRI</span>
-        <span class="small muted">Console</span>
+        <span class="bot-status"><span class="atri-dot green"></span>ATRI</span>
+        <span class="sidebar-footer-tag">Console</span>
       </div>
     </aside>
 
     <div class="main-col">
       <header class="topbar">
-        <button class="icon-btn" id="btn-sidebar-toggle" title="收起/展开侧栏">
+        <button id="btn-sidebar-toggle" class="icon-btn" type="button" title="收起/展开侧栏" aria-label="收起/展开侧栏">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/></svg>
         </button>
-        <h1 id="view-title">仪表盘</h1>
-        <button class="icon-btn" id="btn-theme" title="切换浅色/暗色主题">
+        <h1 id="page-title" class="page-title">概览</h1>
+        <span id="stream-status" class="stream-status"></span>
+        <a href="/api/v1/docs" target="_blank" rel="noopener noreferrer" class="topbar-link" title="OpenAPI 文档">API</a>
+        <button id="theme-toggle" class="icon-btn" type="button" title="切换浅色/暗色主题" aria-label="切换浅色/暗色主题">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
         </button>
-        <div class="menu-wrap" id="system-menu-wrap">
-          <button class="icon-btn" id="btn-system" title="系统操作">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
-          </button>
-        </div>
+        <button id="logout" class="icon-btn" type="button" title="退出登录" aria-label="退出登录">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
       </header>
-
-      <main class="view-scroll" id="view-scroll"></main>
+      <main id="content" class="content"></main>
     </div>
 
     <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
   </div>
-
-  <div id="modal-root"></div>
-
-  <script type="module" src="/admin/static/js/main.js"></script>
 </body>
 </html>

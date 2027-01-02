@@ -1,0 +1,68 @@
+* { box-sizing: border-box; }
+body { margin: 0; font: var(--font); background: var(--bg); color: var(--text); }
+
+.docs-top {
+  position: sticky; top: 0; z-index: 10;
+  display: flex; align-items: center; gap: 12px;
+  padding: 10px 20px; background: var(--surface); border-bottom: 1px solid var(--border);
+}
+.docs-top input {
+  width: 280px; padding: 6px 10px; border-radius: var(--radius);
+  border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit;
+}
+.docs-top .spacer { flex: 1; }
+.docs-link { color: var(--primary); text-decoration: none; font-size: 13px; }
+.docs-badge {
+  padding: 2px 8px; border-radius: 999px; font-size: 12px;
+  background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+}
+
+.docs-main { max-width: 1040px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 18px; }
+.docs-auth-box {
+  max-width: 420px; margin: 48px auto; padding: 20px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  display: flex; flex-direction: column; gap: 12px;
+}
+.docs-desc { color: var(--muted); font-size: 13px; line-height: 1.6; margin: 0; }
+.docs-group { display: flex; flex-direction: column; gap: 8px; }
+.docs-group-head { margin: 8px 0 2px; font-size: 15px; font-weight: 600; display: flex; align-items: baseline; gap: 8px; }
+.docs-group-sub { font-size: 12px; font-weight: 400; color: var(--muted); }
+
+.docs-op {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden;
+}
+.docs-op-bar {
+  width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 12px;
+  border: none; background: transparent; color: var(--text); cursor: pointer; text-align: left; font: inherit;
+}
+.docs-op-bar:hover { background: var(--surface-2); }
+.docs-method {
+  min-width: 62px; text-align: center; padding: 2px 8px; border-radius: 4px;
+  font: var(--font-mono); font-weight: 700; text-transform: uppercase;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.docs-method[data-m="get"] { color: var(--primary); }
+.docs-method[data-m="post"] { color: var(--success); }
+.docs-method[data-m="put"], .docs-method[data-m="patch"] { color: var(--warning); }
+.docs-method[data-m="delete"] { color: var(--danger); }
+.docs-path { font: var(--font-mono); font-weight: 600; }
+.docs-summary { color: var(--muted); font-size: 12px; margin-left: auto; }
+
+.docs-op-body {
+  padding: 12px 14px; border-top: 1px solid var(--border); background: var(--bg);
+  display: flex; flex-direction: column; gap: 10px; font-size: 13px;
+}
+.docs-pre {
+  margin: 0; padding: 10px; border-radius: var(--radius);
+  background: var(--surface); border: 1px solid var(--border);
+  font: var(--font-mono); white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto;
+}
+.docs-try-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.docs-try-row input, .docs-try-row textarea {
+  width: 100%; padding: 7px 9px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); color: var(--text); font: var(--font-mono);
+}
+.docs-btn {
+  padding: 5px 12px; border-radius: var(--radius); border: 1px solid var(--primary);
+  background: var(--primary); color: var(--primary-text); cursor: pointer; font: inherit;
+}

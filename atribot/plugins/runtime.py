@@ -101,14 +101,14 @@ class PluginRuntime:
         for handler in self._listener_handlers:
             try:
                 self._event_bus.remove_listener(handler)
-            except (ValueError, Exception):
+            except Exception:
                 self.log.debug("注销处理器时出错（可能已移除）: %s", handler)
         self._listener_handlers.clear()
 
         for mw in self._middleware_instances:
             try:
                 await self._pipeline.remove_middleware(mw.name)
-            except (ValueError, Exception):
+            except Exception:
                 self.log.debug("移除中间件时出错（可能已移除）: %s", mw.name)
         self._middleware_instances.clear()
 

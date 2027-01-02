@@ -40,9 +40,6 @@ class EmojiLikePlugin(Plugin):
     _TEA_EMOJI_ID_1 = 171 #茶
     _TEA_EMOJI_ID_2 = 49 #抱抱
 
-    def __init__(self) -> None:
-        super().__init__()
-
     @Plugin.on_notice(rule=EmojiLikeNoticeRule(), priority=0)
     async def on_emoji_like(self, event: NoticeEnvelope) -> None:
         """镜像回贴同样的表情"""

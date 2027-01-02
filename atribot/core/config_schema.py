@@ -283,6 +283,8 @@ class WebPanelConfig:
     """是否硬性拒绝弱主令牌登录"""
     db_console_readonly: bool = False
     """SQL 控制台是否只允许查询语句"""
+    extensions: Dict[str, Dict[str, Any]] = field(default_factory=FreeForm)
+    """面板扩展状态与设置：``{ext_id: {"enabled": bool, "settings": {...}}}``"""
 
 
 @dataclass(slots=True)

@@ -29,7 +29,7 @@ class PluginManager(ServiceBase):
         try:
             pm = container.get_by_type(PlatformManager)
             event_bus = pm.event_bus
-        except (ValueError, Exception) as exc:
+        except Exception as exc:
             self._log.warning(
                 "未找到 PlatformManager 实例 (%s)，无法启动插件管理器",
                 exc,

@@ -124,14 +124,7 @@ class KeywordResponder:
         content_list = selected_config[1]
 
         response_type = ResponseType(response_type_str)
-
-        if response_type == ResponseType.MIXTURE:
-            return response_type, random.choice(content_list)
-        else:
-            if len(content_list) == 1:
-                return response_type, content_list[0]
-            else:
-                return response_type, random.choice(content_list)
+        return response_type, random.choice(content_list)
 
     def add_alike_config(self, keyword: str, config: List[List]) -> None:
         """添加完全匹配配置"""

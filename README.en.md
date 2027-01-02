@@ -114,10 +114,11 @@ Trigger commands in groups by mentioning the bot followed by `/` (e.g., `@atri-b
 
 ### 🖥️ Web Admin Panel
 
-Runs as a managed in-process FastAPI background task (route prefix `/admin/`, isolated so panel errors never affect bot availability):
+Runs as a managed in-process FastAPI background task (root path `/`, with `/admin/` redirecting to `/`, isolated so panel errors never affect bot availability):
 
 - **Visual Operations & Hot-Reload**: Online editor for `config.json`, suppliers, and MCP servers (with automatic `.bak` backups, rollback, and **zero-restart hot-reload** for models, whitelists, tool presets, keywords, and token budgets), DB inspector & SQL console, memory browser, persona switcher, live log stream, and an **interactive browser WebSocket sandbox terminal** — mobile-friendly out of the box.
 - **Multi-Session Web Chat**: Chat with the bot directly in your browser with multi-session management, live streaming reasoning/tool traces, file uploads, and a dedicated `webui` tool preset.
+- **Hot-Pluggable Extensions + OpenAPI**: All built-in modules (`dashboard` / `chat` / `config` / `memory` / ...) load with the exact same extension structure as third-party extensions; a single WebSocket endpoint `/api/v1/stream` multiplexes real-time topics; authenticated OpenAPI docs (`/api/v1/docs`) and an in-repo component gallery (`#/ui-gallery`) are built in.
 - **Session Auth & Brute-Force Lockout**: Master token exchanges for a fixed-TTL in-memory session token at login (default 4h, revoked immediately on logout or token rotation); 3 consecutive failed logins trigger a global exponential lockout (10m doubling up to 24h).
 
 ### 🛠️ Other Practical Features
@@ -149,7 +150,7 @@ docker build -t atri-sandbox:latest -f atribot/LLMchat/sandbox/Dockerfile .
 
 # 3. Start PostgreSQL (with pgvector + pgroonga) and ATRI-bot
 docker compose up -d --build
-# Web Admin Panel (bound to 127.0.0.1 by default): http://localhost:5308/admin/
+# Web Admin Panel (bound to 127.0.0.1 by default): http://localhost:5308/
 ```
 
 **Option B: Local `uv` Execution (Great for dev/debugging; pair with `docker compose up -d db`)**
@@ -175,7 +176,7 @@ Detailed frontend setup, database initialization, Docker environment tables, cro
 | 🤖 **[Official QQ Bot Adapter (`qqbot`) (CN)](./atribot/docs/qqbot-adapter.md)** | Direct QQ Open Platform API v2 gateway setup without third-party clients, OpenID mapping, and platform capability notes |
 | 🐳 **[Sandbox Dockerfile Tutorial (CN)](./atribot/docs/沙盒Dockerfile教程.md)** | Building `atri-sandbox`, preinstalled scientific packages, custom image extensions, and FAQ |
 | 🔧 **[Authoring LLM Tools (CN)](./atribot/LLMchat/tools/README.md)** | Local Function Calling directory conventions, `message_data` injection, sandbox tool specs, and live reloading |
-| 🌐 **[Web Admin Panel API Docs (CN)](./atribot/web_panel/API.md)** | Admin panel HTTP / WebSocket endpoints, session authentication flow, and standalone `dev_server` mocking |
+| 🌐 **[Web Admin Panel API & Extension Guide (CN)](./atribot/web_panel/docs/api.md)** | Open HTTP / WebSocket protocol, authentication flow, curl examples, and extension authoring guide ([extension_guide.md](./atribot/web_panel/docs/extension_guide.md)) |
 
 ---
 ## 📂 Project Structure
@@ -266,13 +267,15 @@ ATRI-main/
 │  │  ├─group_manager/          # Group management + AC-Automaton keyword replies + join approval
 │  │  └─poke_reaction/          # Poke feedback
 │  ├─log/                       # Runtime logs (daily rotation, 7 days)
-│  └─web_panel/                 # 🖥️ Web admin panel
-│     ├─panel_router.py         # Panel routing & static assets
-│     ├─deps.py / session_store.py # Session token auth, lockout & shared dependencies
-│     ├─dev_server.py / API.md  # Dev server (mock env) & API docs
-│     ├─routes/                 # 12+ route modules (chat / config / sandbox / terminal / memory / ...)
-│     ├─templates/              # Page templates
-│     └─static/                 # Frontend assets (JS / CSS)
+│  └─web_panel/                 # 🖥️ Web admin panel (hot-pluggable extension architecture)
+│     ├─app.py / server.py      # FastAPI app factory & uvicorn lifecycle
+│     ├─core/                   # Unified response/errors, session auth, lockout, single WS stream, redaction, OpenAPI
+│     ├─extensions/             # PanelExtension loader/registry/dispatcher/assets/plugin bridge
+│     ├─builtin/                # Built-in extensions (dashboard / chat / config / memory / tools / ...)
+│     ├─services/               # FastAPI-free shared business layer (e.g. chat_service)
+│     ├─docs/                   # api.md (usage) & extension_guide.md (extension authoring)
+│     ├─templates/              # Shell & API docs templates
+│     └─static/{shell,sdk}/     # Frontend shell, SDK (api/router/stream) & <atri-*> component library
 ├─docker/                       # 🐳 Docker resources
 │  ├─db/                        # Database init scripts (info.sql) & images
 │  └─python/                    # Container image & runtime config bootstrap
@@ -327,7 +330,7 @@ Group chats are handled by `GroupChat` and private chats by `PrivateChat`. Comma
 | `TimeTriggerSupervisor` | Task scheduler supporting one-shot delays, fixed intervals, and Cron expressions |
 | `MediaProcessor` & `MessageSender` | Multimodal-to-text recognition cache and AI output formatter (LaTeX/stickers → CQ images with plain-text fallback) |
 | `PermissionsManagement` | 4-tier authorization (0 Blacklist → 1 User → 2 Admin → 3 Root) |
-| `web_panel/` Web Admin Panel | Managed in-process FastAPI server (`127.0.0.1`, `/admin/`) for hot config editing, streaming Web chat, and WebSocket sandbox terminal |
+| `web_panel/` Web Admin Panel | Managed in-process FastAPI server (`127.0.0.1`, root path `/`) with hot-pluggable extensions for hot config editing, streaming Web chat, sandbox terminal, and authenticated OpenAPI docs |
 
 ---
 

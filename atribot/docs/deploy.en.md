@@ -238,10 +238,11 @@ The repository ships a ready-to-run `docker-compose.yml` orchestrating two servi
 
 Open in your browser:
 ```text
-http://localhost:5308/admin/
+http://localhost:5308/
 ```
 - **Master Token Precedence**: `web_panel.access_token` in `assets/config.json` > `ATRI_PANEL_TOKEN` in `.env` (never falls back to platform tokens; returns `503` across all endpoints if unconfigured). Remove `access_token` from `config.json` if you want `.env` to take control.
 - **Session Tokens & Lockout**: Logging in exchanges the master token for an in-memory session token (fixed 4-hour lifetime by default, configurable 1–24h via `web_panel.session_ttl_hours`; logging out or rotating the master token revokes all sessions immediately). Three consecutive failed attempts trigger a **global exponential lockout** (starting at 10 minutes, doubling up to 24 hours; rejects even valid credentials with `429` while locked).
+- **Open API & Docs**: `http://localhost:5308/api/v1/docs` (requires login; dynamically aggregates the core app plus all loaded extension routes). See [api.md](../../atribot/web_panel/docs/api.md), [extension_guide.md](../../atribot/web_panel/docs/extension_guide.md) and [SECURITY.md](../../atribot/web_panel/SECURITY.md) for details.
 
 ### 5.4 Protocol Backend & Path Mapping
 
