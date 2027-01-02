@@ -1,15 +1,12 @@
 """M6.5–M6.8 面板扩展加载器：扫描发现、导入校验、生命周期执行、排空卸载与热重载"""
-
-from __future__ import annotations
-
-from dataclasses import dataclass
 import importlib
 import importlib.util
 import inspect
 import logging
-from pathlib import Path
 import sys
 import types
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Union
 
 from .context import ExtensionContext, ExtensionSettings

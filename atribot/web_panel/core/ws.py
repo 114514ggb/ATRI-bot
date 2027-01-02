@@ -7,9 +7,6 @@
 客户端 → 服务端：``{"op": "subscribe" | "unsubscribe", "topic": "..."}``、``{"op": "pong"}``
 服务端 → 客户端：``ready`` / ``subscribed`` / ``unsubscribed`` / ``snapshot`` / ``event`` / ``ping`` / ``error``
 """
-
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import json

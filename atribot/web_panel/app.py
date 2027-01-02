@@ -1,9 +1,6 @@
 """ATRI Web 管理面板应用工厂"""
-
-from __future__ import annotations
-
-from contextlib import asynccontextmanager
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator, List, Optional
 

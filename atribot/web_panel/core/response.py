@@ -1,7 +1,4 @@
 """统一响应格式：成功 ``{"data", "meta"}``，失败见 errors.py"""
-
-from __future__ import annotations
-
 from contextvars import ContextVar
 from typing import Any, Generic, List, Optional, TypeVar
 

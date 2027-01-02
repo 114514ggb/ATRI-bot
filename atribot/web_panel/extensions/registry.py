@@ -1,11 +1,8 @@
 """M6.2 面板扩展注册表：保存扩展状态、子应用引用与在途请求计数"""
-
-from __future__ import annotations
-
 import asyncio
+import hashlib
 from dataclasses import dataclass, field
 from enum import Enum
-import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 

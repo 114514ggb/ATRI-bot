@@ -9,9 +9,6 @@
 - ``GET  /extensions/{ext_id}/settings``— 获取扩展设置 JSON Schema 与当前值
 - ``PUT  /extensions/{ext_id}/settings``— 校验、应用并持久化扩展设置
 """
-
-from __future__ import annotations
-
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, Request

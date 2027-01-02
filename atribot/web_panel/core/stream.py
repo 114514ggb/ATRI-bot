@@ -1,7 +1,4 @@
 """主题订阅中心：所有 WebSocket 连接共用，服务端用 ``publish(topic, data)`` 推送"""
-
-from __future__ import annotations
-
 import asyncio
 import re
 from typing import Any, Callable, Dict, List, Optional, Set

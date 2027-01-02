@@ -1,7 +1,4 @@
 """登录 / 注销 / 当前会话"""
-
-from __future__ import annotations
-
 import asyncio
 import logging
 

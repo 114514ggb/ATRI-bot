@@ -3,9 +3,6 @@
 所有路由默认需要会话密钥；只有用 :func:`public` 标记的端点放行。
 鉴权做成应用级全局依赖，新加的路由不会因为忘记加依赖而裸奔。
 """
-
-from __future__ import annotations
-
 import hashlib
 import hmac
 import os

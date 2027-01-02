@@ -7,7 +7,6 @@ from uuid import UUID
 
 import aiohttp
 import pytest
-from fastapi import HTTPException
 from yarl import URL
 
 from atribot.common_utils.api_identity import session_uuid_for_user

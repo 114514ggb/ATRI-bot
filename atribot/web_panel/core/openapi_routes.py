@@ -6,9 +6,6 @@
 - ``GET /api/v1/docs``：提供纯同源、完全符合严格 CSP（``script-src 'self'``，无内联脚本、无外链 CDN）的交互式 API 文档页面；
   已登录面板时直接复用前端 ``auth`` 持久化的会话密钥，未登录时支持在页面内输入口令登录并调试请求。
 """
-
-from __future__ import annotations
-
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List

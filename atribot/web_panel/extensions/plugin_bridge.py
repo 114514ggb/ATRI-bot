@@ -4,9 +4,6 @@
 ``PluginLoader`` 加载 / 卸载 / 重载带 ``panel = PanelExtension(...)`` 属性的插件时，
 通过本模块的钩子自动在所有活跃面板实例中同步注册或移除该面板扩展。
 """
-
-from __future__ import annotations
-
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List
 

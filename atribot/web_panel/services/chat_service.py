@@ -10,19 +10,16 @@
 - 后台任务衔接：模块级 ``registry``、``ChatSession``、``start_turn``、``start_background_notification_turn``
   与 ``BackgroundTaskCoordinator`` 保持完整接口兼容。
 """
-
-from __future__ import annotations
-
 import asyncio
-from copy import deepcopy
-from datetime import datetime
 import json
 import logging
 import mimetypes
-from pathlib import Path
 import re
 import secrets
 import time
+from copy import deepcopy
+from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Union
 

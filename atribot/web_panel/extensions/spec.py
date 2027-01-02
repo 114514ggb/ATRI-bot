@@ -1,10 +1,7 @@
 """M6.1 面板扩展 Manifest 定义（PanelExtension / NavItem / api_version）"""
-
-from __future__ import annotations
-
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-import re
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Type, Union
 
 from fastapi import APIRouter

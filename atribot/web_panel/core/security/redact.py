@@ -1,7 +1,4 @@
 """日志脱敏：屏蔽口令、会话密钥与 Authorization 头"""
-
-from __future__ import annotations
-
 import logging
 import re
 

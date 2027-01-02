@@ -3,9 +3,6 @@
 连续失败达到阈值后锁定 ``base × 2^(n-threshold)`` 秒（封顶 ``max_lock``）；
 锁定期内一律拒绝（正确口令也不例外）且不计数；登录成功两层都清零。
 """
-
-from __future__ import annotations
-
 import threading
 import time
 from dataclasses import dataclass

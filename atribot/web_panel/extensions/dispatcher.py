@@ -4,10 +4,7 @@ FastAPI 本身不支持安全移除已注册路由，因此主应用只暴露一
 将请求按 ``ext_id`` 转发给注册表中的独立子应用。
 注册表替换引用即可完成热重载，卸载排空期（``draining``）自动返回 503。
 """
-
-from __future__ import annotations
-
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from starlette.types import Receive, Scope, Send
@@ -16,9 +13,6 @@ from ..core.deps import PanelState, require_session
 from ..core.errors import error_response, install_error_handlers
 from .context import ExtensionContext
 from .registry import ExtensionRecord, ExtensionStatus
-
-if TYPE_CHECKING:
-    pass
 
 
 def get_ext_context(request: Request) -> ExtensionContext:

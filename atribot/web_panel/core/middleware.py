@@ -1,7 +1,4 @@
 """面板 HTTP 中间件：request_id 与安全头（纯 ASGI 实现，流式响应也适用）"""
-
-from __future__ import annotations
-
 import re
 import uuid
 

@@ -4,18 +4,15 @@
     uv run python -m atribot.web_panel.dev
     # 打开 http://127.0.0.1:5125/ ，访问口令: dev-token（可用 ATRI_PANEL_TOKEN 覆盖）
 """
-
-from __future__ import annotations
-
 import argparse
 import asyncio
-from contextlib import asynccontextmanager
 import logging
 import os
+from contextlib import asynccontextmanager
 from typing import AsyncIterator, Optional
 
-from fastapi import FastAPI
 import uvicorn
+from fastapi import FastAPI
 
 from .app import create_app
 from .core.deps import PanelState

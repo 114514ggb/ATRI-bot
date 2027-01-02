@@ -1,7 +1,4 @@
 """ATRI Web 管理面板端到端测试（核心协议、鉴权、WS 流、热插拔扩展、内置扩展与 OpenAPI）"""
-
-from __future__ import annotations
-
 import logging
 
 import pytest
@@ -555,6 +552,7 @@ def test_m6_1_manifest_spec_validation(tmp_path) -> None:
 
 def test_m6_2_registry_crud_and_inflight_draining() -> None:
     import asyncio
+
     from atribot.web_panel.extensions import (
         ExtensionOrigin,
         ExtensionRecord,
@@ -612,6 +610,7 @@ def test_m6_2_registry_crud_and_inflight_draining() -> None:
 
 def test_m6_3_dispatcher_routes_auth_swap_and_draining(state: PanelState) -> None:
     from fastapi import Depends
+
     from atribot.web_panel.core.deps import public
     from atribot.web_panel.extensions import (
         ExtensionContext,
@@ -738,8 +737,8 @@ def test_m6_4_extension_static_assets_and_traversal_guard(tmp_path, state: Panel
 
 
 def test_m6_5_6_7_8_loader_isolation_ctx_tasks_and_hot_reload(tmp_path, state: PanelState) -> None:
-    import asyncio
     import sys
+
     from atribot.web_panel.extensions import ExtensionLoader, ExtensionStatus
 
     builtin_dir = tmp_path / "builtin"
@@ -871,6 +870,7 @@ def test_m6_5_6_7_8_loader_isolation_ctx_tasks_and_hot_reload(tmp_path, state: P
 
 def test_m6_9_enabled_persistence_and_third_party_default_disabled(tmp_path) -> None:
     import json
+
     from atribot.web_panel.extensions import (
         ConfigExtensionStateBackend,
         ExtensionLoader,
@@ -1107,6 +1107,7 @@ def test_m6_10_11_extensions_manifest_and_admin_endpoints_and_ws_events(tmp_path
 
 def test_m6_14_plugin_manager_panel_bridge(tmp_path) -> None:
     import logging
+
     from atribot.core.event_bus.bus import EventBus
     from atribot.core.pipeline.pipeline import Pipeline
     from atribot.core.platform.message_queue import MessageQueue
@@ -1206,7 +1207,7 @@ def test_m6_14_plugin_manager_panel_bridge(tmp_path) -> None:
 
 def test_m6_15_16_template_copy_and_builtin_extensions_page(tmp_path) -> None:
     import shutil
-    from pathlib import Path
+
     from atribot.web_panel.app import PACKAGE_DIR
     from atribot.web_panel.extensions import (
         ExtensionLoader,
@@ -1288,6 +1289,7 @@ def _make_builtin_panel() -> tuple[PanelState, TestClient, dict]:
 
 def test_m7_builtin_manifest_and_dashboard(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
+
     from atribot.web_panel.builtin.dashboard import service as dash_svc
 
     class FakeDB:
@@ -1370,6 +1372,7 @@ def test_m7_builtin_manifest_and_dashboard(monkeypatch: pytest.MonkeyPatch) -> N
 def test_m7_2_personas_crud_and_path_safety(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     import json
     from types import SimpleNamespace
+
     from atribot.web_panel.builtin.personas import service as persona_svc
 
     persona_dir = tmp_path / "personas"
@@ -1440,6 +1443,7 @@ def test_m7_2_personas_crud_and_path_safety(tmp_path, monkeypatch: pytest.Monkey
 
 def test_m7_3_memory_cursor_crud_and_consolidate_job(monkeypatch: pytest.MonkeyPatch) -> None:
     import time
+
     from atribot.web_panel.builtin.memory import service as mem_svc
 
     rows_store = [
@@ -1569,6 +1573,7 @@ def test_m7_3_memory_cursor_crud_and_consolidate_job(monkeypatch: pytest.MonkeyP
 
 def test_m7_4_data_cursor_pages_and_commands(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
+
     from atribot.core.command.command_parsing import Command
     from atribot.web_panel.builtin.data import service as data_svc
 
@@ -1755,6 +1760,7 @@ def test_m7_6_7_8_config_supplier_mcp_crud_mask_and_rollback(
 ) -> None:
     import json
     from types import SimpleNamespace
+
     from atribot.web_panel.core import config_io
 
     cfg_path = tmp_path / "config.json"
@@ -1895,6 +1901,7 @@ def test_m7_9_10_11_12_14_tools_database_terminal_system(
 ) -> None:
     import json
     from types import SimpleNamespace
+
     from atribot.LLMchat.MCP.tool_model import LocalTool
     from atribot.web_panel.builtin.database import service as db_svc
     from atribot.web_panel.builtin.system import service as sys_svc
@@ -2024,6 +2031,7 @@ def test_m7_13a_chat_sessions_crud_and_static_entry(
 ) -> None:
     import json
     from types import SimpleNamespace
+
     from atribot.web_panel.core import config_io
     from atribot.web_panel.services import chat_service
 
@@ -2158,6 +2166,7 @@ def test_m7_13b_chat_stream_topic_edit_and_stop(
 ) -> None:
     import asyncio
     from types import SimpleNamespace
+
     from atribot.web_panel.services import chat_service
 
     monkeypatch.setattr(chat_service.registry, "sessions", {})

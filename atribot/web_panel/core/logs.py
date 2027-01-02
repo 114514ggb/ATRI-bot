@@ -1,7 +1,4 @@
 """日志主题：把根日志器的记录推到 ``logs`` 主题，订阅时先给最近的历史"""
-
-from __future__ import annotations
-
 import logging
 import threading
 from collections import deque

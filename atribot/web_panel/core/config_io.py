@@ -1,12 +1,9 @@
 """共享配置文件读写、密钥打码与还原（供 config / supplier / mcp / tools 等内置扩展共用）"""
-
-from __future__ import annotations
-
-from copy import deepcopy
 import json
 import logging
-from pathlib import Path
 import shutil
+from copy import deepcopy
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from atribot.core.service_container import container

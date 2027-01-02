@@ -1,7 +1,4 @@
 """Web 管理面板的 uvicorn 启停（由 BotFramework 调用）"""
-
-from __future__ import annotations
-
 import contextlib
 import ipaddress
 import logging

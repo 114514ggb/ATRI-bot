@@ -1,7 +1,4 @@
 """错误体系：所有失败都返回 ``{"error": {"code", "message", "details"?}, "meta"}``"""
-
-from __future__ import annotations
-
 import logging
 from typing import Any, Dict, Optional
 

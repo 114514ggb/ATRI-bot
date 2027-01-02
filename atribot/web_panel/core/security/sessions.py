@@ -1,7 +1,4 @@
 """会话密钥存储（内存态）：表内只存 SHA-256 摘要，重启即全部失效"""
-
-from __future__ import annotations
-
 import hashlib
 import secrets
 import threading

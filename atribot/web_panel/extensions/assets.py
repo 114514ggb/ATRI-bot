@@ -9,9 +9,6 @@
     以及扩展显式声明在 ``public_dirs`` 下的公开资源允许免 Bearer 访问；
   - 其他静态数据文件（如 ``.json``、模板、配置快照等）默认要求有效 ``Authorization: Bearer <会话密钥>``。
 """
-
-from __future__ import annotations
-
 import mimetypes
 from pathlib import Path
 from typing import Iterable, Optional

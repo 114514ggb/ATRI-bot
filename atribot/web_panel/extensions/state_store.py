@@ -8,14 +8,11 @@
   写回 ``config.json`` 的 ``web_panel.extensions.<id>`` 并同步内存态；
   独立测试/无容器环境下自动使用内存态存储。
 """
-
-from __future__ import annotations
-
-from copy import deepcopy
 import json
 import logging
-from pathlib import Path
 import threading
+from copy import deepcopy
+from pathlib import Path
 from typing import Any, Dict, Optional, Protocol
 
 from .registry import ExtensionOrigin

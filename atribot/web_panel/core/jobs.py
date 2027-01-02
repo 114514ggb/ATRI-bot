@@ -1,7 +1,4 @@
 """后台任务（job）：长操作 ``POST`` 返回 202 + job_id，``GET /jobs/{id}`` 查询，进度推到 ``jobs`` 主题"""
-
-from __future__ import annotations
-
 import asyncio
 import logging
 import secrets

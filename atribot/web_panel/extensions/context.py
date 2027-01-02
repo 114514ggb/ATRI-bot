@@ -1,10 +1,7 @@
 """M6.6 扩展运行时上下文（ctx.log / ctx.create_task / ctx.settings / ctx.publish）"""
-
-from __future__ import annotations
-
 import asyncio
-from copy import deepcopy
 import logging
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Coroutine, Dict, Optional, Set, TypeVar
 
 from pydantic import BaseModel
