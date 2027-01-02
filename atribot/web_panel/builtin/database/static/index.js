@@ -114,6 +114,13 @@ export default {
       }
     });
 
+    const sampleTable = (tableName) => {
+      const q = `SELECT * FROM "${tableName}" LIMIT 50;`;
+      sqlEditor.value = q;
+      tabs.value = 'console';
+      runQuery(q);
+    };
+
     const renderTableSchema = (name, detail) => {
       const colTable = el('atri-table', {
         attrs: { 'row-key': 'column_name', 'client-pager': '', 'page-size': '50', 'empty-text': '暂无字段' },
@@ -129,14 +136,7 @@ export default {
       const previewBtn = el('atri-button', {
         textContent: '在控制台查询前 50 行',
         attrs: { size: 'sm', variant: 'primary' },
-        on: {
-          click: () => {
-            const q = `SELECT * FROM "${name}" LIMIT 50;`;
-            sqlEditor.value = q;
-            tabs.value = 'console';
-            runQuery(q);
-          },
-        },
+        on: { click: () => sampleTable(name) },
       });
 
       const idxItems = (detail?.indexes || []).map((idx) =>
@@ -230,10 +230,7 @@ export default {
                 on: {
                   click: (ev) => {
                     ev.stopPropagation();
-                    const q = `SELECT * FROM "${t.table_name}" LIMIT 50;`;
-                    sqlEditor.value = q;
-                    tabs.value = 'console';
-                    runQuery(q);
+                    sampleTable(t.table_name);
                   },
                 },
               }),

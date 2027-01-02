@@ -1,5 +1,5 @@
 // 仪表盘视图：骨架屏 + 7 张数字滚动统计卡 + 双栏布局（垂直 Token 柱状图 + 运行状态卡片）
-import { ui } from '/static/sdk/index.js';
+import { ensureExtStylesheet, ui } from '/static/sdk/index.js';
 
 const { el, toast } = ui;
 
@@ -22,17 +22,6 @@ const STAT_ICONS = {
   coins: '<circle cx="8" cy="8" r="6"/><path d="M18.09 10.37A6 6 0 1 1 10.34 18"/><path d="M7 6h1v4"/><path d="m16.71 13.88.7.71-2.82 2.82"/>',
   clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
 };
-
-function ensureStylesheet(ctx) {
-  const id = 'atri-ext-dashboard-style';
-  if (document.getElementById(id)) return;
-  const ver = encodeURIComponent(ctx.assetVersion || ctx.version || '1.0.0');
-  const link = document.createElement('link');
-  link.id = id;
-  link.rel = 'stylesheet';
-  link.href = `/static/ext/dashboard/${ver}/style.css`;
-  document.head.append(link);
-}
 
 function makeIcon(name) {
   const span = document.createElement('span');
@@ -98,7 +87,7 @@ function buildSkeleton() {
 
 export default {
   async mount(container, ctx) {
-    ensureStylesheet(ctx);
+    ensureExtStylesheet('dashboard', ctx);
 
     let timer = null;
     let tokenDays = 7;

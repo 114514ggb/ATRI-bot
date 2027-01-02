@@ -1,21 +1,10 @@
 // M7.9b 函数工具页：工具清单 + 测试调用 + 工具预设（常驻 / 发现 / MCP 引用）可视化编辑器
-import { ui } from '/static/sdk/index.js';
+import { ensureExtStylesheet, ui } from '/static/sdk/index.js';
 
 const { el, toast, confirm, prompt, deepClone } = ui;
 
 const TOOL_SEARCH_NAME = 'tool_search';
 const MCP_SERVER_KEY_PREFIX = '__mcp_server__:';
-
-function ensureStylesheet(ctx) {
-  const id = 'atri-ext-tools-style';
-  if (document.getElementById(id)) return;
-  const ver = encodeURIComponent(ctx?.assetVersion || ctx?.version || '1.0.0');
-  const link = document.createElement('link');
-  link.id = id;
-  link.rel = 'stylesheet';
-  link.href = `/static/ext/tools/${ver}/style.css`;
-  document.head.append(link);
-}
 
 function normalizePresetEntry(raw) {
   // 返回 { unlimited: bool, defaultTools: string[], defaultMcp: string[], deferredTools: string[], deferredMcp: string[], listOnly: bool }
@@ -307,14 +296,13 @@ function scopeLabel(scope) {
 }
 
 function scopeBadge(scope) {
-  if (scope === 'group') return el('span', { className: 'ft-badge is-group', textContent: '仅群聊' });
-  if (scope === 'private') return el('span', { className: 'ft-badge is-private', textContent: '仅私聊' });
-  return el('span', { className: 'ft-badge is-scope', textContent: '通用' });
+  const cls = scope === 'group' ? 'is-group' : scope === 'private' ? 'is-private' : 'is-scope';
+  return el('span', { className: `ft-badge ${cls}`, textContent: scopeLabel(scope) });
 }
 
 export default {
   async mount(container, ctx) {
-    ensureStylesheet(ctx);
+    ensureExtStylesheet('tools', ctx);
     let allTools = [];
     let runtimeAvailable = false;
     let searchKw = '';

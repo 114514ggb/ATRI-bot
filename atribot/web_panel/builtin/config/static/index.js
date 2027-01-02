@@ -1,19 +1,8 @@
 // 系统配置页：按分节使用 atri-form / 专用结构化编辑器渲染配置，支持保存热重载与 .bak 回滚
 // 平台连接、模型选择、对话与上下文等均使用结构化可视化控件，不再要求用户直接编辑 JSON。
-import { api, ui } from '/static/sdk/index.js';
+import { api, ensureExtStylesheet, ui } from '/static/sdk/index.js';
 
 const { el, toast, confirm, prompt, deepClone, getPath, setPath } = ui;
-
-function ensureStylesheet(ctx) {
-  const id = 'atri-ext-config-style';
-  if (document.getElementById(id)) return;
-  const ver = encodeURIComponent(ctx?.assetVersion || ctx?.version || '1.0.0');
-  const link = document.createElement('link');
-  link.id = id;
-  link.rel = 'stylesheet';
-  link.href = `/static/ext/config/${ver}/style.css`;
-  document.head.append(link);
-}
 
 const PLATFORM_CONN_OPTIONS = [
   { value: 'WebSocket_client', label: 'WebSocket 客户端（主动连接 NapCat）' },
@@ -134,7 +123,7 @@ function valueForType(type, old) {
 
 export default {
   async mount(container, ctx) {
-    ensureStylesheet(ctx);
+    ensureExtStylesheet('config', ctx);
 
     let sections = [];
     let activeSectionId = '';

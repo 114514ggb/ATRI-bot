@@ -1,5 +1,5 @@
 // M7.4 数据浏览扩展：导出 views 映射四个页面（群聊列表 / 用户与权限 / 消息记录 / 指令列表），全部对接游标分页
-import { ui } from '/static/sdk/index.js';
+import { ensureExtStylesheet, ui } from '/static/sdk/index.js';
 
 const { el, toast, confirm } = ui;
 
@@ -9,13 +9,6 @@ const PERM_LABELS = {
   admin: { text: '管理员 (2)', status: 'loaded' },
   blacklist: { text: '黑名单 (0)', status: 'failed' },
   member: { text: '普通用户 (1)', status: 'disabled' },
-};
-
-const LEVEL_LABELS = {
-  0: '任何人（含黑名单）',
-  1: '所有人',
-  2: '管理员',
-  3: 'Root',
 };
 
 const COMMAND_LEVELS = {
@@ -30,17 +23,6 @@ const PARAM_GROUPS = [
   ['option', '选项'],
   ['flag', '标志'],
 ];
-
-function ensureStylesheet(ctx) {
-  const id = 'atri-ext-data-style';
-  if (document.getElementById(id)) return;
-  const ver = encodeURIComponent(ctx?.assetVersion || ctx?.version || '1.0.0');
-  const link = document.createElement('link');
-  link.id = id;
-  link.rel = 'stylesheet';
-  link.href = `/static/ext/data/${ver}/style.css`;
-  document.head.append(link);
-}
 
 function cmdBadge(text, tone = 'muted', className = '') {
   return el('span', {
@@ -411,7 +393,7 @@ function mountMessages(container, ctx) {
 }
 
 function mountCommands(container, ctx) {
-  ensureStylesheet(ctx);
+  ensureExtStylesheet('data', ctx);
 
   const searchInput = el('atri-input', {
     attrs: { placeholder: '搜索指令名、别名、说明或参数…' },
@@ -421,7 +403,7 @@ function mountCommands(container, ctx) {
     attrs: { placeholder: '全部权限等级' },
     style: 'width:180px;',
   });
-  levelSelect.options = Object.entries(LEVEL_LABELS).map(([value, label]) => ({ value, label }));
+  levelSelect.options = Object.entries(COMMAND_LEVELS).map(([value, { text }]) => ({ value, label: text }));
 
   const queryBtn = el('atri-button', {
     textContent: '查询',

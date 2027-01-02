@@ -1,5 +1,5 @@
 // M7.13d–f AI 聊天前端：多会话管理（M7.13d）、单 WS chat.<id> 订阅 + safe-html 流式渲染（M7.13e）、附件上传/拖拽/粘贴/安全预览（M7.13f）
-import { auth, ui } from '/static/sdk/index.js';
+import { auth, ensureExtStylesheet, ui } from '/static/sdk/index.js';
 
 const { el, toast, confirm, setSafeHtml } = ui;
 
@@ -392,21 +392,6 @@ function renderSafeMarkdownInto(target, raw, options = {}) {
   }
 }
 
-function ensureStylesheet(assetVersion) {
-  const base = `/static/ext/chat/${encodeURIComponent(assetVersion || '1.0.0')}`;
-  const href = `${base}/style.css`;
-  let link = document.querySelector('link[data-atri-chat-style]');
-  if (!link) {
-    link = document.createElement('link');
-    link.rel = 'stylesheet';
-    link.dataset.atriChatStyle = '1';
-    document.head.append(link);
-  }
-  if (link.getAttribute('href') !== href) {
-    link.setAttribute('href', href);
-  }
-}
-
 function ensureKatexStyle() {
   const href = `${KATEX_CDN_BASE}/katex.min.css`;
   let katexLink = document.querySelector('link[data-atri-chat-katex-style]');
@@ -523,7 +508,7 @@ function prettyArgs(args) {
 
 export default {
   async mount(container, ctx) {
-    ensureStylesheet(ctx.assetVersion);
+    ensureExtStylesheet('chat', ctx.assetVersion);
     container.classList.add('atri-content-fullbleed');
     const katexReady = loadKatex();
 

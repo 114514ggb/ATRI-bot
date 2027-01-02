@@ -37,6 +37,32 @@ export function createExtStream(extId) {
   };
 }
 
+/**
+ * 按扩展 ID 与资源版本幂等挂载扩展样式表（热重载后版本变化时自动更新 href）
+ * @param {string} extId
+ * @param {string | { assetVersion?: string, version?: string }} versionOrCtx
+ * @param {string} [file='style.css']
+ */
+export function ensureExtStylesheet(extId, versionOrCtx, file = 'style.css') {
+  const ver = encodeURIComponent(
+    (typeof versionOrCtx === 'string'
+      ? versionOrCtx
+      : versionOrCtx?.assetVersion || versionOrCtx?.version) || '1.0.0',
+  );
+  const id = `atri-ext-${extId}-style`;
+  const href = `/static/ext/${encodeURIComponent(extId)}/${ver}/${file}`;
+  let link = document.getElementById(id);
+  if (!link) {
+    link = document.createElement('link');
+    link.id = id;
+    link.rel = 'stylesheet';
+    document.head.append(link);
+  }
+  if (link.getAttribute('href') !== href) {
+    link.setAttribute('href', href);
+  }
+}
+
 export {
   API_BASE,
   ApiError,
