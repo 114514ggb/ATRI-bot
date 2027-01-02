@@ -1,10 +1,7 @@
 """M7.2 人设管理业务层（列表、读取、保存并备份 .bak、新建、删除、切换默认并热刷新 ChatManager）"""
-
-from __future__ import annotations
-
+import re
 from datetime import datetime
 from pathlib import Path
-import re
 from typing import Any, Dict, List, Optional
 
 from atribot.core.service_container import container

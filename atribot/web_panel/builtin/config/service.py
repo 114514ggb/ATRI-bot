@@ -1,12 +1,9 @@
 """M7.6a 主配置（config.json）读写、校验、回滚、热重载及 ConfigSchema -> JSON Schema 生成器"""
-
-from __future__ import annotations
-
 import ast
-from dataclasses import MISSING, fields, is_dataclass
 import inspect
 import json
 import logging
+from dataclasses import MISSING, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union, get_args, get_origin, get_type_hints
 

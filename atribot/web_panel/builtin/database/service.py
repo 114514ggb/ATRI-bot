@@ -1,17 +1,13 @@
 """M7.12 PostgreSQL 数据库控制台业务层：连接池状态、public 表结构/索引/约束浏览、带超时与只读保护的 SQL 执行与审计日志"""
-
-from __future__ import annotations
-
 import asyncio
-from datetime import date, datetime
-from datetime import time as dt_time
-from decimal import Decimal
 import logging
 import re
 import time
+from datetime import date, datetime
+from datetime import time as dt_time
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from atribot.core.service_container import container
 from atribot.web_panel.core import config_io
 from atribot.web_panel.core.errors import ApiError
 
