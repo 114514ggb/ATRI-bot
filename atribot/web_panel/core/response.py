@@ -30,6 +30,20 @@ def clamp_limit(limit: int, default: int = 50) -> int:
     return min(limit, MAX_PAGE_LIMIT)
 
 
+def extract_query_total(raw_rows: List[Any], cursor_present: bool) -> Optional[int]:
+    """从游标分页查询结果的 ``__total`` 列提取过滤后的总条数；首页无数据时返回 0。"""
+    for row in raw_rows:
+        try:
+            value = row.get("__total")
+        except AttributeError:
+            value = None
+        if value is not None:
+            return int(value)
+    if cursor_present:
+        return None
+    return 0 if not raw_rows else None
+
+
 def build_meta(extra: Optional[dict] = None) -> dict:
     meta = {"request_id": request_id_var.get()}
     if extra:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, WebSocket
 
@@ -23,23 +23,18 @@ async def _safe_send(websocket: WebSocket, payload: Dict[str, Any]) -> None:
         await websocket.send_json(payload)
 
 
-@router.get("/targets")
-async def get_targets() -> dict:
-    return ok(service.list_terminal_targets())
-
-
-@router.websocket("/ws")
-@public
-async def ws_host_terminal(websocket: WebSocket) -> None:
-    state: PanelState = websocket.app.state.panel
-    token = await authenticate(websocket, state)
-    if token is None:
-        return
-
-    session = service.HostTerminalSession()
-    await _safe_send(websocket, await service.build_host_hello(session.cwd))
+async def _run_terminal_ws(
+    websocket: WebSocket,
+    state: PanelState,
+    token: str,
+    session: Any,
+    audit_label: str,
+    *,
+    before_exec: Optional[Callable[[], Optional[str]]] = None,
+    on_complete: Optional[Callable[[Dict[str, Any]], List[Any]]] = None,
+    on_finally: Optional[Callable[[], None]] = None,
+) -> None:
     run_task: Optional[asyncio.Task[Any]] = None
-
     try:
         while True:
             msg = await websocket.receive_json()
@@ -55,13 +50,19 @@ async def ws_host_terminal(websocket: WebSocket) -> None:
                     return
                 client_ip = websocket.client.host if websocket.client else "?"
                 service.log.info(
-                    "终端执行命令（host, %s）：%s",
+                    "终端执行命令（%s, %s）：%s",
+                    audit_label,
                     client_ip,
                     cmd if len(cmd) <= 500 else cmd[:500] + "…",
                 )
                 if session.busy:
                     await _safe_send(websocket, {"type": "output", "data": "[atri] 已有命令在执行，请等待完成或先终止\n"})
                     continue
+                if before_exec is not None:
+                    blocked_msg = before_exec()
+                    if blocked_msg is not None:
+                        await _safe_send(websocket, {"type": "output", "data": blocked_msg})
+                        continue
                 run_task = asyncio.create_task(session.run(lambda p: _safe_send(websocket, p), cmd))
             elif mtype == "kill":
                 session.kill()
@@ -71,15 +72,45 @@ async def ws_host_terminal(websocket: WebSocket) -> None:
                     return
                 await _safe_send(websocket, {"type": "pong"})
             elif mtype == "complete":
-                if not session.busy:
-                    items = service.complete_host_path(msg, session.cwd)
-                    await _safe_send(websocket, {"type": "complete", "id": msg.get("id"), "items": items})
+                if on_complete is not None:
+                    if not session.busy:
+                        items = on_complete(msg)
+                        await _safe_send(websocket, {"type": "complete", "id": msg.get("id"), "items": items})
+                else:
+                    await _safe_send(websocket, {"type": "complete", "id": msg.get("id"), "items": []})
     except Exception:
         pass
     finally:
-        session.kill()
+        if on_finally is not None:
+            on_finally()
         if run_task is not None and not run_task.done():
             run_task.cancel()
+
+
+@router.get("/targets")
+async def get_targets() -> dict:
+    return ok(service.list_terminal_targets())
+
+
+@router.websocket("/ws")
+@public
+async def ws_host_terminal(websocket: WebSocket) -> None:
+    state: PanelState = websocket.app.state.panel
+    token = await authenticate(websocket, state)
+    if token is None:
+        return
+
+    session = service.HostTerminalSession()
+    await _safe_send(websocket, await service.build_host_hello(session.cwd))
+    await _run_terminal_ws(
+        websocket,
+        state,
+        token,
+        session,
+        audit_label="host",
+        on_complete=lambda msg: service.complete_host_path(msg, session.cwd),
+        on_finally=session.kill,
+    )
 
 
 @router.websocket("/ws/sandbox")
@@ -111,50 +142,16 @@ async def ws_sandbox_terminal(websocket: WebSocket, env_id: str = "") -> None:
     unpin = mgr.pin_env(target_env)
     session = service.SandboxTerminalSession(sb, target_env, unpin=unpin)
     await _safe_send(websocket, session.hello_payload())
-    run_task: Optional[asyncio.Task[Any]] = None
-
-    try:
-        while True:
-            msg = await websocket.receive_json()
-            if not isinstance(msg, dict):
-                continue
-            mtype = msg.get("type")
-            if mtype == "exec":
-                cmd = str(msg.get("cmd") or "").strip()
-                if not cmd or len(cmd) > 8192:
-                    continue
-                if not session_alive(state, token):
-                    await websocket.close(code=CLOSE_UNAUTHORIZED, reason="session expired")
-                    return
-                client_ip = websocket.client.host if websocket.client else "?"
-                service.log.info(
-                    "终端执行命令（sandbox:%s, %s）：%s",
-                    target_env,
-                    client_ip,
-                    cmd if len(cmd) <= 500 else cmd[:500] + "…",
-                )
-                if session.busy:
-                    await _safe_send(websocket, {"type": "output", "data": "[atri] 已有命令在执行，请等待完成或先终止\n"})
-                    continue
-                if not sb.is_running:
-                    await _safe_send(
-                        websocket,
-                        {"type": "output", "data": f"[atri] 沙盒环境 '{target_env}' 未运行，请先前往「沙盒环境」页启动\n"},
-                    )
-                    continue
-                run_task = asyncio.create_task(session.run(lambda p: _safe_send(websocket, p), cmd))
-            elif mtype == "kill":
-                session.kill()
-            elif mtype == "ping":
-                if not session_alive(state, token):
-                    await websocket.close(code=CLOSE_UNAUTHORIZED, reason="session expired")
-                    return
-                await _safe_send(websocket, {"type": "pong"})
-            elif mtype == "complete":
-                await _safe_send(websocket, {"type": "complete", "id": msg.get("id"), "items": []})
-    except Exception:
-        pass
-    finally:
-        session.close()
-        if run_task is not None and not run_task.done():
-            run_task.cancel()
+    await _run_terminal_ws(
+        websocket,
+        state,
+        token,
+        session,
+        audit_label=f"sandbox:{target_env}",
+        before_exec=lambda: (
+            None
+            if sb.is_running
+            else f"[atri] 沙盒环境 '{target_env}' 未运行，请先前往「沙盒环境」页启动\n"
+        ),
+        on_finally=session.close,
+    )

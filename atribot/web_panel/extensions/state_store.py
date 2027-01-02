@@ -15,11 +15,13 @@ from copy import deepcopy
 import json
 import logging
 from pathlib import Path
+import threading
 from typing import Any, Dict, Optional, Protocol
 
 from .registry import ExtensionOrigin
 
 log = logging.getLogger("atri-bot.WebPanel.ExtState")
+_FILE_MUTATE_LOCK = threading.Lock()
 
 
 class ExtensionStateBackend(Protocol):
@@ -138,31 +140,32 @@ class ConfigExtensionStateBackend:
 
     @staticmethod
     def _mutate_file(path: Path, ext_id: str, mutator) -> None:
-        try:
-            if path.is_file():
-                doc = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(doc, dict):
+        with _FILE_MUTATE_LOCK:
+            try:
+                if path.is_file():
+                    doc = json.loads(path.read_text(encoding="utf-8"))
+                    if not isinstance(doc, dict):
+                        doc = {}
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
                     doc = {}
-            else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                doc = {}
-            wp = doc.get("web_panel")
-            if not isinstance(wp, dict):
-                wp = {}
-                doc["web_panel"] = wp
-            exts = wp.get("extensions")
-            if not isinstance(exts, dict):
-                exts = {}
-                wp["extensions"] = exts
-            entry = dict(exts.get(ext_id)) if isinstance(exts.get(ext_id), dict) else {}
-            mutator(entry)
-            exts[ext_id] = entry
+                wp = doc.get("web_panel")
+                if not isinstance(wp, dict):
+                    wp = {}
+                    doc["web_panel"] = wp
+                exts = wp.get("extensions")
+                if not isinstance(exts, dict):
+                    exts = {}
+                    wp["extensions"] = exts
+                entry = dict(exts.get(ext_id)) if isinstance(exts.get(ext_id), dict) else {}
+                mutator(entry)
+                exts[ext_id] = entry
 
-            tmp_path = path.with_suffix(f"{path.suffix}.tmp")
-            tmp_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            tmp_path.replace(path)
-        except Exception as exc:
-            log.warning("写回扩展持久化状态失败 (%s): %s", path, exc)
+                tmp_path = path.with_suffix(f"{path.suffix}.tmp")
+                tmp_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                tmp_path.replace(path)
+            except Exception as exc:
+                log.warning("写回扩展持久化状态失败 (%s): %s", path, exc)
 
     def get_entry(self, ext_id: str) -> Optional[Dict[str, Any]]:
         mapping = self._read_map()

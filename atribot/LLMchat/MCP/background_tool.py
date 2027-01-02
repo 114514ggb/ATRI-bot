@@ -126,34 +126,6 @@ class ConcurrencyLimitExceeded(RuntimeError):
         )
 
 
-def _resolve_webui_chat_engine(session_id: int | None = None) -> Any | None:
-    """解析当前活跃的 WebUI 聊天引擎模块（优先新版 atribot.web_panel.services.chat_service，回退兼容 web_panel_legacy）"""
-    cur_engine: Any | None = None
-    legacy_engine: Any | None = None
-    try:
-        from atribot.web_panel.services import chat_service as _cur
-
-        cur_engine = _cur
-    except Exception:
-        pass
-    try:
-        from atribot.web_panel_legacy.routes import chat_engine as _leg
-
-        legacy_engine = _leg
-    except Exception:
-        pass
-
-    if session_id is not None:
-        if cur_engine is not None and cur_engine.registry.get(session_id) is not None:
-            return cur_engine
-        if legacy_engine is not None and legacy_engine.registry.get(session_id) is not None:
-            return legacy_engine
-
-    if cur_engine is not None and getattr(cur_engine, "has_active_hub", lambda: False)():
-        return cur_engine
-    return cur_engine or legacy_engine
-
-
 @dataclass(slots=True)
 class BackgroundOrigin:
     """触发后台任务的会话来源快照，用于完成后回流通知"""
@@ -193,11 +165,11 @@ class BackgroundOrigin:
                 webui_gen_id = ""
         if not webui_gen_id and source == "webui" and isinstance(user_id, int) and not isinstance(user_id, bool):
             try:
-                chat_engine = _resolve_webui_chat_engine(user_id)
-                if chat_engine is not None:
-                    live_sess = chat_engine.registry.get(user_id)
-                    if live_sess is not None:
-                        webui_gen_id = getattr(live_sess, "generation_id", "") or ""
+                from atribot.web_panel.services import chat_service
+
+                live_sess = chat_service.registry.get(user_id)
+                if live_sess is not None:
+                    webui_gen_id = getattr(live_sess, "generation_id", "") or ""
             except Exception:
                 pass
 
@@ -850,13 +822,9 @@ class BackgroundTaskCoordinator:
 
     async def _pump_webui_session(self, session_id: int) -> None:
         try:
-            chat_engine = _resolve_webui_chat_engine(session_id)
-            if chat_engine is None:
-                self._webui_pending.pop(session_id, None)
-                return
+            from atribot.web_panel.services import chat_service as chat_engine
 
             while items := self._webui_pending.get(session_id):
-                chat_engine = _resolve_webui_chat_engine(session_id) or chat_engine
                 session = chat_engine.registry.get(session_id)
                 if session is None:
                     try:

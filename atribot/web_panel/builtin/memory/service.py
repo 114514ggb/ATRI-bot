@@ -6,8 +6,9 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from atribot.core.service_container import container
+from atribot.web_panel.core import config_io
 from atribot.web_panel.core.errors import ApiError
-from atribot.web_panel.core.response import Page, clamp_limit
+from atribot.web_panel.core.response import Page, clamp_limit, extract_query_total
 
 if TYPE_CHECKING:
     from atribot.web_panel.core.jobs import JobContext
@@ -25,15 +26,7 @@ MEMORY_CATEGORIES: tuple[str, ...] = (
 
 
 def _require_db() -> Any:
-    from atribot.core.db.async_postgresql import AsyncPostgreSQL
-
-    try:
-        return container.get_by_type(AsyncPostgreSQL)
-    except Exception:
-        try:
-            return container.get("database")
-        except Exception as exc:
-            raise ApiError("memory.db_unavailable", "数据库服务未初始化，暂无法访问记忆库", 503) from exc
+    return config_io.require_db("memory.db_unavailable", "数据库服务未初始化，暂无法访问记忆库")
 
 
 def _get_memory_system() -> Optional[Any]:
@@ -120,17 +113,7 @@ async def query_memories_page(
     raw_rows = list(rows or [])
     has_more = len(raw_rows) > page_limit
     sliced = raw_rows[:page_limit]
-    total: Optional[int] = None
-    for r in raw_rows:
-        try:
-            raw_total = r.get("__total")
-        except AttributeError:
-            raw_total = None
-        if raw_total is not None:
-            total = int(raw_total)
-            break
-    if total is None and cursor_id is None and not raw_rows:
-        total = 0
+    total = extract_query_total(raw_rows, cursor_id is not None)
 
     items: List[Dict[str, Any]] = []
     for r in sliced:

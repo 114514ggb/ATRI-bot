@@ -128,6 +128,15 @@ def bearer_token(request: Request) -> str:
     return value.strip() if scheme.lower() == "bearer" else ""
 
 
+def verify_http_session(request: HTTPConnection) -> None:
+    """校验 HTTP 请求携带有效会话密钥，失败时抛出 503/401 ApiError"""
+    state = get_state(request)
+    if not state.master_token():
+        raise ApiError("auth.not_configured", "面板未配置访问口令（web_panel.access_token 或 ATRI_PANEL_TOKEN）", 503)
+    if not state.sessions.validate(bearer_token(request)):
+        raise ApiError("auth.required", "未登录或会话已过期", 401)
+
+
 async def require_session(request: HTTPConnection) -> None:
     """全局依赖：未标记 public 的端点必须带有效会话密钥"""
     # WebSocket 在握手后自行鉴权（见 ws.py），这里只管 HTTP
@@ -136,8 +145,4 @@ async def require_session(request: HTTPConnection) -> None:
     endpoint = request.scope.get("endpoint")
     if getattr(endpoint, "__panel_public__", False):
         return
-    state = get_state(request)
-    if not state.master_token():
-        raise ApiError("auth.not_configured", "面板未配置访问口令（web_panel.access_token 或 ATRI_PANEL_TOKEN）", 503)
-    if not state.sessions.validate(bearer_token(request)):
-        raise ApiError("auth.required", "未登录或会话已过期", 401)
+    verify_http_session(request)

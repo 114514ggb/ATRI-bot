@@ -168,31 +168,6 @@ function startSessionTimer() {
   sessionTimer = setInterval(tick, 1000);
 }
 
-const homeView = {
-  title: '概览',
-  mount(container) {
-    const title = document.createElement('h2');
-    title.textContent = '欢迎使用 ATRI 管理面板';
-    container.append(title);
-  },
-};
-
-// 实时日志：使用虚拟滚动组件 atri-log-view 订阅 stream 的 logs 主题
-const logsView = {
-  title: '日志',
-  mount(container) {
-    const view = document.createElement('atri-log-view');
-    view.setAttribute('topic', 'logs');
-    view.setAttribute('max-lines', '3000');
-    container.append(view);
-  },
-};
-
-const CORE_ROUTES = [
-  { path: '/', title: '概览', group: '', order: 0, view: homeView },
-  { path: '/logs', title: '日志', group: '', order: 50, view: logsView },
-];
-
 const STREAM_LABELS = {
   connecting: '连接中…',
   open: '已连接',
@@ -206,11 +181,6 @@ const router = new Router($('content'));
 /** 当前已注册的扩展路由路径集合，以及所有导航项展示列表 */
 const extRoutePaths = new Set();
 let navEntries = [];
-
-function registerCoreRoutes() {
-  for (const item of CORE_ROUTES) router.register(item.path, item.view);
-}
-registerCoreRoutes();
 
 function resolveViewDefinition(mod, viewName) {
   const exported = mod?.views && typeof mod.views === 'object' ? mod.views[viewName] : null;
@@ -268,16 +238,12 @@ function applyExtensionsManifest(manifest) {
   for (const p of prevExtPaths) router.unregister(p);
   extRoutePaths.clear();
 
-  // 先恢复核心路由（允许后续同路径 builtin 扩展覆盖）
-  registerCoreRoutes();
-
   const extById = new Map();
   for (const ext of manifest?.extensions || []) {
     extById.set(ext.id, ext);
   }
 
   const nextNav = [];
-  const overriddenCore = new Set();
 
   for (const navItem of manifest?.nav || []) {
     const ext = extById.get(navItem.ext_id);
@@ -286,24 +252,12 @@ function applyExtensionsManifest(manifest) {
     const viewObj = createExtensionView(ext, navItem);
     router.register(path, viewObj);
     extRoutePaths.add(path);
-    overriddenCore.add(path);
     nextNav.push({
       path,
       title: navItem.title,
       group: navItem.group || '',
       order: typeof navItem.order === 'number' ? navItem.order : 100,
       extId: ext.id,
-    });
-  }
-
-  for (const core of CORE_ROUTES) {
-    if (overriddenCore.has(core.path)) continue;
-    nextNav.push({
-      path: core.path,
-      title: core.title,
-      group: core.group,
-      order: core.order,
-      extId: null,
     });
   }
 

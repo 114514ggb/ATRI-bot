@@ -13,17 +13,17 @@ from .response import request_id_var
 REQUEST_ID_HEADER = "X-Request-ID"
 _VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._\-]{1,128}$")
 
-# KaTeX 从 jsDelivr CDN 按需加载；版本需与 chat/static/index.js 中的 KATEX_VERSION 保持一致。
-_KATEX_CDN = "https://cdn.jsdelivr.net/npm/katex@0.19.8/dist"
+# KaTeX 从 jsDelivr CDN 按需加载；版本号由前端通过 CSP 放行路径决定（不锁死单版本避免前后端版本漂移）
+_KATEX_CDN_BASE = "https://cdn.jsdelivr.net/npm/"
 
 CSP = (
     "default-src 'none'; "
-    f"script-src 'self' {_KATEX_CDN}/katex.min.mjs; "
-    f"style-src 'self' 'unsafe-inline' {_KATEX_CDN}/katex.min.css; "
+    f"script-src 'self' {_KATEX_CDN_BASE}; "
+    f"style-src 'self' 'unsafe-inline' {_KATEX_CDN_BASE}; "
     "img-src 'self' data: blob: https://q1.qlogo.cn; "
     "media-src 'self' blob:; "
     "connect-src 'self'; "
-    f"font-src 'self' {_KATEX_CDN}/fonts/; "
+    f"font-src 'self' {_KATEX_CDN_BASE}; "
     "frame-ancestors 'none'; "
     "base-uri 'none'; "
     "form-action 'none'; "

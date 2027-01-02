@@ -114,18 +114,18 @@ class Plugin:
         self._runtime: PluginRuntime | None = None
 
     @classmethod
-    def on_message(
+    def _make_event_decorator(
         cls,
+        event: PostType,
         rule: Rule | None = None,
         priority: int = 0,
         once: bool = False,
     ) -> Callable[[Callable], Callable]:
-        """装饰器：标记方法为消息事件处理器"""
         def decorator(func: Callable) -> Callable:
             return Plugin._HandlerMarker(
                 func,
                 HandlerDefinition(
-                    event=PostType.MESSAGE,
+                    event=event,
                     method_name=func.__name__,
                     rule=rule,
                     priority=priority,
@@ -133,6 +133,16 @@ class Plugin:
                 ),
             )
         return decorator
+
+    @classmethod
+    def on_message(
+        cls,
+        rule: Rule | None = None,
+        priority: int = 0,
+        once: bool = False,
+    ) -> Callable[[Callable], Callable]:
+        """装饰器：标记方法为消息事件处理器"""
+        return cls._make_event_decorator(PostType.MESSAGE, rule, priority, once)
 
     @classmethod
     def on_message_sent(
@@ -142,18 +152,7 @@ class Plugin:
         once: bool = False,
     ) -> Callable[[Callable], Callable]:
         """装饰器：标记方法为自身消息发送事件处理器"""
-        def decorator(func: Callable) -> Callable:
-            return Plugin._HandlerMarker(
-                func,
-                HandlerDefinition(
-                    event=PostType.MESSAGE_SENT,
-                    method_name=func.__name__,
-                    rule=rule,
-                    priority=priority,
-                    once=once,
-                ),
-            )
-        return decorator
+        return cls._make_event_decorator(PostType.MESSAGE_SENT, rule, priority, once)
 
     @classmethod
     def on_notice(
@@ -163,18 +162,7 @@ class Plugin:
         once: bool = False,
     ) -> Callable[[Callable], Callable]:
         """装饰器：标记方法为通知事件处理器"""
-        def decorator(func: Callable) -> Callable:
-            return Plugin._HandlerMarker(
-                func,
-                HandlerDefinition(
-                    event=PostType.NOTICE,
-                    method_name=func.__name__,
-                    rule=rule,
-                    priority=priority,
-                    once=once,
-                ),
-            )
-        return decorator
+        return cls._make_event_decorator(PostType.NOTICE, rule, priority, once)
 
     @classmethod
     def on_request(
@@ -184,18 +172,7 @@ class Plugin:
         once: bool = False,
     ) -> Callable[[Callable], Callable]:
         """装饰器：标记方法为请求事件处理器"""
-        def decorator(func: Callable) -> Callable:
-            return Plugin._HandlerMarker(
-                func,
-                HandlerDefinition(
-                    event=PostType.REQUEST,
-                    method_name=func.__name__,
-                    rule=rule,
-                    priority=priority,
-                    once=once,
-                ),
-            )
-        return decorator
+        return cls._make_event_decorator(PostType.REQUEST, rule, priority, once)
 
     @classmethod
     def on_meta(
@@ -205,18 +182,7 @@ class Plugin:
         once: bool = False,
     ) -> Callable[[Callable], Callable]:
         """装饰器：标记方法为元事件处理器"""
-        def decorator(func: Callable) -> Callable:
-            return Plugin._HandlerMarker(
-                func,
-                HandlerDefinition(
-                    event=PostType.META,
-                    method_name=func.__name__,
-                    rule=rule,
-                    priority=priority,
-                    once=once,
-                ),
-            )
-        return decorator
+        return cls._make_event_decorator(PostType.META, rule, priority, once)
 
     @classmethod
     def middleware(

@@ -24,23 +24,19 @@ export class ApiError extends Error {
 
 export const auth = {
   get token() {
-    return localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY) || '';
+    return localStorage.getItem(TOKEN_KEY) || '';
   },
   get expiresAt() {
-    return Number(localStorage.getItem(EXPIRES_KEY) || sessionStorage.getItem(EXPIRES_KEY) || 0);
+    return Number(localStorage.getItem(EXPIRES_KEY) || 0);
   },
   save(token, expiresIn) {
     const exp = String(Date.now() + expiresIn * 1000);
     localStorage.setItem(TOKEN_KEY, token);
     localStorage.setItem(EXPIRES_KEY, exp);
-    sessionStorage.removeItem(TOKEN_KEY);
-    sessionStorage.removeItem(EXPIRES_KEY);
   },
   clear() {
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(EXPIRES_KEY);
-    sessionStorage.removeItem(TOKEN_KEY);
-    sessionStorage.removeItem(EXPIRES_KEY);
   },
 };
 

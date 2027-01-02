@@ -30,6 +30,34 @@ def get_config() -> Any:
         raise ApiError("config.unavailable", "配置服务未初始化，暂无法访问配置文件", 503) from exc
 
 
+def get_optional_config() -> Any:
+    from atribot.core.atri_config import atriConfig
+
+    try:
+        return container.get_by_type(atriConfig)
+    except Exception:
+        return None
+
+
+def get_optional_db() -> Any:
+    from atribot.core.db.async_postgresql import AsyncPostgreSQL
+
+    try:
+        return container.get_by_type(AsyncPostgreSQL)
+    except Exception:
+        try:
+            return container.get("database")
+        except Exception:
+            return None
+
+
+def require_db(code: str = "database.unavailable", message: str = "数据库服务未初始化") -> Any:
+    db = get_optional_db()
+    if db is None:
+        raise ApiError(code, message, 503)
+    return db
+
+
 def mask_secrets_enabled() -> bool:
     try:
         raw = getattr(get_config(), "_raw_config", None) or {}

@@ -28,14 +28,7 @@ _DB_WRITE_HINTS = re.compile(
 
 
 def _get_db() -> Any:
-    from atribot.core.db.async_postgresql import AsyncPostgreSQL
-
-    try:
-        return container.get_by_type(AsyncPostgreSQL)
-    except Exception:
-        if container.exists("database"):
-            return container.get("database")
-        raise ApiError("database.unavailable", "数据库服务未注册（独立开发模式或未启动）", 503)
+    return config_io.require_db("database.unavailable", "数据库服务未注册（独立开发模式或未启动）")
 
 
 def is_readonly_mode(ext_readonly: bool = False) -> bool:

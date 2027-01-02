@@ -4,7 +4,7 @@
 - ``GET /api/v1/openapi.json``：**默认受 ``require_session`` 保护**（携带 ``Authorization: Bearer <token>`` 才可拉取），
   实时合并主应用路由与所有处于 ``LOADED`` 状态的面板扩展子应用（``/api/v1/ext/<ext_id>/...``），热插拔后自动反映最新路由。
 - ``GET /api/v1/docs``：提供纯同源、完全符合严格 CSP（``script-src 'self'``，无内联脚本、无外链 CDN）的交互式 API 文档页面；
-  已登录面板时直接复用 ``sessionStorage`` 中的会话密钥，外部访问时支持粘贴密钥查看与一键调试请求。
+  已登录面板时直接复用前端 ``auth`` 持久化的会话密钥，未登录时支持在页面内输入口令登录并调试请求。
 """
 
 from __future__ import annotations

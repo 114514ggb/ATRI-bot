@@ -69,18 +69,20 @@ class TextFieldBase extends AtriElement {
 
   build(root) {
     const id = nextId('field');
-    this._control = el(this.constructor.controlTag, { id, className: 'atri-field-control', attrs: { part: 'control' } });
+    this._control = el(this.constructor.controlTag, { id, className: 'atri-field-control', attrs: { part: 'control', form: '' } });
     this._label = el('label', { className: 'atri-field-label', htmlFor: id, attrs: { part: 'label' } });
     this._hint = el('div', { className: 'atri-field-hint', id: `${id}-hint`, attrs: { part: 'hint' } });
     this._control.setAttribute('aria-describedby', this._hint.id);
-    this._control.addEventListener('input', () => {
+    this._control.addEventListener('input', (ev) => {
+      ev.stopPropagation();
       this._props.value = this._control.value;
       this.syncFormValue();
       this.emit('input', { value: this.value });
     });
-    this._control.addEventListener('change', () => this.emit('change', { value: this.value }));
-    this._control.addEventListener('input', (ev) => ev.stopPropagation());
-    this._control.addEventListener('change', (ev) => ev.stopPropagation());
+    this._control.addEventListener('change', (ev) => {
+      ev.stopPropagation();
+      this.emit('change', { value: this.value });
+    });
     this.classList.add('atri-field');
     root.append(this._label, this._control, this._hint);
   }

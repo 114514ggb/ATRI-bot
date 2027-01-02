@@ -240,6 +240,17 @@ export class AtriTable extends AtriElement {
     return this._runLoader(null);
   }
 
+  _applyLoaderResponse(res, cursor) {
+    const items = Array.isArray(res?.data) ? res.data : Array.isArray(res?.items) ? res.items : [];
+    const next = res?.meta?.page?.next_cursor ?? res?.next_cursor ?? '';
+    this._syncTotal(res);
+    this._currentCursor = cursor;
+    this.rows = items;
+    this.nextCursor = next || '';
+    this.hasPrev = this._cursorStack.length > 0;
+    return this.nextCursor;
+  }
+
   async _runLoader(cursor) {
     if (typeof this.loader !== 'function') return;
     this.loading = true;
@@ -250,13 +261,7 @@ export class AtriTable extends AtriElement {
         sortBy: this.sortBy || '',
         sortDir: this.sortDir || 'asc',
       });
-      const items = Array.isArray(res?.data) ? res.data : Array.isArray(res?.items) ? res.items : [];
-      const next = res?.meta?.page?.next_cursor ?? res?.next_cursor ?? '';
-      this._syncTotal(res);
-      this._currentCursor = cursor;
-      this.rows = items;
-      this.nextCursor = next || '';
-      this.hasPrev = this._cursorStack.length > 0;
+      this._applyLoaderResponse(res, cursor);
     } finally {
       this.loading = false;
     }
@@ -332,14 +337,8 @@ export class AtriTable extends AtriElement {
           sortBy: this.sortBy || '',
           sortDir: this.sortDir || 'asc',
         });
-        const items = Array.isArray(res?.data) ? res.data : Array.isArray(res?.items) ? res.items : [];
         curCursor = next;
-        next = res?.meta?.page?.next_cursor ?? res?.next_cursor ?? '';
-        this._syncTotal(res);
-        this._currentCursor = curCursor;
-        this.rows = items;
-        this.nextCursor = next || '';
-        this.hasPrev = this._cursorStack.length > 0;
+        next = this._applyLoaderResponse(res, curCursor);
         curPage += 1;
       }
     } finally {

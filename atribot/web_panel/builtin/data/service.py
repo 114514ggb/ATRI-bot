@@ -6,44 +6,18 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from atribot.core.service_container import container
+from atribot.web_panel.core import config_io
 from atribot.web_panel.core.errors import ApiError
-from atribot.web_panel.core.response import Page, clamp_limit
+from atribot.web_panel.core.response import Page, clamp_limit, extract_query_total
 from atribot.web_panel.services.chat_service import WEBUI_ID_MAX
 
 
 def _require_db() -> Any:
-    from atribot.core.db.async_postgresql import AsyncPostgreSQL
-
-    try:
-        return container.get_by_type(AsyncPostgreSQL)
-    except Exception:
-        try:
-            return container.get("database")
-        except Exception as exc:
-            raise ApiError("data.db_unavailable", "数据库服务未初始化，暂无法查询数据", 503) from exc
+    return config_io.require_db("data.db_unavailable", "数据库服务未初始化，暂无法查询数据")
 
 
-def _get_config() -> Optional[Any]:
-    from atribot.core.atri_config import atriConfig
-
-    try:
-        return container.get_by_type(atriConfig)
-    except Exception:
-        return None
-
-
-def _extract_total(raw_rows: List[Any], cursor_present: bool) -> Optional[int]:
-    """从查询行的 ``__total`` 列提取过滤后的总条数；无数据且为首页时总数为 0。"""
-    for row in raw_rows:
-        try:
-            value = row.get("__total")
-        except AttributeError:
-            value = None
-        if value is not None:
-            return int(value)
-    if cursor_present:
-        return None
-    return 0 if not raw_rows else None
+_get_config = config_io.get_optional_config
+_extract_total = extract_query_total
 
 
 def _parse_int_cursor(cursor: Optional[str]) -> Optional[int]:

@@ -389,12 +389,7 @@ export class AtriForm extends AtriElement {
         });
         control.value = typeof curVal === 'number' ? curVal : null;
       }
-      const onNum = (ev) => {
-        if (ev.target !== control) return;
-        this._handleFieldEdit(path, control.value);
-      };
-      control.addEventListener('input', onNum);
-      control.addEventListener('change', onNum);
+      this._bindValueEvents(control, path);
     }
     // 4. array → string 数组用 tags-input；数值或复杂数组用 json-editor
     else if (type === 'array') {
@@ -436,12 +431,7 @@ export class AtriForm extends AtriElement {
           value: typeof curVal === 'string' ? curVal : JSON.stringify(initObj, null, 2),
           attrs: { label, hint, required: isRequired, disabled, rows: 6 },
         });
-        const onJsonStr = (ev) => {
-          if (ev.target !== control) return;
-          this._handleFieldEdit(path, control.value);
-        };
-        control.addEventListener('input', onJsonStr);
-        control.addEventListener('change', onJsonStr);
+        this._bindValueEvents(control, path);
       } else if (widget === 'code') {
         control = el('atri-code-editor', {
           value: curVal ?? '',
@@ -454,12 +444,7 @@ export class AtriForm extends AtriElement {
             language: propSchema['x-language'] || 'plain',
           },
         });
-        const onCode = (ev) => {
-          if (ev.target !== control) return;
-          this._handleFieldEdit(path, control.value);
-        };
-        control.addEventListener('input', onCode);
-        control.addEventListener('change', onCode);
+        this._bindValueEvents(control, path);
       } else if (widget === 'textarea' || propSchema.format === 'textarea') {
         control = el('atri-textarea', {
           value: curVal ?? '',
@@ -474,12 +459,7 @@ export class AtriForm extends AtriElement {
             ...(propSchema['x-placeholder'] ? { placeholder: propSchema['x-placeholder'] } : {}),
           },
         });
-        const onTa = (ev) => {
-          if (ev.target !== control) return;
-          this._handleFieldEdit(path, control.value);
-        };
-        control.addEventListener('input', onTa);
-        control.addEventListener('change', onTa);
+        this._bindValueEvents(control, path);
       } else {
         const inputType = propSchema.format === 'password' || widget === 'password' ? 'password' : 'text';
         control = el('atri-input', {
@@ -494,18 +474,22 @@ export class AtriForm extends AtriElement {
             ...(propSchema['x-placeholder'] ? { placeholder: propSchema['x-placeholder'] } : {}),
           },
         });
-        const onIn = (ev) => {
-          if (ev.target !== control) return;
-          this._handleFieldEdit(path, control.value);
-        };
-        control.addEventListener('input', onIn);
-        control.addEventListener('change', onIn);
+        this._bindValueEvents(control, path);
       }
     }
 
     control.dataset.fieldPath = path;
     this._controls.set(path, { control, schema: propSchema, required: isRequired, isJson, readOnly });
     return control;
+  }
+
+  _bindValueEvents(control, path) {
+    const handler = (ev) => {
+      if (ev.target !== control) return;
+      this._handleFieldEdit(path, control.value);
+    };
+    control.addEventListener('input', handler);
+    control.addEventListener('change', handler);
   }
 
   _createJsonControl(path, label, hint, isRequired, disabled, initialObj) {
@@ -518,7 +502,7 @@ export class AtriForm extends AtriElement {
       if (control.isValidJson) {
         const parsed = control.parsedValue;
         if (parsed !== undefined) {
-          this._handleFieldEdit(path, parsed, { skipControlSync: true });
+          this._handleFieldEdit(path, parsed);
         }
       } else {
         this._errors[path] = control._parseError || 'JSON 格式不正确';
@@ -530,7 +514,7 @@ export class AtriForm extends AtriElement {
     return control;
   }
 
-  _handleFieldEdit(path, nextVal, { skipControlSync = false } = {}) {
+  _handleFieldEdit(path, nextVal) {
     setPath(this._data, path, nextVal);
     const entry = this._controls.get(path);
     if (entry) {
@@ -540,9 +524,6 @@ export class AtriForm extends AtriElement {
       entry.control.invalid = err;
       if (err) this._errors[path] = err;
       else delete this._errors[path];
-      if (!skipControlSync && entry.isJson && entry.control.isValidJson) {
-        // 保持用户当前正在编辑的文本格式，不强制重排
-      }
     }
 
     const nextValClone = deepClone(this._data);

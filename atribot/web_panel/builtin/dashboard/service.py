@@ -6,29 +6,12 @@ import time
 from typing import Any, Dict, List, Optional
 
 from atribot.core.service_container import container
+from atribot.web_panel.core import config_io
 
 _START_TIME = time.time()
 
-
-def _get_config() -> Optional[Any]:
-    from atribot.core.atri_config import atriConfig
-
-    try:
-        return container.get_by_type(atriConfig)
-    except Exception:
-        return None
-
-
-def _get_db() -> Optional[Any]:
-    from atribot.core.db.async_postgresql import AsyncPostgreSQL
-
-    try:
-        return container.get_by_type(AsyncPostgreSQL)
-    except Exception:
-        try:
-            return container.get("database")
-        except Exception:
-            return None
+_get_config = config_io.get_optional_config
+_get_db = config_io.get_optional_db
 
 
 async def _safe_count(db: Optional[Any], sql: str, args: tuple = ()) -> int:

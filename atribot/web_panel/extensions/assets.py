@@ -20,7 +20,7 @@ from urllib.parse import unquote
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
 
-from ..core.deps import bearer_token, get_state, public
+from ..core.deps import get_state, public, verify_http_session
 from ..core.errors import ApiError
 from .registry import ExtensionRecord, ExtensionStatus
 
@@ -124,14 +124,7 @@ async def serve_extension_asset(
         target.suffix.lower() in _BROWSER_MODULE_SUFFIXES
     )
     if not is_public:
-        if not state.master_token():
-            raise ApiError(
-                "auth.not_configured",
-                "面板未配置访问口令（web_panel.access_token 或 ATRI_PANEL_TOKEN）",
-                503,
-            )
-        if not state.sessions.validate(bearer_token(request)):
-            raise ApiError("auth.required", "未登录或会话已过期", 401)
+        verify_http_session(request)
 
     cache_control = (
         "public, max-age=31536000, immutable"

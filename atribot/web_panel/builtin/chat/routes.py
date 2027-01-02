@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Request, UploadFile
+from fastapi import APIRouter, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -187,7 +187,7 @@ async def upload_attachment(file: UploadFile) -> dict:
 
 
 @router.get("/files/{file_id}")
-async def download_attachment(file_id: str, request: Request) -> FileResponse:
+async def download_attachment(file_id: str) -> FileResponse:
     """下载/读取单个聊天附件（必须走 ``Authorization: Bearer`` 鉴权，由子应用全局依赖保护）"""
     info = service.get_attachment(file_id)
     if info is None:

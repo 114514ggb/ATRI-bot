@@ -136,7 +136,7 @@ export class AtriCodeEditor extends AtriElement {
       autocomplete: 'off',
       autocapitalize: 'off',
       wrap: 'off',
-      attrs: { part: 'control' },
+      attrs: { part: 'control', form: '' },
     });
     this._box = el('div', { className: 'atri-editor-box', attrs: { part: 'box' } },
       this._gutter,

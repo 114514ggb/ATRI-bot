@@ -497,6 +497,29 @@ class ExtensionLoader:
             raise KeyError(f"未找到扩展源码目录: {ext_id}")
         return await self.load_from_source(disc)
 
+    def _record_failed(
+        self,
+        ext_id: str,
+        *,
+        origin: ExtensionOrigin,
+        error: str,
+        spec: Optional[PanelExtension] = None,
+        module_name: str = "",
+        source_dir: Optional[Path] = None,
+    ) -> ExtensionRecord:
+        rec = ExtensionRecord(
+            ext_id=ext_id,
+            origin=origin,
+            status=ExtensionStatus.FAILED,
+            spec=spec,
+            module_name=module_name,
+            source_dir=source_dir,
+            error=error,
+        )
+        self._state.extensions.put(rec)
+        self._notify_changed("failed", ext_id)
+        return rec
+
     async def load_from_source(self, disc: DiscoveredExtension) -> ExtensionRecord:
         """从磁盘导入并激活单个扩展；任何错误捕获为 ``FAILED`` / ``UNAVAILABLE`` 记录"""
         self._sources[disc.ext_id] = disc
@@ -506,17 +529,13 @@ class ExtensionLoader:
         except Exception as exc:
             log.exception("导入扩展 '%s' 失败", disc.ext_id, exc_info=exc)
             self._purge_modules(disc.module_name)
-            rec = ExtensionRecord(
-                ext_id=disc.ext_id,
+            return self._record_failed(
+                disc.ext_id,
                 origin=disc.origin,
-                status=ExtensionStatus.FAILED,
                 module_name=disc.module_name,
                 source_dir=disc.source_dir,
                 error=str(exc),
             )
-            self._state.extensions.put(rec)
-            self._notify_changed("failed", disc.ext_id)
-            return rec
 
         return await self.load_spec(
             spec,
@@ -541,18 +560,14 @@ class ExtensionLoader:
             log.warning("拒绝加载扩展 '%s': %s", spec.id, exc)
             if module_name:
                 self._purge_modules(module_name)
-            rec = ExtensionRecord(
-                ext_id=spec.id,
+            return self._record_failed(
+                spec.id,
                 origin=origin,
-                status=ExtensionStatus.FAILED,
                 spec=spec,
                 module_name=module_name,
                 source_dir=source_dir,
                 error=str(exc),
             )
-            self._state.extensions.put(rec)
-            self._notify_changed("failed", spec.id)
-            return rec
 
         # 2. requires_services 依赖检查
         missing: List[str] = []
@@ -600,18 +615,14 @@ class ExtensionLoader:
                 await ctx.cancel_tasks(timeout=self._drain_timeout)
             if module_name:
                 self._purge_modules(module_name)
-            rec = ExtensionRecord(
-                ext_id=spec.id,
+            return self._record_failed(
+                spec.id,
                 origin=origin,
-                status=ExtensionStatus.FAILED,
                 spec=spec,
                 module_name=module_name,
                 source_dir=source_dir,
                 error=str(exc),
             )
-            self._state.extensions.put(rec)
-            self._notify_changed("failed", spec.id)
-            return rec
 
         # 4. 构建子应用并注册上线
         try:
@@ -628,18 +639,14 @@ class ExtensionLoader:
         except Exception as exc:
             await ctx.cancel_tasks(timeout=self._drain_timeout)
             log.exception("扩展 '%s' 构建路由子应用失败", spec.id)
-            rec = ExtensionRecord(
-                ext_id=spec.id,
+            return self._record_failed(
+                spec.id,
                 origin=origin,
-                status=ExtensionStatus.FAILED,
                 spec=spec,
                 module_name=module_name,
                 source_dir=source_dir,
                 error=f"router build failed: {exc}",
             )
-            self._state.extensions.put(rec)
-            self._notify_changed("failed", spec.id)
-            return rec
         asset_version = compute_asset_tag(spec.version, spec.static_dir, source_dir)
         rec = ExtensionRecord(
             ext_id=spec.id,

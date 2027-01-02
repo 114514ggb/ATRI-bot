@@ -3,25 +3,22 @@
 from __future__ import annotations
 
 from datetime import datetime
-import json
 from pathlib import Path
 import re
-import shutil
 from typing import Any, Dict, List, Optional
 
 from atribot.core.service_container import container
+from atribot.web_panel.core import config_io
 from atribot.web_panel.core.errors import ApiError
 
 _PERSONA_KEY_RE = re.compile(r"^[\w\u4e00-\u9fff\-. ]+$")
 
 
 def _get_config() -> Any:
-    from atribot.core.atri_config import atriConfig
-
-    try:
-        return container.get_by_type(atriConfig)
-    except Exception as exc:
-        raise ApiError("personas.unavailable", "配置服务未初始化，暂无法访问人设目录", 503) from exc
+    cfg = config_io.get_optional_config()
+    if cfg is None:
+        raise ApiError("personas.unavailable", "配置服务未初始化，暂无法访问人设目录", 503)
+    return cfg
 
 
 def _get_chat_manager() -> Optional[Any]:
@@ -31,13 +28,6 @@ def _get_chat_manager() -> Optional[Any]:
         return container.get_by_type(ChatManager)
     except Exception:
         return None
-
-
-def _backup_file(path: Path) -> Path:
-    backup = path.with_suffix(path.suffix + ".bak")
-    if path.exists():
-        shutil.copy2(path, backup)
-    return backup
 
 
 def persona_folder() -> Path:
@@ -127,7 +117,7 @@ def save_persona(key: str, content: str) -> Dict[str, Any]:
     path = resolve_persona_path(key)
     if not path.is_file():
         raise ApiError("personas.not_found", f"人设 '{key}' 不存在", 404)
-    _backup_file(path)
+    config_io.backup_file(path)
     path.write_text(content, encoding="utf-8")
     manager = _refresh_chat_manager()
     play_roles = getattr(manager, "play_role_list", None)
@@ -145,7 +135,7 @@ def delete_persona(key: str) -> Dict[str, Any]:
         )
     if not path.is_file():
         raise ApiError("personas.not_found", f"人设 '{key}' 不存在", 404)
-    _backup_file(path)
+    config_io.backup_file(path)
     path.unlink()
     _refresh_chat_manager()
     return {"key": key, "deleted": True}
@@ -164,8 +154,8 @@ def set_default_persona(key: str) -> Dict[str, Any]:
     if config_path:
         cfg_file = Path(config_path)
         if cfg_file.parent.exists():
-            _backup_file(cfg_file)
-            cfg_file.write_text(json.dumps(raw, ensure_ascii=False, indent=4), encoding="utf-8")
+            config_io.backup_file(cfg_file)
+            config_io.write_json_file(cfg_file, raw)
 
     if hasattr(cfg, "ai_chat"):
         try:
